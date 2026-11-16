@@ -277,9 +277,8 @@ Note on NIP-72: the upstream repository marks it "unrecommended" and points to N
 | 10000 | Mute list (private items only) | identity | Identity |
 | 10002 | Relay list | identity | Identity |
 | 10050 | DM inbox relay list | identity | Identity |
-| 10051 | Key-package relay list | identity | Identity |
 | 30000 | Follow-set backup (private items only) | identity | Identity |
-| 30443 (and legacy 443) | MLS key package | identity | Identity |
+| 30443 | MLS key package, published to the write relays of the identity's kind 10002 list | identity | Identity |
 | 1059 | Gift wrap (carries DMs and group welcomes) | one-time key | Oneshot to send, Identity to receive |
 | 445 | MLS group event | one-time key | Groups |
 | 22242 | Relay authentication | identity | Identity; never stored |
@@ -287,7 +286,7 @@ Note on NIP-72: the upstream repository marks it "unrecommended" and points to N
 
 **Never visible on relays in the clear** (relays must reject them if received bare): 13 (seal), 14 (chat message), 15 (file message), 444 (MLS welcome), and the inner events of group chats (kind 9 chat messages, kind 7 reactions, kind 30078 channel directory).
 
-**VERIFY** every kind number against the vendored specs before use. The Marmot kinds in particular have changed over time.
+**VERIFY** every kind number against the vendored specs before use. The Marmot kinds in particular have changed over time: kind 10051 (a separate key-package relay list) and legacy kind 443 were removed from the Marmot spec before phase 1 and must not be used.
 
 ### 6.3 Hardening profile
 
@@ -330,7 +329,7 @@ A relay can link everything that happens on one connection, and probably everyth
 | **Identity** | Long-lived, one per (identity, relay) | Yes | Publishing events signed by the identity key. Reading the identity's own gift-wrap inbox (`kinds:[1059]`, `#p:[self]`). | Anything signed by a one-time key. Reading the public feed. Looking up other people. |
 | **Feed** | Long-lived, one per (identity, relay) | Never | Reading public content: profiles, notes, reactions, relay lists, communities. Negentropy sync of public data. | Publishing anything. |
 | **Groups** | Long-lived, one per (identity, relay) by default | Never | Subscribing to group events (`kinds:[445]`, `#h:[…]`) and publishing them. | Anything signed by the identity key. |
-| **Oneshot** | One short task, then closed and its circuit retired | Never | Sending gift wraps to other people's inbox relays and the self-copy to one's own. Fetching another person's inbox list, key-package list, or key package just before messaging or inviting them. | Anything long-lived. |
+| **Oneshot** | One short task, then closed and its circuit retired | Never | Sending gift wraps to other people's inbox relays and the self-copy to one's own. Fetching another person's inbox list, relay list, or key package just before messaging or inviting them. | Anything long-lived. |
 
 Rules:
 
@@ -449,7 +448,7 @@ Use the standard machine-readable prefixes in `OK` and `CLOSED` reasons: `duplic
 Run these checks in this order and stop at the first failure. Cheap checks come first so floods cost the relay little.
 
 1. Message size within `max_message_bytes`.
-2. JSON parses and has the exact event shape.
+2. JSON parses and has the exact event shape: an object with exactly the seven NIP-01 fields (`id`, `pubkey`, `created_at`, `kind`, `tags`, `content`, `sig`) and nothing else. The relay checks this itself, because the `nostr` crate's event parser silently ignores unknown fields.
 3. Kind is in the allowlist. Kinds 13, 14, 15, 444 are always rejected.
 4. Per-kind content and tag-count limits.
 5. `created_at` is not more than `created_at_future_secs` ahead of the relay clock. There is **no lower bound**: gift wraps are backdated by design and sync delivers old events.
@@ -750,7 +749,7 @@ Requirements:
 
 Follow the Marmot specs through MDK. Do not reimplement any of it.
 
-- **Key packages.** Each identity publishes MLS key packages (kind 30443; read legacy 443) to the relays in its kind 10051 list, and replaces them as they are consumed or expire.
+- **Key packages.** Each identity publishes MLS key packages (kind 30443) to the write relays in its kind 10002 relay list, and replaces them as they are consumed or expire.
 - **Create and invite.** The creator makes the MLS group, adds members using their key packages (fetched on Oneshot), publishes the commit as a group event, then sends each new member a welcome inside a gift wrap on Oneshot. Publish the commit before the welcome, as the spec requires.
 - **Messages.** Application messages are unsigned inner events, MLS-encrypted, then published as kind 445 under a fresh one-time key with the group's `h` tag, on the Groups class.
 - **Membership changes and key rotation.** Through MDK. Feed incoming group events to MDK in order; when an epoch is missing, fetch the gap before processing further. Follow the spec's rule for resolving competing commits.
@@ -1149,8 +1148,8 @@ default_days = 0             # 0 = keep forever
 1059 = 90
 
 [policy]
-allowed_kinds = [0, 1, 5, 7, 443, 445, 1059, 1111, 1984, 4550,
-                 10000, 10002, 10050, 10051, 30000, 30443, 34550]
+allowed_kinds = [0, 1, 5, 7, 445, 1059, 1111, 1984, 4550,
+                 10000, 10002, 10050, 30000, 30443, 34550]
 reject_unscoped_filters = true
 ```
 

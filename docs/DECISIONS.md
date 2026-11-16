@@ -51,7 +51,7 @@ media specs are vendored at the start of the phase that needs them.
 
 | Topic | Guide says | Spec says | Resolution |
 |---|---|---|---|
-| Marmot kinds 10051 and 443 | Section 6.2 lists kind 10051 (key-package relay list) and legacy kind 443 (key package). | Marmot `transports/nostr.md` ("Migration from kind 10051", change dated 2026-10-05): kind 10051 is no longer part of the protocol; key packages (30443) are published to the relays in the account's kind 10002 list. Kind 443 is not mentioned anywhere in the current spec. | Wire format: the spec wins (R-2). Both kinds are left out of `ALLOWED_KINDS`. Sections 6.2, 7, 11.3 and Appendix A of the guide still mention them and are to be corrected when phase 6 re-verifies Marmot. |
+| Marmot kinds 10051 and 443 | Section 6.2 lists kind 10051 (key-package relay list) and legacy kind 443 (key package). | Marmot `transports/nostr.md` ("Migration from kind 10051", change dated 2026-10-05): kind 10051 is no longer part of the protocol; key packages (30443) are published to the relays in the account's kind 10002 list. Kind 443 is not mentioned anywhere in the current spec. | Wire format: the spec wins (R-2). Both kinds are left out of `ALLOWED_KINDS`. Guide sections 6.2, 7, 11.3 and Appendix A corrected on 2026-11-17 (owner request): key packages go to the kind 10002 write relays. |
 
 ## Dependencies added
 
