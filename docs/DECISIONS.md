@@ -9,7 +9,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | Crate / tool | Version | Date pinned | Notes |
 |---|---|---|---|
 | Rust toolchain | 1.100.0 | 2026-11-17 | Newest stable. Edition 2024, resolver 3. |
-| `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `nip44`, `nip49`, `nip59`; whether key generation also needs `rand` / `os-rng` is decided at first use in phase 1. |
+| `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `os-rng`, `nip44`, `nip49`, `nip59`. |
 | MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6. One newest `nostr` for the whole workspace; no older copy and no isolation module for MDK. If they cannot be combined, ask the owner. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
 | `arti-client` | 0.48.0 | 2026-11-17 | Crate version; the guide's "2.6+" is the Arti release number. Mapping and features: VERIFY in phase 2. |
@@ -43,17 +43,22 @@ media specs are vendored at the start of the phase that needs them.
 | `nostr` feature names | In 0.45.7: `std` (default), `alloc`, `all-nips`, `nip04`, `nip06`, `nip44`, `nip46`, `nip47`, `nip49`, `nip59` (implies `nip44`), `nip60`, `nip98`, `rand`, `os-rng`, `pow-multi-thread`. We enable `std`, `nip44`, `nip49`, `nip59`. PoW (NIP-13) needs no feature. | `cargo info nostr` | 2026-11-17 |
 | `nostr` performs no I/O with the chosen features | No normal dependency of 0.45.7 is an HTTP, socket or async-runtime crate; `reqwest` and `tokio` are dev-dependencies only. Checked from the manifest, not by reading the source; `deny.toml` and the boundary check enforce it from phase 1 on. | crates.io dependency list for `nostr` 0.45.7 | 2026-11-17 |
 | Which `nostr` version MDK requires | Moved to phase 6 (owner decision). Finding on 2026-11-17: published `mdk-core` 0.8.0 requires `nostr ^0.44`; MDK git `5e6d652` is 0.18.0-dev, unpublished, renamed crates, on the fork `erskingardner/rust-nostr` @ `e93cc06`. | crates.io; MDK repository `Cargo.toml` | 2026-11-17 |
+| `nostr` `os-rng` feature | Required: `Keys::generate` and `impl SignEvent for Keys` exist only with `std` + `os-rng` (it pulls in `rand` with the OS random source). Enabled. | `nostr-0.45.7/src/key/mod.rs` | 2026-11-17 |
+| `nostr` 0.45 API used by `ungov-proto` | Events are built with `EventBuilder` and finished through the `FinalizeEvent` / `FinalizeUnsignedEvent` / `SignEvent` traits; PoW is `PowAdapter` (`SingleThreadPow`), which appends a `nonce` tag and does not touch `created_at`. `Event` deserialisation ignores unknown JSON fields, so the relay must check the exact event shape itself (section 9.3 step 2). | `nostr-0.45.7/src/event/`, `src/nips/nip13/` | 2026-11-17 |
+| Kind numbers in section 6.2 (phase 1 item) | Confirmed in the vendored NIPs: 0, 1, 5, 7 (NIP-01/09/25), 13, 1059 (NIP-59), 14, 15, 10050 (NIP-17), 10000, 30000 (NIP-51), 10002 (NIP-65), 22242 (NIP-42). Confirmed in `nostr-protocol/nips@bec0fc8` but not yet vendored (phase 7): 1111 (NIP-22), 1984 (NIP-56), 4550, 34550 (NIP-72). Confirmed in `marmot-protocol/marmot@2c9ba81` (2026-11-15): 444, 445, 30443. **Not confirmed: 443 and 10051** — see conflicts table. Picture/media kinds 20 and 10063 are left for phase 8. | spec texts | 2026-11-17 |
 
 ## Conflicts between guide and specs
 
 | Topic | Guide says | Spec says | Resolution |
 |---|---|---|---|
+| Marmot kinds 10051 and 443 | Section 6.2 lists kind 10051 (key-package relay list) and legacy kind 443 (key package). | Marmot `transports/nostr.md` ("Migration from kind 10051", change dated 2026-10-05): kind 10051 is no longer part of the protocol; key packages (30443) are published to the relays in the account's kind 10002 list. Kind 443 is not mentioned anywhere in the current spec. | Wire format: the spec wins (R-2). Both kinds are left out of `ALLOWED_KINDS`. Sections 6.2, 7, 11.3 and Appendix A of the guide still mention them and are to be corrected when phase 6 re-verifies Marmot. |
 
 ## Dependencies added
 
 | Crate | Why | Opens network? |
 |---|---|---|
 | `sha3` 0.12.0 | SHA3-256 for the v3 onion address checksum (`ungov-proto`); R-3 forbids writing it ourselves. | No |
+| `nostr` 0.45.7 | Event types, IDs, signatures, PoW (section 5). | No (see VERIFY results) |
 
 Each crate gets its row when first used.
 

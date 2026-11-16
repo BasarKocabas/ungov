@@ -17,7 +17,7 @@ unsafe_code = "deny"
 # Internal crates are added here when the first crate depends on them.
 
 # Never "all-nips".
-nostr = { version = "=0.45.7", default-features = false, features = ["std", "nip44", "nip49", "nip59"] }
+nostr = { version = "=0.45.7", default-features = false, features = ["std", "os-rng", "nip44", "nip49", "nip59"] }
 sha3 = { version = "=0.12.0", default-features = false }
 negentropy = "=0.5.3"
 arti-client = "=0.48.0"
