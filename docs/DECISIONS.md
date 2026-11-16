@@ -59,6 +59,9 @@ media specs are vendored at the start of the phase that needs them.
 |---|---|---|
 | `sha3` 0.12.0 | SHA3-256 for the v3 onion address checksum (`ungov-proto`); R-3 forbids writing it ourselves. | No |
 | `nostr` 0.45.7 | Event types, IDs, signatures, PoW (section 5). | No (see VERIFY results) |
+| `tokio` 1.54.1 | Async runtime, Unix sockets, channels (section 5). Features are enabled per crate; `net` only where sockets are legitimate. | Only when our code calls it |
+| `async-trait` 0.1.92 | `dyn Transport` with async methods (section 8.1). | No |
+| `thiserror` 2.0.21 | Error types (section 5). | No |
 
 Each crate gets its row when first used.
 

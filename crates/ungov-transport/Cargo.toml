@@ -9,6 +9,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+ungov-proto.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
+
 [features]
 # INV-11: loopback transport / plain TCP listeners / direct CLI paths. Never in release.
 dev = []

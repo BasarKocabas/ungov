@@ -49,6 +49,12 @@ impl std::error::Error for OnionUrlError {}
 pub struct OnionV3Addr([u8; 32]);
 
 impl OnionV3Addr {
+    /// Every 32-byte key has a well-formed address, so this cannot produce a
+    /// non-onion address. Whether a service exists there is another matter.
+    pub const fn from_public_key(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+
     pub fn public_key(&self) -> &[u8; 32] {
         &self.0
     }
