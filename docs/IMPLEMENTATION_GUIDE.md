@@ -195,14 +195,14 @@ ungov/
 
 ## 5. Technology choices
 
-Versions below are what was current on 2026-11-17. Pin the newest stable release of each at the start of phase 0, record it in `docs/DECISIONS.md`, and upgrade only deliberately.
+Owner's rule: every dependency is on its newest stable release. Pin the newest of each at the start of phase 0, record it in `docs/DECISIONS.md`, and at the start of every later phase update all pins to the newest stable releases (run `./ci.sh`, record the new versions) before writing that phase's code. No dependency may hold another one back on an old version.
 
 | Purpose | Choice | Notes |
 |---|---|---|
-| Nostr primitives | `nostr` crate (rust-nostr) | 0.45.x on the design date; it describes itself as alpha with breaking API changes. Use it for event types, IDs, signatures, filters, NIP-44, NIP-49, NIP-59, and PoW. Enable only the feature flags you need; do not enable an "all NIPs" flag. **VERIFY** feature names. |
+| Nostr primitives | `nostr` crate (rust-nostr) | Always the newest stable release (0.45.7 when phase 0 ran); it describes itself as alpha with breaking API changes. Use it for event types, IDs, signatures, filters, NIP-44, NIP-49, NIP-59, and PoW. Enable only the feature flags you need; do not enable an "all NIPs" flag. **VERIFY** feature names. |
 | Nostr client SDK | **Not used** | Do not depend on `nostr-sdk` or `nostr-relay-pool`. Their connection pooling and automatic behaviours (for example automatic relay authentication) conflict with section 7. We write a thin sync layer over our own transport. |
 | Set reconciliation | `negentropy` crate | For NIP-77. **VERIFY** it matches the protocol version in the vendored NIP-77. |
-| Group encryption | MDK (Marmot Development Kit) | `mdk-core` 0.8.x and its storage crates on the design date; the repository layout was being reorganised. Use only the protocol and storage crates. Never use any MDK component that opens relay connections itself. **VERIFY** the current crate layout, and which `nostr` crate version MDK requires: the whole workspace must use that same `nostr` version. |
+| Group encryption | MDK (Marmot Development Kit) | Not pinned until phase 6; pin the newest MDK then. In phase 0 the only crates.io release (`mdk-core` 0.8.0, May 2026) was outdated and tied to an old `nostr` (0.44), while current MDK lived only in its git repository as unpublished, renamed crates built on a fork of `nostr`. MDK does not dictate the workspace's `nostr` version: if its `nostr` differs from ours at phase 6, keep MDK behind one module in `ungov-core` and pass events across as JSON. Use only the protocol and storage crates. Never use any MDK component that opens relay connections itself. **VERIFY** the current crate layout, source (crates.io or a pinned git revision), and its `nostr` requirement at the start of phase 6. |
 | Tor client | `arti-client` | 2.6+ on the design date. Features needed: onion-service client, vanguards, bridges and pluggable transports, tokio runtime. **VERIFY** feature names and defaults. |
 | Tor onion-service host | System `tor` daemon | See section 8.4. |
 | Async runtime | `tokio` | |
@@ -1188,7 +1188,7 @@ Resolve each before the phase shown.
 | Phase | Item |
 |---|---|
 | 0 | `nostr` crate feature names; that it performs no I/O with the chosen features. |
-| 0 | Which `nostr` version the current MDK release requires; pin the workspace to it. |
+| 6 | Which `nostr` version the newest MDK requires, and whether it is published on crates.io or must be pinned by git revision. |
 | 1 | Every kind number in section 6.2 against the vendored specs. |
 | 1 | `rusqlite` SQLCipher feature name and build on Fedora 44. |
 | 2 | `arti-client` feature names for onion-service client, vanguards, bridges, pluggable transports. |

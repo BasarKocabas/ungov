@@ -9,8 +9,8 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | Crate / tool | Version | Date pinned | Notes |
 |---|---|---|---|
 | Rust toolchain | 1.100.0 | 2026-11-17 | Newest stable. Edition 2024, resolver 3. |
-| `nostr` | 0.44.8 | 2026-11-17 | Checked. **Not** the newest (0.45.7): `mdk-core` 0.8.0 requires `^0.44` and the workspace must share one `nostr` version. Features: `std`, `nip44`, `nip49`, `nip59`. |
-| `mdk-core` | 0.8.0 | 2026-11-17 | Newest on crates.io (published 2026-05-04). See "Questions for the owner". Full VERIFY in phase 6. |
+| `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `nip44`, `nip49`, `nip59`; whether key generation also needs `rand` / `os-rng` is decided at first use in phase 1. |
+| MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6; it does not constrain `nostr`. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
 | `arti-client` | 0.48.0 | 2026-11-17 | Crate version; the guide's "2.6+" is the Arti release number. Mapping and features: VERIFY in phase 2. |
 | `tokio` | 1.54.1 | 2026-11-17 | |
@@ -40,9 +40,9 @@ media specs are vendored at the start of the phase that needs them.
 
 | Item | Result | Evidence (link or doc section) | Date |
 |---|---|---|---|
-| `nostr` feature names | In 0.44.8: `std` (default), `alloc`, `all-nips`, `nip03`, `nip04`, `nip06`, `nip44`, `nip46`, `nip47`, `nip49`, `nip57`, `nip59` (implies `nip44`), `nip60`, `nip96`, `nip98`, `pow-multi-thread`. We enable `std`, `nip44`, `nip49`, `nip59`. PoW (NIP-13) needs no feature. | `cargo info nostr@0.44` | 2026-11-17 |
-| `nostr` performs no I/O with the chosen features | No normal dependency of 0.44.8 is an HTTP, socket or async-runtime crate; `reqwest` and `tokio` are dev-dependencies only. With our features the optional crates pulled in are `base64`, `chacha20`, `chacha20poly1305`, `scrypt`, `unicode-normalization`, `zeroize`, `url`. Checked from the manifest, not by reading the source; `deny.toml` and the boundary check enforce it from phase 1 on. | crates.io dependency list for `nostr` 0.44.8 | 2026-11-17 |
-| Which `nostr` version MDK requires | `mdk-core` 0.8.0 (newest published) requires `nostr ^0.44` with `nip44`, `std`. Workspace pinned to 0.44.8. | crates.io dependency list for `mdk-core` 0.8.0 | 2026-11-17 |
+| `nostr` feature names | In 0.45.7: `std` (default), `alloc`, `all-nips`, `nip04`, `nip06`, `nip44`, `nip46`, `nip47`, `nip49`, `nip59` (implies `nip44`), `nip60`, `nip98`, `rand`, `os-rng`, `pow-multi-thread`. We enable `std`, `nip44`, `nip49`, `nip59`. PoW (NIP-13) needs no feature. | `cargo info nostr` | 2026-11-17 |
+| `nostr` performs no I/O with the chosen features | No normal dependency of 0.45.7 is an HTTP, socket or async-runtime crate; `reqwest` and `tokio` are dev-dependencies only. Checked from the manifest, not by reading the source; `deny.toml` and the boundary check enforce it from phase 1 on. | crates.io dependency list for `nostr` 0.45.7 | 2026-11-17 |
+| Which `nostr` version MDK requires | Moved to phase 6 (owner decision). Finding on 2026-11-17: published `mdk-core` 0.8.0 requires `nostr ^0.44`; MDK git `5e6d652` is 0.18.0-dev, unpublished, renamed crates, on the fork `erskingardner/rust-nostr` @ `e93cc06`. | crates.io; MDK repository `Cargo.toml` | 2026-11-17 |
 
 ## Conflicts between guide and specs
 
@@ -65,6 +65,6 @@ None are compiled in yet: phase 0 crates are empty. Each crate gets its row when
 
 | Date | Question | Answer |
 |---|---|---|
-| 2026-11-17 | **MDK has moved away from what the guide assumes.** The MDK repository (`marmot-protocol/mdk` @ `5e6d652`, 2026-11-16) no longer contains `mdk-core`: it is a 0.18.0-dev workspace of differently named crates (`cgka-engine`, `storage-sqlite`, `transport-nostr`, …) marked `publish = false`, built against a git fork of rust-nostr (`erskingardner/rust-nostr` @ `e93cc06`), not a crates.io release. The only crates.io MDK is `mdk-core` 0.8.0 from 2026-05-04, on `nostr` 0.44. Options for phase 6: (a) stay on published `mdk-core` 0.8.0 (stale by six months, keeps us on `nostr` 0.44); (b) depend on MDK by git revision and move the whole workspace to its `nostr` fork; (c) wait for a new published release. Phases 1–5 are unaffected except that they use `nostr` 0.44.8 instead of 0.45.7. | |
+| 2026-11-17 | MDK's published release is outdated and pins an old `nostr`; current MDK is git-only. What to do? | Always use the newest version of every dependency. `nostr` moved to 0.45.7; MDK is chosen fresh at phase 6. Guide sections 5 and Appendix C edited accordingly. |
 | 2026-11-17 | Project licence? Crates are `publish = false` with no licence, and `deny.toml` skips the licence check for them. | |
 | 2026-11-17 | `Cargo.toml` allows the `unused_workspace_dependencies` cargo lint so that pins can be recorded before first use. Acceptable, or should pins live only in this file until used? | |
