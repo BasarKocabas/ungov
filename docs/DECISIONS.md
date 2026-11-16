@@ -10,7 +10,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 |---|---|---|---|
 | Rust toolchain | 1.100.0 | 2026-11-17 | Newest stable. Edition 2024, resolver 3. |
 | `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `nip44`, `nip49`, `nip59`; whether key generation also needs `rand` / `os-rng` is decided at first use in phase 1. |
-| MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6; it does not constrain `nostr`. Guide section 5 updated. |
+| MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6. One newest `nostr` for the whole workspace; no older copy and no isolation module for MDK. If they cannot be combined, ask the owner. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
 | `arti-client` | 0.48.0 | 2026-11-17 | Crate version; the guide's "2.6+" is the Arti release number. Mapping and features: VERIFY in phase 2. |
 | `tokio` | 1.54.1 | 2026-11-17 | |
@@ -66,6 +66,6 @@ Each crate gets its row when first used.
 
 | Date | Question | Answer |
 |---|---|---|
-| 2026-11-17 | MDK's published release is outdated and pins an old `nostr`; current MDK is git-only. What to do? | Always use the newest version of every dependency. `nostr` moved to 0.45.7; MDK is chosen fresh at phase 6. Guide sections 5 and Appendix C edited accordingly. |
+| 2026-11-17 | MDK's published release is outdated and pins an old `nostr`; current MDK is git-only. What to do? | Always use the newest version of every dependency. `nostr` moved to 0.45.7; MDK is chosen fresh at phase 6. No older library copies and no isolation of MDK behind a module; an incompatibility is escalated to the owner. Guide sections 5 and Appendix C edited accordingly. |
 | 2026-11-17 | Project licence? Crates are `publish = false` with no licence, and `deny.toml` skips the licence check for them. | |
 | 2026-11-17 | `Cargo.toml` allows the `unused_workspace_dependencies` cargo lint so that pins can be recorded before first use. Acceptable, or should pins live only in this file until used? | |
