@@ -53,8 +53,9 @@ media specs are vendored at the start of the phase that needs them.
 
 | Crate | Why | Opens network? |
 |---|---|---|
+| `sha3` 0.12.0 | SHA3-256 for the v3 onion address checksum (`ungov-proto`); R-3 forbids writing it ourselves. | No |
 
-None are compiled in yet: phase 0 crates are empty. Each crate gets its row when first used.
+Each crate gets its row when first used.
 
 ## Measurements
 
