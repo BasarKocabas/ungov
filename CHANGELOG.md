@@ -1,0 +1,12 @@
+# Changelog
+
+## Unreleased
+
+### Phase 0 — Foundations
+
+- Workspace of nine crates (section 4.2), toolchain pinned to Rust 1.100.0.
+- Dependency versions pinned in `Cargo.toml`; `docs/DECISIONS.md` started.
+- NIPs for phases 1–4 vendored into `docs/specs/nips/`.
+- `clippy.toml`, `deny.toml` and `./ci.sh` (format, clippy, deny, audit, tests,
+  dependency-boundary check, INV-11 check).
+- `dev` feature guard: a release build with `--features dev` fails to compile (INV-11).

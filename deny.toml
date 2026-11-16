@@ -1,0 +1,32 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0"]
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true   # workspace crates are publish = false; project licence not chosen yet
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+# Guide section 14.2: nothing that opens connections on its own (INV-1, section 7).
+deny = [
+  { crate = "reqwest" },
+  { crate = "ureq" },
+  { crate = "isahc" },
+  { crate = "curl" },
+  { crate = "surf" },
+  { crate = "attohttpc" },
+  { crate = "nostr-sdk" },
+  { crate = "nostr-relay-pool" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

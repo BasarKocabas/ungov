@@ -1,0 +1,10 @@
+[package]
+name = "ungov-ipc"
+description = "IPC message types and a client. No network dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

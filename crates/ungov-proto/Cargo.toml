@@ -1,0 +1,10 @@
+[package]
+name = "ungov-proto"
+description = "Onion URL types, event helpers, validation, PoW, policy. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

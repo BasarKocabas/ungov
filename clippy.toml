@@ -1,0 +1,12 @@
+# Guide section 14.2. Legitimate uses inside ungov-transport and the dev
+# listener carry an explicit #[allow] with a comment.
+disallowed-methods = [
+  { path = "std::net::TcpStream::connect",              reason = "INV-1: use ungov-transport" },
+  { path = "std::net::TcpStream::connect_timeout",      reason = "INV-1" },
+  { path = "tokio::net::TcpStream::connect",            reason = "INV-1" },
+  { path = "std::net::UdpSocket::bind",                 reason = "INV-1" },
+  { path = "tokio::net::UdpSocket::bind",               reason = "INV-1" },
+  { path = "tokio::net::lookup_host",                   reason = "INV-1: no DNS" },
+  { path = "std::net::ToSocketAddrs::to_socket_addrs",  reason = "INV-1: no DNS" },
+  { path = "tokio_tungstenite::connect_async",          reason = "INV-1: wrap a transport stream" },
+]

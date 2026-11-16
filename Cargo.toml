@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+# All versions are pinned here, exactly (guide section 5, rule R-4).
+# Rationale and VERIFY results for each: docs/DECISIONS.md.
+[workspace.dependencies]
+# Internal crates are added here when the first crate depends on them.
+
+# Must equal the version MDK requires (mdk-core 0.8.0 -> nostr ^0.44). Never "all-nips".
+nostr = { version = "=0.44.8", default-features = false, features = ["std", "nip44", "nip49", "nip59"] }
+negentropy = "=0.5.3"
+mdk-core = "=0.8.0"
+arti-client = "=0.48.0"
+tokio = "=1.54.1"
+tokio-tungstenite = { version = "=0.30.0", default-features = false }
+hyper = { version = "=1.12.0", default-features = false }
+rusqlite = "=0.43.0"
+argon2 = "=0.6.0"
+hkdf = "=0.13.0"
+sha2 = "=0.11.1"
+chacha20poly1305 = "=0.11.0"
+zeroize = "=1.9.1"
+secrecy = "=0.10.3"
+serde = "=1.0.229"
+serde_json = "=1.0.154"
+toml = "=1.2.1"
+thiserror = "=2.0.21"
+tracing = "=0.1.44"
+clap = "=4.6.7"
+async-trait = "=0.1.92"
+gpui = "=0.2.2"
+proptest = "=1.12.0"
+criterion = "=0.8.2"
+
+# Pins above are recorded ahead of first use (phase 0, task 2).
+# Remove this allow once every pinned crate is in use (phase 6).
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
