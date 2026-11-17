@@ -8,3 +8,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+nostr.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "cache"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

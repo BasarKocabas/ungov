@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ef1383b1887bf4903e82ade681c5d3a6d446b659e9c6eb76b08dfd9725a2f205 # shrinks to specs = [EventSpec { author: 0, kind: 0, at: 14, tags: [], expires: None }], fspecs = [FilterSpec { ids: None, authors: None, kinds: None, tags: [], since: Some(14), until: None, limit: None }]
+cc 6c833fde48f2feb86f5d1a5f93d7b097dbb108f94cd4b010e1bedccad3409b65 # shrinks to specs = [EventSpec { author: 0, kind: 0, at: 15, tags: [], expires: None }, EventSpec { author: 0, kind: 0, at: 15, tags: [], expires: None }, EventSpec { author: 0, kind: 0, at: 15, tags: [], expires: None }, EventSpec { author: 0, kind: 0, at: 15, tags: [], expires: None }, EventSpec { author: 0, kind: 0, at: 15, tags: [], expires: None }], fspecs = [FilterSpec { ids: None, authors: None, kinds: None, tags: [], since: None, until: None, limit: Some(1) }]

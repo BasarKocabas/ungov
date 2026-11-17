@@ -24,8 +24,9 @@ negentropy = "=0.5.3"
 arti-client = "=0.48.0"
 tokio = { version = "=1.54.1", default-features = false }
 tokio-tungstenite = { version = "=0.30.0", default-features = false }
+httparse = "=1.10.1"
 hyper = { version = "=1.12.0", default-features = false }
-rusqlite = "=0.43.0"
+rusqlite = { version = "=0.43.0", default-features = false }
 argon2 = "=0.6.0"
 hkdf = "=0.13.0"
 sha2 = "=0.11.1"
@@ -42,6 +43,7 @@ async-trait = "=0.1.92"
 gpui = "=0.2.2"
 proptest = "=1.12.0"
 criterion = "=0.8.2"
+tempfile = "=3.27.0"
 
 # Pins above are recorded ahead of first use (phase 0, task 2).
 # Remove this allow once every pinned crate is in use (phase 5).

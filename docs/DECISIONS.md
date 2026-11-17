@@ -16,7 +16,9 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
-| `rusqlite` | 0.43.0 | 2026-11-17 | SQLCipher feature name: VERIFY in phase 1. |
+| `rusqlite` | 0.43.0 | 2026-11-17 | Checked (see VERIFY results). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
+| `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
+| `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
 | `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.1 | 2026-11-17 | |
 | `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
 | `zeroize` / `secrecy` | 1.9.1 / 0.10.3 | 2026-11-17 | |
@@ -47,6 +49,9 @@ media specs are vendored at the start of the phase that needs them.
 | `nostr` 0.45 API used by `ungov-proto` | Events are built with `EventBuilder` and finished through the `FinalizeEvent` / `FinalizeUnsignedEvent` / `SignEvent` traits; PoW is `PowAdapter` (`SingleThreadPow`), which appends a `nonce` tag and does not touch `created_at`. `Event` deserialisation ignores unknown JSON fields, so the relay must check the exact event shape itself (section 9.3 step 2). | `nostr-0.45.7/src/event/`, `src/nips/nip13/` | 2026-11-17 |
 | Kind numbers in section 6.2 (phase 1 item) | Confirmed in the vendored NIPs: 0, 1, 5, 7 (NIP-01/09/25), 13, 1059 (NIP-59), 14, 15, 10050 (NIP-17), 10000, 30000 (NIP-51), 10002 (NIP-65), 22242 (NIP-42). Confirmed in `nostr-protocol/nips@bec0fc8` but not yet vendored (phase 7): 1111 (NIP-22), 1984 (NIP-56), 4550, 34550 (NIP-72). Confirmed in `marmot-protocol/marmot@2c9ba81` (2026-11-15): 444, 445, 30443. **Not confirmed: 443 and 10051** — see conflicts table. Picture/media kinds 20 and 10063 are left for phase 8. | spec texts | 2026-11-17 |
 
+| `rusqlite` SQLCipher feature (phase 1 item) | 0.43.0 features: `bundled-sqlcipher` (builds SQLCipher 4.20.0 / SQLite 3.54.1 from source, links system OpenSSL), `bundled-sqlcipher-vendored-openssl`, `sqlcipher` (links a system libsqlcipher). Build on Fedora 44 fails without `openssl-devel` (`openssl/crypto.h: No such file`); section 15 already lists that package. Not installed on the dev machine yet; needed in phase 3 (client vault), not by the relay. | `rusqlite-0.43.0/Cargo.toml`; test build | 2026-11-18 |
+| `nostr` filter semantics | `Filter::match_event`: empty `ids`/`authors`/`kinds` set = no constraint; empty tag-value set = match nothing; tags AND across letters, OR within. Unknown filter keys are ignored. The relay's SQL path mirrors this (property test). `Event::is_expired_at` treats `expiration == now` as not expired; the relay treats it as expired (NIP-40: "at which the message SHOULD be considered expired"). | `nostr-0.45.7/src/filter/mod.rs`, `src/event/mod.rs` | 2026-11-18 |
+
 ## Conflicts between guide and specs
 
 | Topic | Guide says | Spec says | Resolution |
@@ -62,6 +67,10 @@ media specs are vendored at the start of the phase that needs them.
 | `tokio` 1.54.1 | Async runtime, Unix sockets, channels (section 5). Features are enabled per crate; `net` only where sockets are legitimate. | Only when our code calls it |
 | `async-trait` 0.1.92 | `dyn Transport` with async methods (section 8.1). | No |
 | `thiserror` 2.0.21 | Error types (section 5). | No |
+
+| `rusqlite` 0.43.0 (`bundled`, `cache`) | Relay storage (section 9.9). Bundled so the SQLite version is the same everywhere. | No |
+| `proptest` 1.12.0 | Property test of the relay query path (dev only). | No |
+| `tempfile` 3.27.0 | Temporary databases in tests (dev only). | No |
 
 Each crate gets its row when first used.
 

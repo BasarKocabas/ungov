@@ -1,1 +1,3 @@
-//! Relay logic as a library.
+//! Relay logic as a library (guide section 9). The binary lives in `ungov-relayd`.
+
+pub mod store;
