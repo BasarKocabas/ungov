@@ -454,7 +454,7 @@ Run these checks in this order and stop at the first failure. Cheap checks come 
 5. `created_at` is not more than `created_at_future_secs` ahead of the relay clock. There is **no lower bound**: gift wraps are backdated by design and sync delivers old events.
 6. Expiration tag (NIP-40) is not already in the past.
 7. Event ID already known: reply `OK true` with `duplicate:` and stop.
-8. Event ID is recent in the in-memory rejected-ID cache: reject.
+8. The same event was rejected recently: reject. The in-memory cache is keyed by a hash of the whole event, not by its claimed ID, so a forged copy cannot block the real event.
 9. Proof-of-work difficulty, counted from the ID, meets the minimum for that kind. If the event commits to a target difficulty in its nonce tag, that target must also meet the minimum.
 10. Rate limits for the connection and for the author key.
 11. Recompute the ID from the canonical serialisation and compare.
@@ -511,7 +511,7 @@ These are starting values. Tune them from measurements in phase 9.
 
 - **Backpressure.** Each connection has a bounded outbound queue. If it fills, close the slowest subscription with `CLOSED rate-limited:`; if it fills again, close the connection. Never buffer without bound.
 - **Single writer.** One writer task owns the SQLite write connection and group-commits batches. Readers use a pool of read-only connections.
-- **Caches.** An in-memory set of recently seen event IDs and one of recently rejected IDs, both bounded.
+- **Caches.** An in-memory set of recently seen event IDs and one of recently rejected events (keyed by a hash of the whole event), both bounded.
 - **Expiry and retention.** A background task deletes expired events (NIP-40) and events past retention.
 - **Logging.** By default, log only aggregate counters. There are no IP addresses to log; do not log per-connection activity or public keys at `info`.
 
@@ -557,7 +557,7 @@ CREATE TABLE tag (                      -- single-letter tags only
 );
 CREATE INDEX tag_lookup ON tag (name, value, created_at DESC);
 
-CREATE TABLE deleted (id BLOB PRIMARY KEY, pubkey BLOB NOT NULL);
+CREATE TABLE deleted (id BLOB NOT NULL, pubkey BLOB NOT NULL, PRIMARY KEY (id, pubkey));
 CREATE TABLE banned_key (pubkey BLOB PRIMARY KEY, note TEXT);
 ```
 

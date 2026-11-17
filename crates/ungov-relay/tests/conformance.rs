@@ -1,0 +1,616 @@
+//! Phase 1 acceptance: relay conformance over an in-process WebSocket.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use nostr::event::{
+    Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, SignEvent, Tag,
+};
+use nostr::key::Keys;
+use nostr::nips::nip01::Coordinate;
+use nostr::types::Timestamp;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use ungov_relay::config::Config;
+use ungov_relay::conn;
+use ungov_relay::relay::Relay;
+
+const EPHEMERAL: u16 = 20_001;
+
+/// Relaxed limits so tests only hit the limit they are about.
+fn test_config(dir: &tempfile::TempDir) -> Config {
+    let mut cfg = Config::default();
+    cfg.storage.path = dir.path().join("relay.db");
+    cfg.pow.default_min_bits = 0;
+    cfg.pow.kind.clear();
+    cfg.rate.events_burst = 1000;
+    cfg.rate.events_per_minute_per_connection = 60_000;
+    cfg.rate.reqs_per_minute_per_connection = 60_000;
+    cfg.rate.events_per_hour_per_key = 100_000;
+    cfg.policy.allowed_kinds.push(EPHEMERAL);
+    cfg
+}
+
+struct Harness {
+    relay: Arc<Relay>,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new(tweak: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(&dir);
+        tweak(&mut cfg);
+        Self {
+            relay: Relay::open(cfg).unwrap(),
+            _dir: dir,
+        }
+    }
+
+    fn raw(&self) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        tokio::spawn(conn::serve(self.relay.clone(), server));
+        client
+    }
+
+    async fn client(&self) -> Client {
+        let (ws, _) = tokio_tungstenite::client_async("ws://relay.invalid/", self.raw())
+            .await
+            .unwrap();
+        Client { ws }
+    }
+}
+
+struct Client {
+    ws: WebSocketStream<DuplexStream>,
+}
+
+impl Client {
+    async fn send(&mut self, v: Value) {
+        self.ws.send(Message::text(v.to_string())).await.unwrap();
+    }
+
+    async fn send_text(&mut self, t: String) {
+        self.ws.send(Message::text(t)).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Value {
+        self.try_recv(Duration::from_secs(5))
+            .await
+            .expect("no message from relay")
+    }
+
+    async fn try_recv(&mut self, wait: Duration) -> Option<Value> {
+        loop {
+            match tokio::time::timeout(wait, self.ws.next()).await.ok()?? {
+                Ok(Message::Text(t)) => return Some(serde_json::from_str(t.as_str()).unwrap()),
+                Ok(Message::Close(_)) | Err(_) => return None,
+                Ok(_) => continue,
+            }
+        }
+    }
+
+    /// Publish and return `(accepted, message)` from the `OK`.
+    async fn publish(&mut self, e: &Event) -> (bool, String) {
+        self.send_text(format!(r#"["EVENT",{}]"#, e.as_json()))
+            .await;
+        let ok = self.recv().await;
+        assert_eq!(ok[0], "OK", "{ok}");
+        assert_eq!(ok[1], e.id.to_hex());
+        (
+            ok[2].as_bool().unwrap(),
+            ok[3].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn publish_raw(&mut self, raw: Value) -> Value {
+        self.send(json!(["EVENT", raw])).await;
+        self.recv().await
+    }
+
+    /// Send a REQ and collect events until EOSE. Returns `Err(reason)` on CLOSED.
+    async fn req(&mut self, sub: &str, filters: Vec<Value>) -> Result<Vec<Event>, String> {
+        let mut msg = vec![json!("REQ"), json!(sub)];
+        msg.extend(filters);
+        self.send(Value::Array(msg)).await;
+        let mut out = Vec::new();
+        loop {
+            let m = self.recv().await;
+            match m[0].as_str().unwrap() {
+                "EVENT" => out.push(serde_json::from_value(m[2].clone()).unwrap()),
+                "EOSE" => return Ok(out),
+                "CLOSED" => return Err(m[2].as_str().unwrap().to_string()),
+                other => panic!("unexpected {other}: {m}"),
+            }
+        }
+    }
+}
+
+fn note(keys: &Keys, kind: u16, content: &str, tags: Vec<Tag>) -> Event {
+    note_at(keys, kind, content, tags, Timestamp::now())
+}
+
+fn note_at(keys: &Keys, kind: u16, content: &str, tags: Vec<Tag>, at: Timestamp) -> Event {
+    EventBuilder::new(Kind::from_u16(kind), content)
+        .tags(tags)
+        .custom_created_at(at)
+        .finalize(keys)
+        .unwrap()
+}
+
+fn ids(events: &[Event]) -> Vec<String> {
+    events.iter().map(|e| e.id.to_hex()).collect()
+}
+
+fn prefix(msg: &str) -> &str {
+    msg.split(':').next().unwrap()
+}
+
+#[tokio::test]
+async fn valid_event_is_stored_and_returned() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let e = note(&k, 1, "hello", vec![]);
+    assert_eq!(c.publish(&e).await, (true, String::new()));
+    let got = c
+        .req("s", vec![json!({"authors": [k.public_key().to_hex()]})])
+        .await
+        .unwrap();
+    assert_eq!(got, vec![e]);
+}
+
+#[tokio::test]
+async fn bad_id_and_bad_signature_are_rejected() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let e = note(&k, 1, "hello", vec![]);
+
+    let mut tampered: Value = serde_json::from_str(&e.as_json()).unwrap();
+    tampered["content"] = json!("changed");
+    let ok = c.publish_raw(tampered).await;
+    assert_eq!(
+        (ok[2].as_bool(), prefix(ok[3].as_str().unwrap())),
+        (Some(false), "invalid")
+    );
+    assert!(ok[3].as_str().unwrap().contains("id"), "{ok}");
+
+    let other = note(&k, 1, "other", vec![]);
+    let mut bad_sig: Value = serde_json::from_str(&e.as_json()).unwrap();
+    bad_sig["sig"] = json!(other.sig.to_string());
+    let ok = c.publish_raw(bad_sig).await;
+    assert_eq!(ok[2], false);
+    assert_eq!(ok[3], "invalid: bad signature");
+
+    assert!(
+        c.req("s", vec![json!({"kinds": [1]})])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn extra_field_is_rejected() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let e = note(&Keys::generate(), 1, "x", vec![]);
+    let mut v: Value = serde_json::from_str(&e.as_json()).unwrap();
+    v["extra"] = json!(1);
+    let reply = c.publish_raw(v).await;
+    assert_eq!(reply[0], "NOTICE");
+    assert!(reply[1].as_str().unwrap().starts_with("invalid:"));
+}
+
+#[tokio::test]
+async fn duplicate_is_acknowledged() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let e = note(&Keys::generate(), 1, "x", vec![]);
+    c.publish(&e).await;
+    let (ok, msg) = c.publish(&e).await;
+    assert!(ok);
+    assert_eq!(prefix(&msg), "duplicate");
+}
+
+#[tokio::test]
+async fn replaceable_and_addressable_replacement() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let t = Timestamp::now().as_secs();
+    let old = note_at(&k, 0, "old", vec![], Timestamp::from_secs(t - 10));
+    let new = note_at(&k, 0, "new", vec![], Timestamp::from_secs(t));
+    c.publish(&new).await;
+    assert_eq!(prefix(&c.publish(&old).await.1), "duplicate");
+    let got = c.req("a", vec![json!({"kinds": [0]})]).await.unwrap();
+    assert_eq!(ids(&got), ids(&[new]));
+
+    // Same timestamp: the lowest ID wins whatever the arrival order.
+    let a = note_at(
+        &k,
+        30000,
+        "a",
+        vec![Tag::identifier("list")],
+        Timestamp::from_secs(t),
+    );
+    let b = note_at(
+        &k,
+        30000,
+        "b",
+        vec![Tag::identifier("list")],
+        Timestamp::from_secs(t),
+    );
+    let (lo, hi) = if a.id < b.id { (a, b) } else { (b, a) };
+    c.publish(&hi).await;
+    c.publish(&lo).await;
+    c.publish(&hi).await;
+    let got = c.req("b", vec![json!({"kinds": [30000]})]).await.unwrap();
+    assert_eq!(ids(&got), ids(&[lo]));
+}
+
+#[tokio::test]
+async fn ephemeral_is_relayed_not_stored() {
+    let h = Harness::new(|_| {});
+    let mut listener = h.client().await;
+    listener
+        .req("live", vec![json!({"kinds": [EPHEMERAL]})])
+        .await
+        .unwrap();
+    let mut c = h.client().await;
+    let e = note(&Keys::generate(), EPHEMERAL, "now", vec![]);
+    assert!(c.publish(&e).await.0);
+    let pushed = listener.recv().await;
+    assert_eq!(pushed[2]["id"], e.id.to_hex());
+    assert!(
+        c.req("s", vec![json!({"kinds": [EPHEMERAL]})])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn deletion_by_author_only_and_no_reinsert() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let e = note(&k, 1, "oops", vec![]);
+    c.publish(&e).await;
+    let filter = json!({"ids": [e.id.to_hex()]});
+
+    c.publish(&note(&Keys::generate(), 5, "", vec![Tag::event(e.id)]))
+        .await;
+    assert_eq!(
+        c.req("a", vec![filter.clone()]).await.unwrap().len(),
+        1,
+        "another key cannot delete"
+    );
+
+    c.publish(&note(&k, 5, "", vec![Tag::event(e.id)])).await;
+    assert!(c.req("b", vec![filter.clone()]).await.unwrap().is_empty());
+
+    let (ok, msg) = c.publish(&e).await;
+    assert!(!ok);
+    assert_eq!(prefix(&msg), "blocked");
+    assert!(c.req("c", vec![filter]).await.unwrap().is_empty());
+
+    // Addressable by coordinate.
+    let list = note(&k, 30000, "", vec![Tag::identifier("x")]);
+    c.publish(&list).await;
+    let coord = Coordinate::new(Kind::from_u16(30000), k.public_key()).identifier("x");
+    c.publish(&note(&k, 5, "", vec![Tag::coordinate(coord, None)]))
+        .await;
+    assert!(
+        c.req("d", vec![json!({"kinds": [30000]})])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn expired_event_rejected_and_not_served() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let past = note(
+        &k,
+        1,
+        "",
+        vec![Tag::expiration(Timestamp::from_secs(now - 1))],
+    );
+    let (ok, msg) = c.publish(&past).await;
+    assert!(!ok);
+    assert_eq!(msg, "invalid: event has expired");
+
+    let soon = note(
+        &k,
+        1,
+        "",
+        vec![Tag::expiration(Timestamp::from_secs(now + 2))],
+    );
+    assert!(c.publish(&soon).await.0);
+    assert_eq!(
+        c.req("a", vec![json!({"kinds": [1]})]).await.unwrap().len(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    assert!(
+        c.req("b", vec![json!({"kinds": [1]})])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn disallowed_kinds_are_rejected() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    for kind in [4, 14, 444, 9735] {
+        let (ok, msg) = c.publish(&note(&k, kind, "", vec![])).await;
+        assert!(!ok);
+        assert_eq!(prefix(&msg), "blocked", "kind {kind}");
+    }
+}
+
+#[tokio::test]
+async fn live_subscription_after_eose_and_close_stops_it() {
+    let h = Harness::new(|_| {});
+    let mut sub = h.client().await;
+    assert!(
+        sub.req("feed", vec![json!({"kinds": [1]})])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut pubr = h.client().await;
+    let k = Keys::generate();
+
+    let e1 = note(&k, 1, "one", vec![]);
+    pubr.publish(&e1).await;
+    pubr.publish(&note(&k, 7, "not matching", vec![])).await;
+    let m = sub.recv().await;
+    assert_eq!(
+        (m[0].as_str(), m[1].as_str()),
+        (Some("EVENT"), Some("feed"))
+    );
+    assert_eq!(m[2]["id"], e1.id.to_hex());
+
+    sub.send(json!(["CLOSE", "feed"])).await;
+    // Round-trip something so the CLOSE is processed before the next publish.
+    sub.req("ping", vec![json!({"ids": [e1.id.to_hex()]})])
+        .await
+        .unwrap();
+    pubr.publish(&note(&k, 1, "two", vec![])).await;
+    assert_eq!(sub.try_recv(Duration::from_millis(300)).await, None);
+}
+
+#[tokio::test]
+async fn nip11_document() {
+    let h = Harness::new(|c| c.info.name = "test relay".into());
+    let mut s = h.raw();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nAccept: application/nostr+json\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).await.unwrap();
+    assert!(buf.starts_with("HTTP/1.1 200 OK"), "{buf}");
+    let body: Value = serde_json::from_str(buf.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["name"], "test relay");
+    assert_eq!(body["limitation"]["max_subscriptions"], 20);
+}
+
+// ---- Section 9.6 limits, each with its reason prefix ----
+
+#[tokio::test]
+async fn limit_message_and_event_size_content_and_tags() {
+    let h = Harness::new(|c| {
+        c.limits.max_message_bytes = 4000;
+        c.limits.max_event_bytes = 2000;
+        c.limits.max_event_tags = 5;
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+
+    c.send_text(format!(r#"["EVENT",{{"pad":"{}"}}]"#, "x".repeat(5000)))
+        .await;
+    let m = c.recv().await;
+    assert_eq!(m, json!(["NOTICE", "invalid: message too large"]));
+
+    let (ok, msg) = c.publish(&note(&k, 1984, &"x".repeat(2500), vec![])).await;
+    assert_eq!((ok, msg.as_str()), (false, "invalid: event too large"));
+
+    // Kind 7 content is capped at 1024 bytes by default.
+    let (ok, msg) = c.publish(&note(&k, 7, &"x".repeat(1100), vec![])).await;
+    assert_eq!((ok, msg.as_str()), (false, "invalid: content too large"));
+
+    let tags = (0..6).map(|i| Tag::hashtag(i.to_string())).collect();
+    let (ok, msg) = c.publish(&note(&k, 1, "", tags)).await;
+    assert_eq!((ok, msg.as_str()), (false, "invalid: too many tags"));
+}
+
+#[tokio::test]
+async fn limit_created_at_future() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let far = note_at(&k, 1, "", vec![], Timestamp::from_secs(now + 1000));
+    assert_eq!(prefix(&c.publish(&far).await.1), "invalid");
+    // No lower bound.
+    let old = note_at(&k, 1, "", vec![], Timestamp::from_secs(1_000_000));
+    assert!(c.publish(&old).await.0);
+}
+
+#[tokio::test]
+async fn limit_min_pow_including_committed_target() {
+    let h = Harness::new(|c| {
+        c.pow.default_min_bits = 8;
+        c.pow.kind.insert(1059, 12);
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+
+    // Find an unmined event that misses 8 bits (almost all do).
+    let weak = (0..)
+        .map(|i| note(&k, 1, &i.to_string(), vec![]))
+        .find(|e| ungov_proto::pow::difficulty(&e.id) < 8)
+        .unwrap();
+    let (ok, msg) = c.publish(&weak).await;
+    assert_eq!((ok, prefix(&msg)), (false, "pow"));
+
+    let mined = |kind: u16, bits: u8| {
+        let unsigned =
+            EventBuilder::new(Kind::from_u16(kind), "").finalize_unsigned(k.public_key());
+        k.sign_event(ungov_proto::pow::mine(unsigned, bits))
+            .unwrap()
+    };
+    assert!(c.publish(&mined(1, 8)).await.0);
+    // Kind 1059 needs 12: an event committing to 8 fails even if its ID happens to have more.
+    let (ok, msg) = c.publish(&mined(1059, 8)).await;
+    assert_eq!((ok, prefix(&msg)), (false, "pow"));
+    assert!(c.publish(&mined(1059, 12)).await.0);
+}
+
+#[tokio::test]
+async fn limit_events_per_connection_and_per_key() {
+    let h = Harness::new(|c| {
+        c.rate.events_burst = 3;
+        c.rate.events_per_minute_per_connection = 1;
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    for i in 0..3 {
+        assert!(c.publish(&note(&k, 1, &i.to_string(), vec![])).await.0);
+    }
+    let (ok, msg) = c.publish(&note(&k, 1, "4", vec![])).await;
+    assert_eq!(
+        (ok, msg.as_str()),
+        (false, "rate-limited: too many events on this connection")
+    );
+
+    let h = Harness::new(|c| c.rate.events_per_hour_per_key = 2);
+    let k = Keys::generate();
+    for i in 0..2 {
+        // A fresh connection each time: only the per-key limit applies.
+        assert!(
+            h.client()
+                .await
+                .publish(&note(&k, 1, &i.to_string(), vec![]))
+                .await
+                .0
+        );
+    }
+    let (ok, msg) = h.client().await.publish(&note(&k, 1, "3", vec![])).await;
+    assert_eq!(
+        (ok, msg.as_str()),
+        (false, "rate-limited: too many events from this key")
+    );
+}
+
+#[tokio::test]
+async fn limit_subscriptions_filters_req_rate_and_query_limits() {
+    let h = Harness::new(|c| {
+        c.limits.max_subscriptions = 2;
+        c.limits.max_filters = 2;
+        c.limits.default_limit = 2;
+        c.limits.max_limit = 3;
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    for i in 0..5 {
+        c.publish(&note(&k, 1, &i.to_string(), vec![])).await;
+    }
+    let f = json!({"kinds": [1]});
+    assert_eq!(
+        c.req("a", vec![f.clone()]).await.unwrap().len(),
+        2,
+        "default_limit"
+    );
+    assert_eq!(
+        c.req("b", vec![json!({"kinds": [1], "limit": 100})])
+            .await
+            .unwrap()
+            .len(),
+        3,
+        "max_limit"
+    );
+    let err = c.req("c", vec![f.clone()]).await.unwrap_err();
+    assert_eq!(prefix(&err), "rate-limited", "max_subscriptions");
+    // Replacing an existing subscription is fine.
+    c.req("a", vec![f.clone()]).await.unwrap();
+    let err = c
+        .req("a", vec![f.clone(), f.clone(), f.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(prefix(&err), "invalid", "max_filters");
+    let err = c.req(&"x".repeat(65), vec![f.clone()]).await.unwrap_err();
+    assert_eq!(prefix(&err), "invalid", "subscription id length");
+
+    let h = Harness::new(|c| c.rate.reqs_per_minute_per_connection = 2);
+    let mut c = h.client().await;
+    c.req("a", vec![f.clone()]).await.unwrap();
+    c.req("a", vec![f.clone()]).await.unwrap();
+    assert_eq!(
+        prefix(&c.req("a", vec![f]).await.unwrap_err()),
+        "rate-limited"
+    );
+}
+
+#[tokio::test]
+async fn unscoped_filters_rejected_when_enabled() {
+    let h = Harness::new(|c| c.policy.reject_unscoped_filters = true);
+    let mut c = h.client().await;
+    assert_eq!(
+        prefix(&c.req("a", vec![json!({"limit": 5})]).await.unwrap_err()),
+        "restricted"
+    );
+    c.req("b", vec![json!({"kinds": [1]})]).await.unwrap();
+}
+
+#[tokio::test]
+async fn limit_max_connections_and_idle_timeout() {
+    let h = Harness::new(|c| {
+        c.limits.max_connections = 1;
+        c.limits.idle_timeout_secs = 1;
+    });
+    let mut first = h.client().await;
+    let mut s = h.raw();
+    s.write_all(b"GET / HTTP/1.1\r\nAccept: application/nostr+json\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).await.unwrap();
+    assert!(buf.starts_with("HTTP/1.1 503"), "{buf}");
+
+    // Idle for longer than the timeout: the relay hangs up.
+    assert_eq!(first.try_recv(Duration::from_secs(3)).await, None);
+    // The slot is free again.
+    let mut again = h.client().await;
+    again.req("a", vec![json!({"kinds": [1]})]).await.unwrap();
+}
+
+#[tokio::test]
+async fn retention_purge() {
+    let h = Harness::new(|c| {
+        c.retention.kind.insert(1059, 1);
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let two_days_ago = Timestamp::from_secs(Timestamp::now().as_secs() - 2 * 86_400);
+    c.publish(&note_at(&k, 1059, "", vec![], two_days_ago))
+        .await;
+    c.publish(&note_at(&k, 1, "", vec![], two_days_ago)).await;
+    assert_eq!(h.relay.purge().await.unwrap(), 1);
+    let left = c.req("a", vec![json!({"kinds": [1, 1059]})]).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].kind, Kind::from_u16(1));
+}

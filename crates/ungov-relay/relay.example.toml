@@ -1,0 +1,51 @@
+[listen]
+unix_socket = "/run/ungov-relay/relay.sock"
+admin_socket = "/run/ungov-relay/admin.sock"
+
+[storage]
+path = "/var/lib/ungov-relay/relay.db"
+
+[info]                       # NIP-11
+name = "example relay"
+description = ""
+
+[limits]
+max_message_bytes = 262144
+max_event_bytes = 65536
+max_event_tags = 2000
+max_subscriptions = 20
+max_filters = 10
+default_limit = 100
+max_limit = 500
+created_at_future_secs = 900
+max_connections = 2000
+idle_timeout_secs = 600
+
+[limits.kind.445]
+max_event_bytes = 262144
+[limits.kind.1059]
+max_event_bytes = 262144
+[limits.kind.30443]
+max_event_bytes = 262144
+
+[pow]
+default_min_bits = 16
+[pow.kind]
+1059 = 20
+
+[rate]
+events_per_minute_per_connection = 30
+events_burst = 10
+reqs_per_minute_per_connection = 60
+events_per_hour_per_key = 120
+
+[retention]
+default_days = 0             # 0 = keep forever
+[retention.kind]
+445 = 90
+1059 = 90
+
+[policy]
+allowed_kinds = [0, 1, 5, 7, 445, 1059, 1111, 1984, 4550,
+                 10000, 10002, 10050, 30000, 30443, 34550]
+reject_unscoped_filters = true

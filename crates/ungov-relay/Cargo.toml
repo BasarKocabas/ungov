@@ -10,9 +10,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ungov-proto.workspace = true
 nostr.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "time", "macros", "io-util"] }
+tracing.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
+httparse.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
 rusqlite = { workspace = true, features = ["bundled", "cache"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+toml.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

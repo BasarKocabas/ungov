@@ -19,6 +19,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `rusqlite` | 0.43.0 | 2026-11-17 | Checked (see VERIFY results). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
 | `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
+| `futures-util` | 0.3.34 | 2026-11-18 | Already in the tree through `tokio-tungstenite`. Features `sink`, `std`. |
 | `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.1 | 2026-11-17 | |
 | `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
 | `zeroize` / `secrecy` | 1.9.1 / 0.10.3 | 2026-11-17 | |
@@ -52,6 +53,29 @@ media specs are vendored at the start of the phase that needs them.
 | `rusqlite` SQLCipher feature (phase 1 item) | 0.43.0 features: `bundled-sqlcipher` (builds SQLCipher 4.20.0 / SQLite 3.54.1 from source, links system OpenSSL), `bundled-sqlcipher-vendored-openssl`, `sqlcipher` (links a system libsqlcipher). Build on Fedora 44 fails without `openssl-devel` (`openssl/crypto.h: No such file`); section 15 already lists that package. Not installed on the dev machine yet; needed in phase 3 (client vault), not by the relay. | `rusqlite-0.43.0/Cargo.toml`; test build | 2026-11-18 |
 | `nostr` filter semantics | `Filter::match_event`: empty `ids`/`authors`/`kinds` set = no constraint; empty tag-value set = match nothing; tags AND across letters, OR within. Unknown filter keys are ignored. The relay's SQL path mirrors this (property test). `Event::is_expired_at` treats `expiration == now` as not expired; the relay treats it as expired (NIP-40: "at which the message SHOULD be considered expired"). | `nostr-0.45.7/src/filter/mod.rs`, `src/event/mod.rs` | 2026-11-18 |
 
+## Relay reason prefixes
+
+| Condition | Reply |
+|---|---|
+| Message over `max_message_bytes`, not a JSON array, wrong event shape | `NOTICE "invalid: …"` (no event ID can be trusted yet) |
+| Kind not allowed (incl. 13, 14, 15, 444), key banned, event deleted by its author | `OK false "blocked: …"` |
+| Event/content too large, too many tags, `created_at` too far ahead, expired, bad ID, bad signature, recently rejected | `OK false "invalid: …"` |
+| Proof of work too low | `OK false "pow: …"` |
+| Event rate per connection or per key | `OK false "rate-limited: …"` |
+| Already stored, or a newer replaceable version is stored | `OK true "duplicate: …"` |
+| Too many filters, bad subscription ID length, `search`, `COUNT` | `CLOSED "invalid: …"` |
+| Too many subscriptions, REQ rate | `CLOSED "rate-limited: …"` |
+| Unscoped filter with `reject_unscoped_filters` on | `CLOSED "restricted: …"` |
+| Outbound queue full | `CLOSED "rate-limited: …"`, second time the connection is closed |
+
+## Deviations from the guide
+
+| Date | Guide says | Done instead | Why |
+|---|---|---|---|
+| 2026-11-18 | 9.3 step 8: rejected-**ID** cache. | The cache holds a keyed hash (`RandomState`) of the whole event text. Guide step 8 reworded. | Keyed on the claimed ID, anyone could block a real event by first sending a forgery with the same ID and a bad signature. |
+| 2026-11-18 | 9.9: `deleted (id PRIMARY KEY, pubkey)`. | Primary key `(id, pubkey)`. | With `id` alone, a deletion request from another key claims the row first and the author's own deletion is ignored (found by a test). |
+| 2026-11-18 | 9.4: reject broad filters "if the operator enables that option"; Appendix A sets `reject_unscoped_filters = true`. | Default `false` in code; the example file enables it. | Follows the section 9.4 wording. |
+
 ## Conflicts between guide and specs
 
 | Topic | Guide says | Spec says | Resolution |
@@ -69,6 +93,11 @@ media specs are vendored at the start of the phase that needs them.
 | `thiserror` 2.0.21 | Error types (section 5). | No |
 
 | `rusqlite` 0.43.0 (`bundled`, `cache`) | Relay storage (section 9.9). Bundled so the SQLite version is the same everywhere. | No |
+| `tokio-tungstenite` 0.30.0 (`handshake` only) | WebSocket framing for the relay (section 5). The handshake is done by hand so one endpoint can also answer NIP-11; `connect` is not enabled. | No |
+| `httparse` 1.10.1 | Parses the HTTP request head before the upgrade. Already a dependency of `tungstenite`. | No |
+| `futures-util` 0.3.34 | `split`/`SinkExt`/`StreamExt` for the WebSocket stream. Already a dependency of `tokio-tungstenite`. | No |
+| `serde` / `serde_json` (`raw_value`) / `toml` | Config, the exact event-shape check and NIP-11 (section 5). `toml` is a relay test dependency until `ungov-relayd` reads the file. | No |
+| `tracing` 0.1.44 | Aggregate warnings only (guide 9.7, R-10). | No |
 | `proptest` 1.12.0 | Property test of the relay query path (dev only). | No |
 | `tempfile` 3.27.0 | Temporary databases in tests (dev only). | No |
 

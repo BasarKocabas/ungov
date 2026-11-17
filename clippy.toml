@@ -8,5 +8,5 @@ disallowed-methods = [
   { path = "tokio::net::UdpSocket::bind",               reason = "INV-1" },
   { path = "tokio::net::lookup_host",                   reason = "INV-1: no DNS" },
   { path = "std::net::ToSocketAddrs::to_socket_addrs",  reason = "INV-1: no DNS" },
-  { path = "tokio_tungstenite::connect_async",          reason = "INV-1: wrap a transport stream" },
+  { path = "tokio_tungstenite::connect_async",          reason = "INV-1: wrap a transport stream", allow-invalid = true },
 ]

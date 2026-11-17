@@ -1,0 +1,267 @@
+//! Relay settings (guide 9.6, Appendix A). Every field has the guide's default.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use ungov_proto::policy::ALLOWED_KINDS;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: Listen,
+    pub storage: Storage,
+    pub info: Info,
+    pub limits: Limits,
+    pub pow: Pow,
+    pub rate: Rate,
+    pub retention: Retention,
+    pub policy: Policy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Listen {
+    pub unix_socket: PathBuf,
+    pub admin_socket: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Storage {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Info {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_message_bytes: usize,
+    pub max_event_bytes: usize,
+    pub max_event_tags: usize,
+    pub max_subscriptions: usize,
+    pub max_filters: usize,
+    pub max_subid_length: usize,
+    pub default_limit: usize,
+    pub max_limit: usize,
+    pub created_at_future_secs: u64,
+    pub max_connections: usize,
+    pub idle_timeout_secs: u64,
+    /// Per-kind overrides. Keys are kind numbers.
+    pub kind: BTreeMap<u16, KindLimits>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KindLimits {
+    pub max_event_bytes: Option<usize>,
+    pub max_content_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pow {
+    pub default_min_bits: u8,
+    pub kind: BTreeMap<u16, u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rate {
+    pub events_per_minute_per_connection: u32,
+    pub events_burst: u32,
+    pub reqs_per_minute_per_connection: u32,
+    pub events_per_hour_per_key: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retention {
+    /// 0 keeps events forever.
+    pub default_days: u64,
+    pub kind: BTreeMap<u16, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub allowed_kinds: Vec<u16>,
+    /// Refuse filters with no `ids`, `authors`, `kinds` or tag constraint.
+    pub reject_unscoped_filters: bool,
+}
+
+impl Default for Listen {
+    fn default() -> Self {
+        Self {
+            unix_socket: "/run/ungov-relay/relay.sock".into(),
+            admin_socket: "/run/ungov-relay/admin.sock".into(),
+        }
+    }
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self {
+            path: "/var/lib/ungov-relay/relay.db".into(),
+        }
+    }
+}
+
+impl Default for Info {
+    fn default() -> Self {
+        Self {
+            name: "ungov relay".into(),
+            description: String::new(),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let big = KindLimits {
+            max_event_bytes: Some(262_144),
+            max_content_bytes: None,
+        };
+        let content = |n| KindLimits {
+            max_event_bytes: None,
+            max_content_bytes: Some(n),
+        };
+        Self {
+            max_message_bytes: 262_144,
+            max_event_bytes: 65_536,
+            max_event_tags: 2000,
+            max_subscriptions: 20,
+            max_filters: 10,
+            // NIP-01: subscription IDs are at most 64 characters.
+            max_subid_length: 64,
+            default_limit: 100,
+            max_limit: 500,
+            created_at_future_secs: 900,
+            max_connections: 2000,
+            idle_timeout_secs: 600,
+            kind: BTreeMap::from([
+                (0, content(8192)),
+                (1, content(16_384)),
+                (7, content(1024)),
+                (445, big.clone()),
+                (1059, big.clone()),
+                (1111, content(16_384)),
+                (30443, big),
+            ]),
+        }
+    }
+}
+
+impl Default for Pow {
+    fn default() -> Self {
+        Self {
+            default_min_bits: 16,
+            kind: BTreeMap::from([(1059, 20)]),
+        }
+    }
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self {
+            events_per_minute_per_connection: 30,
+            events_burst: 10,
+            reqs_per_minute_per_connection: 60,
+            events_per_hour_per_key: 120,
+        }
+    }
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            default_days: 0,
+            kind: BTreeMap::from([(445, 90), (1059, 90)]),
+        }
+    }
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        // Off unless the operator enables it (guide 9.4).
+        Self {
+            allowed_kinds: ALLOWED_KINDS.to_vec(),
+            reject_unscoped_filters: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn max_event_bytes(&self, kind: u16) -> usize {
+        self.limits
+            .kind
+            .get(&kind)
+            .and_then(|k| k.max_event_bytes)
+            .unwrap_or(self.limits.max_event_bytes)
+    }
+
+    pub fn max_content_bytes(&self, kind: u16) -> Option<usize> {
+        self.limits
+            .kind
+            .get(&kind)
+            .and_then(|k| k.max_content_bytes)
+    }
+
+    pub fn min_pow(&self, kind: u16) -> u8 {
+        self.pow
+            .kind
+            .get(&kind)
+            .copied()
+            .unwrap_or(self.pow.default_min_bits)
+    }
+
+    /// `(kind, max_age_secs)` for [`crate::store::purge`].
+    pub fn retention_secs(&self) -> (u64, Vec<(u16, u64)>) {
+        const DAY: u64 = 86_400;
+        let kinds = self
+            .retention
+            .kind
+            .iter()
+            .map(|(&k, &d)| (k, d * DAY))
+            .collect();
+        (self.retention.default_days * DAY, kinds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_example_parses_and_matches_defaults() {
+        let cfg: Config = toml::from_str(include_str!("../relay.example.toml")).unwrap();
+        assert_eq!(cfg.max_event_bytes(1059), 262_144);
+        assert_eq!(cfg.max_event_bytes(1), 65_536);
+        assert_eq!(cfg.min_pow(1059), 20);
+        assert_eq!(cfg.min_pow(1), 16);
+        assert_eq!(cfg.retention.kind[&445], 90);
+        assert!(cfg.policy.reject_unscoped_filters);
+        // Apart from the fields the example sets differently, it is the default.
+        let mut want = Config::default();
+        want.info.name = "example relay".into();
+        want.policy.reject_unscoped_filters = true;
+        assert_eq!(cfg.listen, want.listen);
+        assert_eq!(cfg.storage, want.storage);
+        assert_eq!(cfg.limits.max_message_bytes, want.limits.max_message_bytes);
+        assert_eq!(cfg.pow, want.pow);
+        assert_eq!(cfg.rate, want.rate);
+        assert_eq!(cfg.retention, want.retention);
+        assert_eq!(cfg.policy, want.policy);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(toml::from_str::<Config>("[limits]\nmax_mesage_bytes = 1").is_err());
+    }
+}

@@ -401,6 +401,17 @@ pub fn ban_key(conn: &Connection, pubkey: &PublicKey, note: &str) -> Result<(), 
     Ok(())
 }
 
+pub fn banned_keys(conn: &Connection) -> Result<Vec<PublicKey>, DbError> {
+    let mut stmt = conn.prepare("SELECT pubkey FROM banned_key")?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|r| {
+        PublicKey::from_slice(&r?).map_err(|e| {
+            DbError::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(e))
+        })
+    })
+    .collect()
+}
+
 pub fn unban_key(conn: &Connection, pubkey: &PublicKey) -> Result<bool, DbError> {
     Ok(conn.execute(
         "DELETE FROM banned_key WHERE pubkey = ?",

@@ -1,0 +1,600 @@
+//! Shared relay state and the event acceptance pipeline (guide 9.3, 9.7).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use nostr::event::{Event, EventId, Kind};
+use nostr::filter::Filter;
+use nostr::key::PublicKey;
+use nostr::types::Timestamp;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use ungov_proto::policy::NEVER_BARE_KINDS;
+use ungov_proto::pow;
+
+use crate::config::Config;
+use crate::store::{self, DbError, Inserted};
+
+const SEEN_CAP: usize = 100_000;
+const REJECTED_CAP: usize = 100_000;
+const AUTHORS_CAP: usize = 100_000;
+const WRITE_BATCH: usize = 512;
+
+/// Reply to an `EVENT` message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventReply {
+    /// `["OK", id, accepted, message]`
+    Ok {
+        id: EventId,
+        accepted: bool,
+        message: String,
+    },
+    /// The message could not be tied to an event ID: `["NOTICE", message]`.
+    Notice(String),
+}
+
+impl EventReply {
+    fn ok(id: EventId, message: impl Into<String>) -> Self {
+        Self::Ok {
+            id,
+            accepted: true,
+            message: message.into(),
+        }
+    }
+    fn reject(id: EventId, message: impl Into<String>) -> Self {
+        Self::Ok {
+            id,
+            accepted: false,
+            message: message.into(),
+        }
+    }
+}
+
+/// Token bucket. Parameters come from the live config on every call.
+#[derive(Debug, Clone)]
+pub struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    pub fn full(burst: u32) -> Self {
+        Self {
+            tokens: f64::from(burst),
+            last: Instant::now(),
+        }
+    }
+
+    /// Take one token; `per_sec` is the refill rate.
+    pub fn take(&mut self, per_sec: f64, burst: u32) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.last).as_secs_f64() * per_sec;
+        self.tokens = (self.tokens + refill).min(f64::from(burst));
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Per-connection rate state.
+#[derive(Debug, Clone)]
+pub struct ConnLimits {
+    pub events: Bucket,
+    pub reqs: Bucket,
+}
+
+impl ConnLimits {
+    pub fn new(cfg: &Config) -> Self {
+        Self {
+            events: Bucket::full(cfg.rate.events_burst),
+            reqs: Bucket::full(cfg.rate.reqs_per_minute_per_connection),
+        }
+    }
+}
+
+/// FIFO-evicting set with a fixed capacity.
+struct BoundedSet<T> {
+    set: HashSet<T>,
+    order: VecDeque<T>,
+    cap: usize,
+}
+
+impl<T: Hash + Eq + Clone> BoundedSet<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+    fn contains(&self, x: &T) -> bool {
+        self.set.contains(x)
+    }
+    fn insert(&mut self, x: T) {
+        if self.set.insert(x.clone()) {
+            self.order.push_back(x);
+            if self.order.len() > self.cap
+                && let Some(old) = self.order.pop_front()
+            {
+                self.set.remove(&old);
+            }
+        }
+    }
+    fn remove(&mut self, x: &T) {
+        self.set.remove(x);
+    }
+}
+
+/// Aggregate counters only (guide 9.7: no per-connection logging).
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub events_received: AtomicU64,
+    pub events_stored: AtomicU64,
+    pub events_rejected: AtomicU64,
+    pub reqs: AtomicU64,
+    pub connections: AtomicUsize,
+}
+
+enum Job {
+    Insert(Event, oneshot::Sender<Result<Inserted, String>>),
+    Exec(Box<dyn FnOnce(&mut Connection) + Send>),
+}
+
+/// The one task that owns the write connection; consecutive inserts share a transaction.
+fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<Job>) {
+    let mut pending: Option<Job> = None;
+    loop {
+        let job = match pending.take() {
+            Some(j) => j,
+            None => match rx.blocking_recv() {
+                Some(j) => j,
+                None => return,
+            },
+        };
+        match job {
+            Job::Exec(f) => f(&mut conn),
+            Job::Insert(event, reply) => {
+                let mut batch = vec![(event, reply)];
+                while batch.len() < WRITE_BATCH {
+                    match rx.try_recv() {
+                        Ok(Job::Insert(e, r)) => batch.push((e, r)),
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let result = (|| {
+                    let tx = conn.transaction()?;
+                    let out = batch
+                        .iter()
+                        .map(|(e, _)| store::insert(&tx, e))
+                        .collect::<Result<Vec<_>, DbError>>()?;
+                    tx.commit()?;
+                    Ok::<_, DbError>(out)
+                })();
+                match result {
+                    Ok(out) => {
+                        for ((_, reply), r) in batch.into_iter().zip(out) {
+                            let _ = reply.send(Ok(r));
+                        }
+                    }
+                    Err(e) => {
+                        for (_, reply) in batch {
+                            let _ = reply.send(Err(e.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exactly the seven NIP-01 fields, each once (guide 9.3 step 2).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Shape<'a> {
+    #[serde(borrow)]
+    id: &'a RawValue,
+    #[serde(borrow)]
+    pubkey: &'a RawValue,
+    #[serde(borrow)]
+    created_at: &'a RawValue,
+    #[serde(borrow)]
+    kind: &'a RawValue,
+    #[serde(borrow)]
+    tags: &'a RawValue,
+    #[serde(borrow)]
+    content: &'a RawValue,
+    #[serde(borrow)]
+    sig: &'a RawValue,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    #[error("database: {0}")]
+    Db(#[from] DbError),
+    #[error("relay is shutting down")]
+    Closed,
+}
+
+pub struct Relay {
+    cfg: RwLock<Arc<Config>>,
+    db_path: PathBuf,
+    writer: mpsc::Sender<Job>,
+    readers: Mutex<Vec<Connection>>,
+    live: broadcast::Sender<Arc<Event>>,
+    seen: Mutex<BoundedSet<EventId>>,
+    /// Hashes of whole rejected events, not IDs: keying on the claimed ID would let
+    /// anyone block a real event by first sending a forgery with the same ID.
+    rejected: Mutex<BoundedSet<u64>>,
+    reject_hasher: RandomState,
+    authors: Mutex<HashMap<PublicKey, Bucket>>,
+    banned: RwLock<HashSet<PublicKey>>,
+    pub stats: Stats,
+}
+
+impl Relay {
+    /// Open the database at `cfg.storage.path` and start the writer thread.
+    pub fn open(cfg: Config) -> Result<Arc<Self>, RelayError> {
+        let db_path = cfg.storage.path.clone();
+        let conn = store::open(&db_path)?;
+        let banned = store::banned_keys(&conn)?.into_iter().collect();
+        let (tx, rx) = mpsc::channel(4096);
+        std::thread::Builder::new()
+            .name("relay-writer".into())
+            .spawn(move || writer_loop(conn, rx))
+            .map_err(|_| RelayError::Closed)?;
+        Ok(Arc::new(Self {
+            cfg: RwLock::new(Arc::new(cfg)),
+            db_path,
+            writer: tx,
+            readers: Mutex::new(Vec::new()),
+            live: broadcast::channel(1024).0,
+            seen: Mutex::new(BoundedSet::new(SEEN_CAP)),
+            rejected: Mutex::new(BoundedSet::new(REJECTED_CAP)),
+            reject_hasher: RandomState::new(),
+            authors: Mutex::new(HashMap::new()),
+            banned: RwLock::new(banned),
+            stats: Stats::default(),
+        }))
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_config(&self, cfg: Config) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
+        self.live.subscribe()
+    }
+
+    /// Run `f` on a read-only connection from the pool, on a blocking thread.
+    pub async fn read<R: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Connection) -> Result<R, DbError> + Send + 'static,
+    ) -> Result<R, RelayError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let pooled = this.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let conn = match pooled {
+                Some(c) => c,
+                None => store::open_read_only(&this.db_path)?,
+            };
+            let r = f(&conn);
+            // shortcut: the pool grows to the peak number of concurrent readers; cap it if that hurts.
+            this.readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+            Ok(r?)
+        })
+        .await
+        .map_err(|_| RelayError::Closed)?
+    }
+
+    /// Run `f` on the write connection, in order with inserts.
+    pub async fn write<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, DbError> + Send + 'static,
+    ) -> Result<R, RelayError> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send(Job::Exec(Box::new(move |c| {
+                let _ = tx.send(f(c));
+            })))
+            .await
+            .map_err(|_| RelayError::Closed)?;
+        Ok(rx.await.map_err(|_| RelayError::Closed)??)
+    }
+
+    async fn insert(&self, event: Event) -> Result<Inserted, String> {
+        let (tx, rx) = oneshot::channel();
+        self.writer
+            .send(Job::Insert(event, tx))
+            .await
+            .map_err(|_| "relay is shutting down".to_string())?;
+        rx.await.map_err(|_| "relay is shutting down".to_string())?
+    }
+
+    /// Stored events matching `filters`, with limits clamped (guide 9.4).
+    pub async fn query(
+        self: &Arc<Self>,
+        mut filters: Vec<Filter>,
+    ) -> Result<Vec<Event>, RelayError> {
+        let cfg = self.config();
+        for f in &mut filters {
+            f.limit = Some(
+                f.limit
+                    .unwrap_or(cfg.limits.default_limit)
+                    .min(cfg.limits.max_limit),
+            );
+        }
+        self.read(move |c| store::query(c, &filters, Timestamp::now()))
+            .await
+    }
+
+    /// The acceptance pipeline of guide 9.3. `raw` is the event object as received.
+    pub async fn handle_event(
+        self: &Arc<Self>,
+        raw: &RawValue,
+        limits: &mut ConnLimits,
+    ) -> EventReply {
+        self.stats.events_received.fetch_add(1, Ordering::Relaxed);
+        let reply = self.accept(raw, limits).await;
+        if !matches!(reply, EventReply::Ok { accepted: true, .. }) {
+            self.stats.events_rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        reply
+    }
+
+    async fn accept(self: &Arc<Self>, raw: &RawValue, limits: &mut ConnLimits) -> EventReply {
+        let cfg = self.config();
+        let text = raw.get();
+
+        // 2. Exact shape, then the typed parse.
+        if let Err(e) = serde_json::from_str::<Shape>(text) {
+            return EventReply::Notice(format!("invalid: event shape: {e}"));
+        }
+        let event: Event = match serde_json::from_str(text) {
+            Ok(e) => e,
+            Err(e) => return EventReply::Notice(format!("invalid: event: {e}")),
+        };
+        let id = event.id;
+        let kind = event.kind.as_u16();
+
+        // 3. Kind allowlist.
+        if NEVER_BARE_KINDS.contains(&kind) || !cfg.policy.allowed_kinds.contains(&kind) {
+            return EventReply::reject(id, format!("blocked: kind {kind} is not accepted here"));
+        }
+        // 4. Size, content and tag limits.
+        if text.len() > cfg.max_event_bytes(kind) {
+            return EventReply::reject(id, "invalid: event too large");
+        }
+        if cfg
+            .max_content_bytes(kind)
+            .is_some_and(|max| event.content.len() > max)
+        {
+            return EventReply::reject(id, "invalid: content too large");
+        }
+        if event.tags.len() > cfg.limits.max_event_tags {
+            return EventReply::reject(id, "invalid: too many tags");
+        }
+        // 5. Not too far in the future. No lower bound.
+        let now = Timestamp::now();
+        if event.created_at.as_secs() > now.as_secs() + cfg.limits.created_at_future_secs {
+            return EventReply::reject(id, "invalid: created_at is too far in the future");
+        }
+        // 6. NIP-40.
+        if event.tags.expiration().is_some_and(|t| t <= now) {
+            return EventReply::reject(id, "invalid: event has expired");
+        }
+        // 7. Already known.
+        if self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+            || self
+                .read(move |c| store::exists(c, &id))
+                .await
+                .unwrap_or(false)
+        {
+            return EventReply::ok(id, "duplicate: already have this event");
+        }
+        // 8. These exact bytes were rejected recently.
+        let fingerprint = self.reject_hasher.hash_one(text);
+        if self
+            .rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&fingerprint)
+        {
+            return EventReply::reject(id, "invalid: recently rejected");
+        }
+        let remember = |reply: EventReply| {
+            self.rejected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(fingerprint);
+            reply
+        };
+        // 9. Proof of work, from the ID and from any committed target.
+        let min = cfg.min_pow(kind);
+        if !pow::meets(&event, min) {
+            return remember(EventReply::reject(
+                id,
+                format!(
+                    "pow: difficulty {} is less than {min}",
+                    pow::difficulty(&id)
+                ),
+            ));
+        }
+        // Operator bans (guide 9.8).
+        if self
+            .banned
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&event.pubkey)
+        {
+            return EventReply::reject(id, "blocked: this key is banned on this relay");
+        }
+        // 10. Rate limits: connection, then author.
+        if !limits.events.take(
+            f64::from(cfg.rate.events_per_minute_per_connection) / 60.0,
+            cfg.rate.events_burst,
+        ) {
+            return EventReply::reject(id, "rate-limited: too many events on this connection");
+        }
+        if !self.take_author(&event.pubkey, &cfg) {
+            return EventReply::reject(id, "rate-limited: too many events from this key");
+        }
+        // 11, 12. ID and signature.
+        if !event.verify_id() {
+            return remember(EventReply::reject(id, "invalid: bad event id"));
+        }
+        if !event.verify_signature() {
+            return remember(EventReply::reject(id, "invalid: bad signature"));
+        }
+        // 13. Store (or only relay, for ephemeral kinds).
+        let event = Arc::new(event);
+        if event.kind.is_ephemeral() {
+            let _ = self.live.send(event);
+            return EventReply::ok(id, "");
+        }
+        match self.insert((*event).clone()).await {
+            Ok(Inserted::Stored) => {
+                self.note_stored(&event);
+                self.stats.events_stored.fetch_add(1, Ordering::Relaxed);
+                let _ = self.live.send(event);
+                EventReply::ok(id, "")
+            }
+            Ok(Inserted::Duplicate) => EventReply::ok(id, "duplicate: already have this event"),
+            Ok(Inserted::Superseded) => EventReply::ok(id, "duplicate: a newer version is stored"),
+            Ok(Inserted::Deleted) => EventReply::reject(id, "blocked: deleted by its author"),
+            Err(e) => {
+                tracing::warn!(error = %e, "insert failed");
+                EventReply::reject(id, "error: could not store event")
+            }
+        }
+    }
+
+    fn note_stored(&self, event: &Event) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert(event.id);
+        // Re-sends of events this deletion removed must reach the store and get `blocked:`.
+        if event.kind == Kind::EventDeletion {
+            for id in event.tags.event_ids() {
+                seen.remove(&id);
+            }
+        }
+    }
+
+    fn take_author(&self, pubkey: &PublicKey, cfg: &Config) -> bool {
+        let per_hour = cfg.rate.events_per_hour_per_key;
+        let mut authors = self.authors.lock().unwrap_or_else(|e| e.into_inner());
+        if authors.len() >= AUTHORS_CAP && !authors.contains_key(pubkey) {
+            // shortcut: wholesale reset when full; an author that hit the cap gets a fresh bucket.
+            authors.clear();
+        }
+        authors
+            .entry(*pubkey)
+            .or_insert_with(|| Bucket::full(per_hour))
+            .take(f64::from(per_hour) / 3600.0, per_hour)
+    }
+
+    pub async fn ban_key(&self, pubkey: PublicKey, note: String) -> Result<(), RelayError> {
+        self.write(move |c| store::ban_key(c, &pubkey, &note))
+            .await?;
+        self.banned
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pubkey);
+        Ok(())
+    }
+
+    pub async fn unban_key(&self, pubkey: PublicKey) -> Result<bool, RelayError> {
+        let r = self.write(move |c| store::unban_key(c, &pubkey)).await?;
+        self.banned
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pubkey);
+        Ok(r)
+    }
+
+    pub async fn delete_event(&self, id: EventId) -> Result<bool, RelayError> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        self.write(move |c| store::delete_event(c, &id)).await
+    }
+
+    /// Store an operator-supplied event: signature checked, limits and PoW skipped.
+    pub async fn import(&self, event: Event) -> Result<Inserted, String> {
+        event.verify().map_err(|e| format!("invalid: {e}"))?;
+        if event.kind.is_ephemeral() {
+            return Err("invalid: ephemeral event".into());
+        }
+        self.insert(event).await
+    }
+
+    /// Delete expired events and events past retention (guide 9.7).
+    pub async fn purge(&self) -> Result<usize, RelayError> {
+        let (default_secs, kinds) = self.config().retention_secs();
+        self.write(move |c| store::purge(c, Timestamp::now(), default_secs, &kinds))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_allows_burst_then_refuses() {
+        let mut b = Bucket::full(3);
+        assert!((0..3).all(|_| b.take(0.0, 3)));
+        assert!(!b.take(0.0, 3));
+        b.last -= std::time::Duration::from_secs(2);
+        assert!(b.take(1.0, 3));
+    }
+
+    #[test]
+    fn bounded_set_evicts_oldest() {
+        let mut s = BoundedSet::new(2);
+        s.insert(1);
+        s.insert(2);
+        s.insert(3);
+        assert!(!s.contains(&1) && s.contains(&2) && s.contains(&3));
+    }
+
+    #[test]
+    fn shape_requires_exactly_seven_fields() {
+        let ok = r#"{"id":1,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1,"sig":1}"#;
+        assert!(serde_json::from_str::<Shape>(ok).is_ok());
+        let extra =
+            r#"{"id":1,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1,"sig":1,"x":1}"#;
+        assert!(serde_json::from_str::<Shape>(extra).is_err());
+        let missing = r#"{"id":1,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1}"#;
+        assert!(serde_json::from_str::<Shape>(missing).is_err());
+        let dup =
+            r#"{"id":1,"id":2,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1,"sig":1}"#;
+        assert!(serde_json::from_str::<Shape>(dup).is_err());
+    }
+}
