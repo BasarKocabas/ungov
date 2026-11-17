@@ -15,6 +15,7 @@ unsafe_code = "deny"
 # Rationale and VERIFY results for each: docs/DECISIONS.md.
 [workspace.dependencies]
 ungov-proto = { path = "crates/ungov-proto" }
+ungov-relay = { path = "crates/ungov-relay" }
 
 
 # Never "all-nips".
@@ -39,6 +40,7 @@ serde_json = "=1.0.154"
 toml = "=1.2.1"
 thiserror = "=2.0.21"
 tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false }
 clap = "=4.6.7"
 async-trait = "=0.1.92"
 gpui = "=0.2.2"

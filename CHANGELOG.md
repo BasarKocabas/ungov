@@ -11,3 +11,18 @@
 - `clippy.toml`, `deny.toml` and `./ci.sh` (format, clippy, deny, audit, tests,
   dependency-boundary check, INV-11 check).
 - `dev` feature guard: a release build with `--features dev` fails to compile (INV-11).
+
+### Phase 1 — Protocol core and relay on loopback
+
+- `ungov-proto`: `OnionV3Addr` / `OnionUrl` with full validation; PoW mining and checking
+  (including the committed target); kind allowlist; privacy presets and timestamp rounding.
+- `ungov-transport`: the `Transport` trait and the dev-only `LoopbackTransport`.
+- `ungov-relay`: SQLite storage (NIP-01 replacement, NIP-09 deletion, NIP-40 expiry,
+  retention), the section 9.3 acceptance pipeline, a single writer thread with group commit,
+  WebSocket and NIP-11 on one endpoint over any byte stream, bounded outbound queues,
+  section 9.6 limits, and the admin protocol.
+- `ungov-relayd` (Unix socket 0660, admin socket 0600, `--dev-listen` with `dev` only) and `relayctl`
+  (`stats`, `ban-key`, `unban-key`, `delete-event`, `set`, `export`, `import`).
+- `ungov-cli dev keygen | post | query` (dev feature only).
+- Guide corrected: Marmot kinds 443 and 10051 removed; exact event-shape check spelled out;
+  the rejected cache is keyed by the whole event, not its ID; `deleted` table key is `(id, pubkey)`.

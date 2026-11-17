@@ -1,0 +1,121 @@
+//! `relayctl` protocol: ban, delete, set, export and import, in-process.
+
+use nostr::event::{EventBuilder, FinalizeEvent, Kind};
+use nostr::key::Keys;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use ungov_relay::admin;
+use ungov_relay::config::Config;
+use ungov_relay::relay::{ConnLimits, EventReply, Relay};
+
+struct Admin {
+    r: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+impl Admin {
+    async fn call(&mut self, req: Value) -> Value {
+        self.w
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        serde_json::from_str(&self.r.next_line().await.unwrap().unwrap()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn ban_delete_set_export_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = dir.path().join("relay.db");
+    cfg.pow.default_min_bits = 0;
+    let relay = Relay::open(cfg.clone()).unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    tokio::spawn(admin::serve(relay.clone(), b));
+    let (r, w) = tokio::io::split(a);
+    let mut ctl = Admin {
+        r: BufReader::new(r).lines(),
+        w,
+    };
+
+    let keys = Keys::generate();
+    let note = |c: &str| {
+        EventBuilder::new(Kind::TextNote, c)
+            .finalize(&keys)
+            .unwrap()
+    };
+    let publish = |e: nostr::event::Event| {
+        let relay = relay.clone();
+        let cfg = cfg.clone();
+        async move {
+            let raw = serde_json::value::RawValue::from_string(e.as_json()).unwrap();
+            relay.handle_event(&raw, &mut ConnLimits::new(&cfg)).await
+        }
+    };
+
+    let kept = note("kept");
+    assert!(matches!(
+        publish(kept.clone()).await,
+        EventReply::Ok { accepted: true, .. }
+    ));
+
+    let ban = json!({"cmd": "ban-key", "pubkey": keys.public_key().to_hex(), "note": "test"});
+    assert_eq!(ctl.call(ban).await, json!({"ok": true}));
+    let EventReply::Ok {
+        accepted, message, ..
+    } = publish(note("banned")).await
+    else {
+        panic!()
+    };
+    assert!(!accepted && message.starts_with("blocked:"), "{message}");
+    ctl.call(json!({"cmd": "unban-key", "pubkey": keys.public_key().to_hex()}))
+        .await;
+    assert!(matches!(
+        publish(note("after unban")).await,
+        EventReply::Ok { accepted: true, .. }
+    ));
+
+    assert_eq!(
+        ctl.call(json!({"cmd": "set", "key": "limits.max_limit", "value": 3}))
+            .await,
+        json!({"ok": true})
+    );
+    assert_eq!(relay.config().limits.max_limit, 3);
+    assert!(
+        ctl.call(json!({"cmd": "set", "key": "nope", "value": 1}))
+            .await["error"]
+            .is_string()
+    );
+
+    let stats = ctl.call(json!({"cmd": "stats"})).await;
+    assert_eq!(stats["events_stored_total"], 2);
+
+    ctl.w.write_all(b"{\"cmd\":\"export\"}\n").await.unwrap();
+    let mut dump = Vec::new();
+    loop {
+        let line = ctl.r.next_line().await.unwrap().unwrap();
+        if line == r#"{"done":true}"# {
+            break;
+        }
+        dump.push(line);
+    }
+    assert_eq!(dump.len(), 2);
+
+    let del = ctl
+        .call(json!({"cmd": "delete-event", "id": kept.id.to_hex()}))
+        .await;
+    assert_eq!(del, json!({"ok": true}));
+    assert_eq!(
+        ctl.call(json!({"cmd": "stats"})).await["events_stored_total"],
+        1
+    );
+
+    for line in dump {
+        let event: Value = serde_json::from_str(&line).unwrap();
+        ctl.call(json!({"cmd": "import", "event": event})).await;
+    }
+    assert_eq!(
+        ctl.call(json!({"cmd": "stats"})).await["events_stored_total"],
+        2
+    );
+}
