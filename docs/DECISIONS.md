@@ -29,7 +29,10 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `clap` | 4.6.7 | 2026-11-17 | |
 | `async-trait` | 0.1.92 | 2026-11-17 | For the `Transport` trait (section 8.1). |
 | `gpui` | 0.2.2 | 2026-11-17 | VERIFY in phase 5. |
-| `proptest` / `criterion` | 1.12.0 / 0.8.2 | 2026-11-17 | |
+| `proptest` / `criterion` | 1.12.0 / 0.8.2 | 2026-11-17 | `criterion` with `default-features = false` + `cargo_bench_support` (no rayon/plotters). |
+| `libfuzzer-sys` | 0.4.13 | 2026-11-18 | Only in `fuzz/` (not a workspace member). |
+| Nightly toolchain | `nightly` (minimal profile) | 2026-11-18 | Only for `cargo fuzz` (sanitizer flags need nightly). The project itself stays on 1.100.0. |
+| `cargo-fuzz` | 0.13.2 | 2026-11-18 | Installed with `cargo install --locked`. |
 
 ## Vendored specs
 
@@ -102,6 +105,8 @@ media specs are vendored at the start of the phase that needs them.
 | `clap` 4.6.7 (`derive`) | Command lines of `ungov-relayd`, `relayctl`, `ungov-cli` (section 5). In `ungov-cli` it is only pulled in by `dev` for now. | No |
 | `tracing-subscriber` 0.3.23 (`fmt`) | Prints the relay daemon's aggregate log lines to stderr. No `env-filter` (avoids the regex stack); level fixed at INFO. | No |
 | `ungov-cli` `dev` dependencies (`nostr`, `tokio`, `tokio-tungstenite`, `futures-util`, `serde_json`, `ungov-proto`) | Phase 1 task 5: talk to a relay socket directly. All optional behind `dev`; the boundary check (normal edges, default features) stays clean. | Unix socket only, `dev` builds only |
+| `criterion` 0.8.2 | Relay storage benchmark at 1M events (dev only). | No |
+| `libfuzzer-sys` 0.4.13 | Fuzz target for the client-message parser (`fuzz/`, nightly, on demand). Building it needs a C++ compiler (`gcc-c++`). | No |
 | `proptest` 1.12.0 | Property test of the relay query path (dev only). | No |
 | `tempfile` 3.27.0 | Temporary databases in tests (dev only). | No |
 
@@ -111,6 +116,14 @@ Each crate gets its row when first used.
 
 | Phase | Metric | Value | Machine |
 |---|---|---|---|
+| 1 | Store inserts at 1M events (batches of 512 in one transaction) | ~4,200 events/s (121 ms per batch) | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 1 | Query `kinds:[1]`, limit 500 | 1.43 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 1 | Query one author, kind 1, limit 100 | 0.16 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 1 | Query 100 authors, kind 1, limit 500 | 10.0 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 1 | Query `#p` one value, limit 100 | 1.38 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 1 | Query 10 IDs | 0.008 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+
+Phase 1 notes: `cargo bench -p ungov-relay --bench store`, release build, synthetic events (random IDs, `created_at` uniform over one year, 1,000 authors, a third with a `p` or `e` tag; database 0.95 GB). Storage only: signature checks are not included. Random timestamps are pessimistic for inserts, since real traffic is mostly recent. `PRAGMA cache_size = -65536` (64 MiB) and cached statements on the insert path gave about +14% inserts; the rest is index page writes. The guide's 16.2 targets are for a Raspberry Pi 5 at 10M events and are measured in phase 9.
 
 ## Questions for the owner
 

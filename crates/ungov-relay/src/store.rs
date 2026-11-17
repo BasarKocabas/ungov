@@ -67,7 +67,7 @@ pub enum Inserted {
 pub fn open(path: &Path) -> Result<Connection, DbError> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536;",
     )?;
     conn.execute_batch(SCHEMA)?;
     Ok(conn)
@@ -93,23 +93,17 @@ fn d_tag(event: &Event) -> Option<String> {
 }
 
 pub fn exists(conn: &Connection, id: &EventId) -> Result<bool, DbError> {
-    conn.query_row(
-        "SELECT 1 FROM event WHERE id = ?",
-        [id.as_bytes().as_slice()],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|o| o.is_some())
+    conn.prepare_cached("SELECT 1 FROM event WHERE id = ?")?
+        .query_row([id.as_bytes().as_slice()], |_| Ok(()))
+        .optional()
+        .map(|o| o.is_some())
 }
 
 pub fn is_banned(conn: &Connection, pubkey: &PublicKey) -> Result<bool, DbError> {
-    conn.query_row(
-        "SELECT 1 FROM banned_key WHERE pubkey = ?",
-        [pubkey.as_bytes().as_slice()],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|o| o.is_some())
+    conn.prepare_cached("SELECT 1 FROM banned_key WHERE pubkey = ?")?
+        .query_row([pubkey.as_bytes().as_slice()], |_| Ok(()))
+        .optional()
+        .map(|o| o.is_some())
 }
 
 /// Store a verified event, applying NIP-01 replacement and NIP-09 deletion.
@@ -126,11 +120,8 @@ pub fn insert(tx: &Transaction, event: &Event) -> Result<Inserted, DbError> {
     // A deletion request against a deletion request has no effect (NIP-09).
     if event.kind != Kind::EventDeletion {
         let deleted = tx
-            .query_row(
-                "SELECT 1 FROM deleted WHERE id = ? AND pubkey = ?",
-                [id, pubkey],
-                |_| Ok(()),
-            )
+            .prepare_cached("SELECT 1 FROM deleted WHERE id = ? AND pubkey = ?")?
+            .query_row([id, pubkey], |_| Ok(()))
             .optional()?
             .is_some();
         if deleted {
@@ -141,47 +132,43 @@ pub fn insert(tx: &Transaction, event: &Event) -> Result<Inserted, DbError> {
     let d = d_tag(event);
     if let Some(d) = &d {
         let until: Option<i64> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT until FROM deleted_coord WHERE pubkey = ? AND kind = ? AND d_tag = ?",
-                params![pubkey, kind, d],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![pubkey, kind, d], |r| r.get(0))
             .optional()?;
         if until.is_some_and(|u| created_at <= u) {
             return Ok(Inserted::Deleted);
         }
         let existing: Option<(i64, Vec<u8>)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT created_at, id FROM event WHERE pubkey = ? AND kind = ? AND d_tag = ?",
-                params![pubkey, kind, d],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![pubkey, kind, d], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         if let Some((old_at, old_id)) = existing {
             // Newest wins; on a tie the lowest ID wins.
             if old_at > created_at || (old_at == created_at && old_id.as_slice() < id) {
                 return Ok(Inserted::Superseded);
             }
-            tx.execute(
-                "DELETE FROM event WHERE pubkey = ? AND kind = ? AND d_tag = ?",
-                params![pubkey, kind, d],
-            )?;
+            tx.prepare_cached("DELETE FROM event WHERE pubkey = ? AND kind = ? AND d_tag = ?")?
+                .execute(params![pubkey, kind, d])?;
         }
     }
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO event (id, pubkey, created_at, kind, d_tag, expires_at, raw)
          VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![
-            id,
-            pubkey,
-            created_at,
-            kind,
-            d,
-            event.tags.expiration().map(|t| t.as_secs() as i64),
-            event.as_json(),
-        ],
-    )?;
+    )?
+    .execute(params![
+        id,
+        pubkey,
+        created_at,
+        kind,
+        d,
+        event.tags.expiration().map(|t| t.as_secs() as i64),
+        event.as_json(),
+    ])?;
     let rowid = tx.last_insert_rowid();
     let mut tag_stmt = tx.prepare_cached(
         "INSERT INTO tag (event_rowid, name, value, created_at) VALUES (?, ?, ?, ?)",

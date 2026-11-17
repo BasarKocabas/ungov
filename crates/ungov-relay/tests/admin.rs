@@ -48,32 +48,24 @@ async fn ban_delete_set_export_import() {
         let relay = relay.clone();
         let cfg = cfg.clone();
         async move {
-            let raw = serde_json::value::RawValue::from_string(e.as_json()).unwrap();
-            relay.handle_event(&raw, &mut ConnLimits::new(&cfg)).await
+            relay
+                .handle_event(&e.as_json(), e.clone(), &mut ConnLimits::new(&cfg))
+                .await
         }
     };
 
     let kept = note("kept");
-    assert!(matches!(
-        publish(kept.clone()).await,
-        EventReply::Ok { accepted: true, .. }
-    ));
+    assert!(publish(kept.clone()).await.accepted);
 
     let ban = json!({"cmd": "ban-key", "pubkey": keys.public_key().to_hex(), "note": "test"});
     assert_eq!(ctl.call(ban).await, json!({"ok": true}));
-    let EventReply::Ok {
+    let EventReply {
         accepted, message, ..
-    } = publish(note("banned")).await
-    else {
-        panic!()
-    };
+    } = publish(note("banned")).await;
     assert!(!accepted && message.starts_with("blocked:"), "{message}");
     ctl.call(json!({"cmd": "unban-key", "pubkey": keys.public_key().to_hex()}))
         .await;
-    assert!(matches!(
-        publish(note("after unban")).await,
-        EventReply::Ok { accepted: true, .. }
-    ));
+    assert!(publish(note("after unban")).await.accepted);
 
     assert_eq!(
         ctl.call(json!({"cmd": "set", "key": "limits.max_limit", "value": 3}))

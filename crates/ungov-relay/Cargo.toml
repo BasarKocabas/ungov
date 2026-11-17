@@ -27,3 +27,8 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 toml.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+criterion = { workspace = true, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "store"
+harness = false

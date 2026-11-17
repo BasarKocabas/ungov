@@ -12,8 +12,6 @@ use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
 use rusqlite::Connection;
-use serde::Deserialize;
-use serde_json::value::RawValue;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use ungov_proto::policy::NEVER_BARE_KINDS;
 use ungov_proto::pow;
@@ -26,29 +24,24 @@ const REJECTED_CAP: usize = 100_000;
 const AUTHORS_CAP: usize = 100_000;
 const WRITE_BATCH: usize = 512;
 
-/// Reply to an `EVENT` message.
+/// Reply to an `EVENT` message: `["OK", id, accepted, message]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EventReply {
-    /// `["OK", id, accepted, message]`
-    Ok {
-        id: EventId,
-        accepted: bool,
-        message: String,
-    },
-    /// The message could not be tied to an event ID: `["NOTICE", message]`.
-    Notice(String),
+pub struct EventReply {
+    pub id: EventId,
+    pub accepted: bool,
+    pub message: String,
 }
 
 impl EventReply {
     fn ok(id: EventId, message: impl Into<String>) -> Self {
-        Self::Ok {
+        Self {
             id,
             accepted: true,
             message: message.into(),
         }
     }
     fn reject(id: EventId, message: impl Into<String>) -> Self {
-        Self::Ok {
+        Self {
             id,
             accepted: false,
             message: message.into(),
@@ -201,27 +194,6 @@ fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<Job>) {
     }
 }
 
-/// Exactly the seven NIP-01 fields, each once (guide 9.3 step 2).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct Shape<'a> {
-    #[serde(borrow)]
-    id: &'a RawValue,
-    #[serde(borrow)]
-    pubkey: &'a RawValue,
-    #[serde(borrow)]
-    created_at: &'a RawValue,
-    #[serde(borrow)]
-    kind: &'a RawValue,
-    #[serde(borrow)]
-    tags: &'a RawValue,
-    #[serde(borrow)]
-    content: &'a RawValue,
-    #[serde(borrow)]
-    sig: &'a RawValue,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum RelayError {
     #[error("database: {0}")]
@@ -352,29 +324,27 @@ impl Relay {
     /// The acceptance pipeline of guide 9.3. `raw` is the event object as received.
     pub async fn handle_event(
         self: &Arc<Self>,
-        raw: &RawValue,
+        text: &str,
+        event: Event,
         limits: &mut ConnLimits,
     ) -> EventReply {
         self.stats.events_received.fetch_add(1, Ordering::Relaxed);
-        let reply = self.accept(raw, limits).await;
-        if !matches!(reply, EventReply::Ok { accepted: true, .. }) {
+        let reply = self.accept(text, event, limits).await;
+        if !reply.accepted {
             self.stats.events_rejected.fetch_add(1, Ordering::Relaxed);
         }
         reply
     }
 
-    async fn accept(self: &Arc<Self>, raw: &RawValue, limits: &mut ConnLimits) -> EventReply {
+    /// Steps 3–13. Steps 1–2 are done by [`crate::message::parse`]; `text` is the
+    /// event object exactly as received.
+    async fn accept(
+        self: &Arc<Self>,
+        text: &str,
+        event: Event,
+        limits: &mut ConnLimits,
+    ) -> EventReply {
         let cfg = self.config();
-        let text = raw.get();
-
-        // 2. Exact shape, then the typed parse.
-        if let Err(e) = serde_json::from_str::<Shape>(text) {
-            return EventReply::Notice(format!("invalid: event shape: {e}"));
-        }
-        let event: Event = match serde_json::from_str(text) {
-            Ok(e) => e,
-            Err(e) => return EventReply::Notice(format!("invalid: event: {e}")),
-        };
         let id = event.id;
         let kind = event.kind.as_u16();
 
@@ -582,19 +552,5 @@ mod tests {
         s.insert(2);
         s.insert(3);
         assert!(!s.contains(&1) && s.contains(&2) && s.contains(&3));
-    }
-
-    #[test]
-    fn shape_requires_exactly_seven_fields() {
-        let ok = r#"{"id":1,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1,"sig":1}"#;
-        assert!(serde_json::from_str::<Shape>(ok).is_ok());
-        let extra =
-            r#"{"id":1,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1,"sig":1,"x":1}"#;
-        assert!(serde_json::from_str::<Shape>(extra).is_err());
-        let missing = r#"{"id":1,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1}"#;
-        assert!(serde_json::from_str::<Shape>(missing).is_err());
-        let dup =
-            r#"{"id":1,"id":2,"pubkey":1,"created_at":1,"kind":1,"tags":1,"content":1,"sig":1}"#;
-        assert!(serde_json::from_str::<Shape>(dup).is_err());
     }
 }

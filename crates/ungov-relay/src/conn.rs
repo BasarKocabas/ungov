@@ -11,7 +11,6 @@ use futures_util::{SinkExt, StreamExt};
 use nostr::event::Event;
 use nostr::filter::{Filter, MatchEventOptions};
 use serde_json::json;
-use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -21,7 +20,8 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::config::Config;
-use crate::relay::{ConnLimits, EventReply, Relay};
+use crate::message::{self, ClientMessage, ParseError};
+use crate::relay::{ConnLimits, Relay};
 
 const MAX_HEAD: usize = 8192;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -251,63 +251,36 @@ impl Session {
     /// Handle one text frame. Returns false when the connection must close.
     async fn handle(&mut self, text: &str) -> bool {
         let cfg = self.relay.config();
-        // 9.3 step 1.
-        if text.len() > cfg.limits.max_message_bytes {
-            return self.send(notice("invalid: message too large")).await;
-        }
-        let Ok(parts) = serde_json::from_str::<Vec<&RawValue>>(text) else {
-            return self
-                .send(notice("invalid: message is not a JSON array"))
-                .await;
-        };
-        let Some(Ok(kind)) = parts.first().map(|p| serde_json::from_str::<&str>(p.get())) else {
-            return self.send(notice("invalid: missing message type")).await;
-        };
-        match (kind, parts.len()) {
-            ("EVENT", 2) => {
-                let reply = self.relay.handle_event(parts[1], &mut self.limits).await;
-                let msg = match reply {
-                    EventReply::Ok {
-                        id,
-                        accepted,
-                        message,
-                    } => text_ok(&id.to_hex(), accepted, &message),
-                    EventReply::Notice(m) => notice(&m),
-                };
-                self.send(msg).await
-            }
-            ("REQ", n) if n >= 2 => self.req(&cfg, &parts[1..]).await,
-            ("CLOSE", 2) => {
-                if let Ok(sub) = serde_json::from_str::<&str>(parts[1].get()) {
-                    self.subs.remove(sub);
-                }
-                true
-            }
-            ("COUNT", n) if n >= 2 => {
-                let sub = serde_json::from_str::<&str>(parts[1].get()).unwrap_or("");
-                self.send(closed(sub, "invalid: COUNT is not supported"))
+        match message::parse(text, cfg.limits.max_message_bytes) {
+            Err(ParseError::Notice(m)) => self.send(notice(&m)).await,
+            Err(ParseError::Closed { sub, reason }) => self.send(closed(&sub, &reason)).await,
+            Ok(ClientMessage::Event { raw, event }) => {
+                let r = self.relay.handle_event(raw, *event, &mut self.limits).await;
+                self.send(text_ok(&r.id.to_hex(), r.accepted, &r.message))
                     .await
             }
-            _ => {
-                self.send(notice(&format!("invalid: unsupported message {kind}")))
+            Ok(ClientMessage::Req { sub, filters }) => self.req(&cfg, sub, filters).await,
+            Ok(ClientMessage::Close(sub)) => {
+                self.subs.remove(&sub);
+                true
+            }
+            Ok(ClientMessage::Count(sub)) => {
+                self.send(closed(&sub, "invalid: COUNT is not supported"))
                     .await
             }
         }
     }
 
-    async fn req(&mut self, cfg: &Config, parts: &[&RawValue]) -> bool {
+    async fn req(&mut self, cfg: &Config, sub: String, filters: Vec<Filter>) -> bool {
         self.relay.stats.reqs.fetch_add(1, Ordering::Relaxed);
-        let Ok(sub) = serde_json::from_str::<String>(parts[0].get()) else {
-            return self
-                .send(notice("invalid: subscription id must be a string"))
-                .await;
+        let unscoped = |f: &Filter| {
+            f.ids.is_none() && f.authors.is_none() && f.kinds.is_none() && f.generic_tags.is_empty()
         };
-        let raw_filters = &parts[1..];
         let reason = if sub.is_empty() || sub.chars().count() > cfg.limits.max_subid_length {
             Some("invalid: bad subscription id length".to_string())
-        } else if raw_filters.is_empty() {
+        } else if filters.is_empty() {
             Some("invalid: no filters".into())
-        } else if raw_filters.len() > cfg.limits.max_filters {
+        } else if filters.len() > cfg.limits.max_filters {
             Some(format!(
                 "invalid: at most {} filters",
                 cfg.limits.max_filters
@@ -322,40 +295,15 @@ impl Session {
             cfg.rate.reqs_per_minute_per_connection,
         ) {
             Some("rate-limited: too many requests".into())
+        } else if filters.iter().any(|f| f.search.is_some()) {
+            Some("invalid: search is not supported".into())
+        } else if cfg.policy.reject_unscoped_filters && filters.iter().any(unscoped) {
+            Some("restricted: filter needs ids, authors, kinds or a tag".into())
         } else {
             None
         };
         if let Some(reason) = reason {
             return self.send(closed(&sub, &reason)).await;
-        }
-        let mut filters = Vec::with_capacity(raw_filters.len());
-        for raw in raw_filters {
-            let f: Filter = match serde_json::from_str(raw.get()) {
-                Ok(f) => f,
-                Err(e) => {
-                    return self
-                        .send(closed(&sub, &format!("invalid: filter: {e}")))
-                        .await;
-                }
-            };
-            if f.search.is_some() {
-                return self
-                    .send(closed(&sub, "invalid: search is not supported"))
-                    .await;
-            }
-            let scoped = f.ids.is_some()
-                || f.authors.is_some()
-                || f.kinds.is_some()
-                || !f.generic_tags.is_empty();
-            if cfg.policy.reject_unscoped_filters && !scoped {
-                return self
-                    .send(closed(
-                        &sub,
-                        "restricted: filter needs ids, authors, kinds or a tag",
-                    ))
-                    .await;
-            }
-            filters.push(f);
         }
         // Register first so nothing accepted during the query is missed (it may arrive twice).
         self.subs.insert(sub.clone(), filters.clone());

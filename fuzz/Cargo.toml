@@ -1,0 +1,23 @@
+# Fuzz targets (guide 14.1). Not a workspace member: cargo-fuzz builds them with nightly.
+# Run: cargo +nightly fuzz run client_message -- -max_total_time=600
+[package]
+name = "ungov-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+ungov-relay = { path = "../crates/ungov-relay" }
+
+[[bin]]
+name = "client_message"
+path = "fuzz_targets/client_message.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
