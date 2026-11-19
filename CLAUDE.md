@@ -36,7 +36,10 @@ Phases 0 and 1 are done (relay on loopback). Next: phase 2 (Tor). Check `CHANGEL
   `nostr::key::{Keys, PublicKey, SecretKey}`, `nostr::types::Timestamp`,
   `nostr::nips::nip19::ToBech32`. Sign with `.finalize(&keys)`. `as_json`/`from_json` are
   inherent methods. Empty tag-value set in a `Filter` matches nothing.
-- rusqlite 0.43: `prepare_cached` needs the `cache` feature; `u64` is not `FromSql` (use i64).
+- rusqlite **0.40.2, held back** for arti-client (tor-dirmgr needs <0.41; one `sqlite3` link per
+  workspace). RUSTSEC-2026-0459 is ignored in deny.toml + .cargo/audit.toml until then: at each
+  `/phase-start` check whether Arti allows >=0.41, and if so bump and drop both ignores.
+  `u64` is not `FromSql` (use i64).
   SQLCipher via `bundled-sqlcipher` (needs `openssl-devel`).
 - tokio-tungstenite 0.30 with only `handshake`: server side uses
   `WebSocketStream::from_partially_read`; client side wraps a transport stream with

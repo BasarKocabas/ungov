@@ -1,0 +1,3 @@
+# Mirrors deny.toml [advisories].ignore; see docs/DECISIONS.md "Deviations from the guide".
+[advisories]
+ignore = ["RUSTSEC-2026-0459"]

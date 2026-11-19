@@ -3,6 +3,12 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
 yanked = "deny"
+ignore = [
+  # Owner decision 2026-11-20, see docs/DECISIONS.md "Deviations". rusqlite is held at 0.40.2
+  # (bundled SQLite 3.53.2) because arti-client 0.48 needs rusqlite <0.41. Needs write access to
+  # our own 0700 data dirs to exploit. Remove at the first phase-start where Arti allows >=0.41.
+  { id = "RUSTSEC-2026-0459", reason = "held back for arti-client; local-only, needs write access to our data dirs" },
+]
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0"]

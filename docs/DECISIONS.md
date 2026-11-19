@@ -16,7 +16,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
-| `rusqlite` | 0.43.0 | 2026-11-17 | Checked (see VERIFY results). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
+| `rusqlite` | 0.40.2 | 2026-11-20 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
 | `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
 | `tracing-subscriber` | 0.3.23 | 2026-11-18 | `default-features = false`; `fmt`, `std` in `ungov-relayd`. |
@@ -54,7 +54,7 @@ media specs are vendored at the start of the phase that needs them.
 | `nostr` 0.45 API used by `ungov-proto` | Events are built with `EventBuilder` and finished through the `FinalizeEvent` / `FinalizeUnsignedEvent` / `SignEvent` traits; PoW is `PowAdapter` (`SingleThreadPow`), which appends a `nonce` tag and does not touch `created_at`. `Event` deserialisation ignores unknown JSON fields, so the relay must check the exact event shape itself (section 9.3 step 2). | `nostr-0.45.7/src/event/`, `src/nips/nip13/` | 2026-11-17 |
 | Kind numbers in section 6.2 (phase 1 item) | Confirmed in the vendored NIPs: 0, 1, 5, 7 (NIP-01/09/25), 13, 1059 (NIP-59), 14, 15, 10050 (NIP-17), 10000, 30000 (NIP-51), 10002 (NIP-65), 22242 (NIP-42). Confirmed in `nostr-protocol/nips@bec0fc8` but not yet vendored (phase 7): 1111 (NIP-22), 1984 (NIP-56), 4550, 34550 (NIP-72). Confirmed in `marmot-protocol/marmot@2c9ba81` (2026-11-15): 444, 445, 30443. **Not confirmed: 443 and 10051** — see conflicts table. Picture/media kinds 20 and 10063 are left for phase 8. | spec texts | 2026-11-17 |
 
-| `rusqlite` SQLCipher feature (phase 1 item) | 0.43.0 features: `bundled-sqlcipher` (builds SQLCipher 4.20.0 / SQLite 3.54.1 from source, links system OpenSSL), `bundled-sqlcipher-vendored-openssl`, `sqlcipher` (links a system libsqlcipher). Build on Fedora 44 fails without `openssl-devel` (`openssl/crypto.h: No such file`); section 15 already lists that package. With `openssl-devel` installed (2026-11-18) a test program builds and reports `cipher_version` 4.20.0 community, SQLite 3.54.1. Use `bundled-sqlcipher` in phase 3 (client vault); the relay uses plain `bundled`. | `rusqlite-0.43.0/Cargo.toml`; test build | 2026-11-18 |
+| `rusqlite` SQLCipher feature (phase 1 item) | 0.43.0 features: `bundled-sqlcipher` (builds SQLCipher 4.20.0 / SQLite 3.54.1 from source, links system OpenSSL), `bundled-sqlcipher-vendored-openssl`, `sqlcipher` (links a system libsqlcipher). Build on Fedora 44 fails without `openssl-devel` (`openssl/crypto.h: No such file`); section 15 already lists that package. With `openssl-devel` installed (2026-11-18) a test program builds and reports `cipher_version` 4.20.0 community, SQLite 3.54.1. Use `bundled-sqlcipher` in phase 3 (client vault); the relay uses plain `bundled`. Re-checked on 0.40.2 (2026-11-20): builds, `cipher_version` 4.14.0 community, SQLite 3.51.3. | `rusqlite-0.43.0/Cargo.toml`, `0.40.2`; test builds | 2026-11-20 |
 | `nostr` filter semantics | `Filter::match_event`: empty `ids`/`authors`/`kinds` set = no constraint; empty tag-value set = match nothing; tags AND across letters, OR within. Unknown filter keys are ignored. The relay's SQL path mirrors this (property test). `Event::is_expired_at` treats `expiration == now` as not expired; the relay treats it as expired (NIP-40: "at which the message SHOULD be considered expired"). | `nostr-0.45.7/src/filter/mod.rs`, `src/event/mod.rs` | 2026-11-18 |
 
 ## Relay reason prefixes
@@ -79,6 +79,7 @@ media specs are vendored at the start of the phase that needs them.
 | 2026-11-18 | 9.3 step 8: rejected-**ID** cache. | The cache holds a keyed hash (`RandomState`) of the whole event text. Guide step 8 reworded. | Keyed on the claimed ID, anyone could block a real event by first sending a forgery with the same ID and a bad signature. |
 | 2026-11-18 | 9.9: `deleted (id PRIMARY KEY, pubkey)`. | Primary key `(id, pubkey)`. | With `id` alone, a deletion request from another key claims the row first and the author's own deletion is ignored (found by a test). |
 | 2026-11-18 | 9.4: reject broad filters "if the operator enables that option"; Appendix A sets `reject_unscoped_filters = true`. | Default `false` in code; the example file enables it. | Follows the section 9.4 wording. |
+| 2026-11-20 | Section 5 / owner rule: every dependency on its newest version. | `rusqlite` held at 0.40.2 (newest is 0.43.0). `RUSTSEC-2026-0459` (bundled SQLite < 3.54.0 can return stale memory when opening a crafted database + `-wal` pair) ignored in `deny.toml` and `.cargo/audit.toml`. | Owner decisions 2026-11-20. arti-client 0.48's tor-dirmgr requires `rusqlite >=0.36,<0.41`; Cargo allows one `sqlite3` link per workspace. Exploiting the CVE needs write access to our own 0700 data dirs, which already means full compromise. The system SQLite (3.51.2) is affected too. Undo both at the first `/phase-start` where Arti accepts `>=0.41`. |
 
 ## Conflicts between guide and specs
 
@@ -96,7 +97,7 @@ media specs are vendored at the start of the phase that needs them.
 | `async-trait` 0.1.92 | `dyn Transport` with async methods (section 8.1). | No |
 | `thiserror` 2.0.21 | Error types (section 5). | No |
 
-| `rusqlite` 0.43.0 (`bundled`, `cache`) | Relay storage (section 9.9). Bundled so the SQLite version is the same everywhere. | No |
+| `rusqlite` 0.40.2 (`bundled`, `cache`) | Relay storage (section 9.9). Bundled so the SQLite version is the same everywhere. | No |
 | `tokio-tungstenite` 0.30.0 (`handshake` only) | WebSocket framing for the relay (section 5). The handshake is done by hand so one endpoint can also answer NIP-11; `connect` is not enabled. | No |
 | `httparse` 1.10.1 | Parses the HTTP request head before the upgrade. Already a dependency of `tungstenite`. | No |
 | `futures-util` 0.3.34 | `split`/`SinkExt`/`StreamExt` for the WebSocket stream. Already a dependency of `tokio-tungstenite`. | No |
@@ -123,6 +124,7 @@ Each crate gets its row when first used.
 | 1 | Query `#p` one value, limit 100 | 1.38 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
 | 1 | Query 10 IDs | 0.008 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
 | 1 | Fuzz `client_message` (`message::parse`), 10 min | 26.6M runs, no crash; 44k exec/s, coverage 3016, corpus 3980 | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 2 | Store re-run on rusqlite 0.40.2 (SQLite 3.53.2): inserts / `kinds:[1]` / one author / 100 authors / `#p` / 10 IDs | 130 ms per batch (~3,900/s) / 0.81 / 0.17 / 3.1 / 0.69 / 0.008 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
 
 Phase 1 notes: `cargo bench -p ungov-relay --bench store`, release build, synthetic events (random IDs, `created_at` uniform over one year, 1,000 authors, a third with a `p` or `e` tag; database 0.95 GB). Storage only: signature checks are not included. Random timestamps are pessimistic for inserts, since real traffic is mostly recent. `PRAGMA cache_size = -65536` (64 MiB) and cached statements on the insert path gave about +14% inserts; the rest is index page writes. The guide's 16.2 targets are for a Raspberry Pi 5 at 10M events and are measured in phase 9.
 

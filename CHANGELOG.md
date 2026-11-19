@@ -30,3 +30,4 @@
 ### Phase 2 — Tor
 
 - Dependency pins refreshed: `clap` 4.6.8, `zeroize` 1.9.2, lockfile updated; Rust 1.100.0 is still the newest stable.
+- `rusqlite` held at 0.40.2 for arti-client 0.48 compatibility; RUSTSEC-2026-0459 ignored with a recorded rationale.
