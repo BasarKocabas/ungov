@@ -14,6 +14,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
 | `arti-client` | 0.48.0 | 2026-11-17 | Crate version; the guide's "2.6+" is the Arti release number. Features and isolation: see VERIFY results. |
 | `tor-rtcompat` | 0.48.0 | 2026-11-20 | Same release as `arti-client`; only to name `PreferredRuntime`, which `arti-client` does not re-export. |
+| `getrandom` | 0.4.3 | 2026-11-20 | Newest; `default-features = false`. |
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
@@ -65,6 +66,7 @@ media specs are vendored at the start of the phase that needs them.
 | Fedora package for the bridge transport binary (phase 2) | Package `obfs4` (0.0.14, in Fedora 43/44/45); there is no `lyrebird` package. Binary path to confirm with `rpm -ql obfs4` when installed (task 3). | packages.fedoraproject.org search for `obfs4` and `lyrebird` | 2026-11-20 |
 | Arti onion-service hosting status (phase 2) | **Open.** gitlab.torproject.org refused automated fetches (HTTP 403), so `doc/OnionService.md` was not read. Relays keep using the tor daemon (guide 8.4); switching needs owner approval anyway. Re-check in task 3. | — | 2026-11-20 |
 | Fedora tor version (phase 2) | `tor` 0.4.9.16-1.fc44. `torrc` options, PoW support and SELinux behaviour are checked in task 3 on the installed daemon. | packages.fedoraproject.org/pkgs/tor/tor | 2026-11-20 |
+| tor SOCKS isolation and error codes (phase 2) | Installed tor 0.4.9.15 (`man tor`): `IsolateSOCKSAuth` "Don't share circuits with streams for which different SOCKS authentication was provided", on by default; `ExtendedErrors` adds SOCKS replies F0–F7 for onion-service failures. `SocksTransport` gives each `IsolationKey` a random 128-bit password (username `ungov`) and maps 04/05/F0–F7 to `Unreachable` and 06 (tor's generic stream timeout) to `NotReady`; readiness comes from a local SOCKS-greeting probe. Live test through a private tor (`SocksPort unix:… ExtendedErrors`) fetched the torproject.org onion. | `man tor` 0.4.9.15; `tests/socks_live.rs` | 2026-11-20 |
 
 ## Relay reason prefixes
 
@@ -108,6 +110,7 @@ media specs are vendored at the start of the phase that needs them.
 | `async-trait` 0.1.92 | `dyn Transport` with async methods (section 8.1). | No |
 | `arti-client` 0.48.0 (features in VERIFY results) | Embedded Tor client, `ArtiTransport` (section 8.2). Brings Unlicense-licensed `async_executors` via tor-rtcompat. | **Yes, by design**: it is the network owner (INV-1); only `ungov-transport` depends on it, and the INV-2 boundary check keeps it out of the UI, CLI and IPC crates. |
 | `tor-rtcompat` 0.48.0 | Names Arti's `PreferredRuntime` type. | Only through Arti |
+| `getrandom` 0.4.3 | Random per-key SOCKS credentials in `SocksTransport` (`std::random` is unstable). Already in the tree via Arti. | No |
 | `thiserror` 2.0.21 | Error types (section 5). | No |
 
 | `rusqlite` 0.40.2 (`bundled`, `cache`) | Relay storage (section 9.9). Bundled so the SQLite version is the same everywhere. | No |
@@ -143,6 +146,7 @@ Each crate gets its row when first used.
 | 2 | First onion connection after bootstrap (torproject.org onion, port 80) | 2.2–4.4 s (three runs) | AMD Ryzen 5 5600, home broadband |
 | 2 | Second connection, same isolation (tunnel reused) | 0.12–0.38 s | AMD Ryzen 5 5600, home broadband |
 | 2 | Request round trip (HTTP HEAD, first byte) | 0.10–0.51 s | AMD Ryzen 5 5600, home broadband |
+| 2 | Onion connection through a local tor daemon (SOCKS over Unix socket, tor already bootstrapped) | 1.74 s first key, 0.65 s second key | AMD Ryzen 5 5600, home broadband |
 
 Phase 1 notes: `cargo bench -p ungov-relay --bench store`, release build, synthetic events (random IDs, `created_at` uniform over one year, 1,000 authors, a third with a `p` or `e` tag; database 0.95 GB). Storage only: signature checks are not included. Random timestamps are pessimistic for inserts, since real traffic is mostly recent. `PRAGMA cache_size = -65536` (64 MiB) and cached statements on the insert path gave about +14% inserts; the rest is index page writes. The guide's 16.2 targets are for a Raspberry Pi 5 at 10M events and are measured in phase 9.
 

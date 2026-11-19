@@ -5758,6 +5758,7 @@ dependencies = [
  "arti-client",
  "async-trait",
  "futures-util",
+ "getrandom 0.4.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

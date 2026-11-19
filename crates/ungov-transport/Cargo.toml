@@ -28,6 +28,8 @@ arti-client = { workspace = true, default-features = false, features = [
 ] }
 # Only to name `PreferredRuntime`; same release as arti-client.
 tor-rtcompat.workspace = true
+# Random per-key SOCKS credentials (std::random is unstable).
+getrandom.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "io-util", "time"] }

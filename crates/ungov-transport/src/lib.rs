@@ -9,6 +9,7 @@ compile_error!("INV-11: the `dev` feature must never be enabled in a release bui
 mod arti;
 #[cfg(feature = "dev")]
 mod loopback;
+mod socks;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -17,6 +18,7 @@ use ungov_proto::OnionV3Addr;
 pub use arti::{ArtiConfig, ArtiTransport, PtBinary};
 #[cfg(feature = "dev")]
 pub use loopback::LoopbackTransport;
+pub use socks::SocksTransport;
 
 /// A validated address on an anonymity network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
