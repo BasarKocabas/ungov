@@ -41,6 +41,9 @@ Phases 0 and 1 are done (relay on loopback). Next: phase 2 (Tor). Check `CHANGEL
   `/phase-start` check whether Arti allows >=0.41, and if so bump and drop both ignores.
   `u64` is not `FromSql` (use i64).
   SQLCipher via `bundled-sqlcipher` (needs `openssl-devel`).
+- arti-client 0.48: `DataStream` buffers writes, so flush after writing (tokio-tungstenite's
+  `send` does). Isolation = one `IsolationToken` per `IsolationKey`. Building the transport crate
+  alone needs the `static-sqlite` feature (no system `libsqlite3` on Fedora).
 - tokio-tungstenite 0.30 with only `handshake`: server side uses
   `WebSocketStream::from_partially_read`; client side wraps a transport stream with
   `client_async` (`connect_async` is banned by clippy.toml, INV-1).

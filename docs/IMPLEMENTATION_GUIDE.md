@@ -371,7 +371,9 @@ pub trait Transport: Send + Sync + 'static {
     /// Bootstrap progress and health, for the UI.
     fn status(&self) -> tokio::sync::watch::Receiver<TransportStatus>;
 
-    /// Tear down circuits tied to this key (after a Oneshot task, or when an identity is deleted).
+    /// Stop using circuits tied to this key (after a Oneshot task, or when an identity is deleted).
+    /// Arti 0.48 cannot close them on demand: the key gets new circuits from now on, and the old
+    /// ones close when their streams end or go idle (docs/DECISIONS.md, 2026-11-20).
     async fn retire(&self, isolation: &IsolationKey);
 }
 

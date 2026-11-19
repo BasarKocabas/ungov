@@ -12,7 +12,8 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `os-rng`, `nip44`, `nip49`, `nip59`. |
 | MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6. One newest `nostr` for the whole workspace; no older copy and no isolation module for MDK. If they cannot be combined, ask the owner. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
-| `arti-client` | 0.48.0 | 2026-11-17 | Crate version; the guide's "2.6+" is the Arti release number. Mapping and features: VERIFY in phase 2. |
+| `arti-client` | 0.48.0 | 2026-11-17 | Crate version; the guide's "2.6+" is the Arti release number. Features and isolation: see VERIFY results. |
+| `tor-rtcompat` | 0.48.0 | 2026-11-20 | Same release as `arti-client`; only to name `PreferredRuntime`, which `arti-client` does not re-export. |
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
@@ -56,6 +57,14 @@ media specs are vendored at the start of the phase that needs them.
 
 | `rusqlite` SQLCipher feature (phase 1 item) | 0.43.0 features: `bundled-sqlcipher` (builds SQLCipher 4.20.0 / SQLite 3.54.1 from source, links system OpenSSL), `bundled-sqlcipher-vendored-openssl`, `sqlcipher` (links a system libsqlcipher). Build on Fedora 44 fails without `openssl-devel` (`openssl/crypto.h: No such file`); section 15 already lists that package. With `openssl-devel` installed (2026-11-18) a test program builds and reports `cipher_version` 4.20.0 community, SQLite 3.54.1. Use `bundled-sqlcipher` in phase 3 (client vault); the relay uses plain `bundled`. Re-checked on 0.40.2 (2026-11-20): builds, `cipher_version` 4.14.0 community, SQLite 3.51.3. | `rusqlite-0.43.0/Cargo.toml`, `0.40.2`; test builds | 2026-11-20 |
 | `nostr` filter semantics | `Filter::match_event`: empty `ids`/`authors`/`kinds` set = no constraint; empty tag-value set = match nothing; tags AND across letters, OR within. Unknown filter keys are ignored. The relay's SQL path mirrors this (property test). `Event::is_expired_at` treats `expiration == now` as not expired; the relay treats it as expired (NIP-40: "at which the message SHOULD be considered expired"). | `nostr-0.45.7/src/filter/mod.rs`, `src/event/mod.rs` | 2026-11-18 |
+| `arti-client` feature names (phase 2) | 0.48.0: `onion-service-client`, `vanguards`, `bridge-client`, `pt-client` (implies `bridge-client`), runtime `tokio`, TLS `native-tls`, `compression`, `static-sqlite` (bundled SQLite for tor-dirmgr). Used with `default-features = false`; no `experimental*`, no `keymgr`, no `onion-service-service`. | `arti-client-0.48.0/Cargo.toml` | 2026-11-20 |
+| Arti honours stream isolation for onion-service circuits (phase 2) | Yes. `connect_with_prefs` passes `self.isolation(prefs)` (per-client token joined with the prefs token) to `HsClientConnector::get_or_launch_tunnel`. tor-hsclient keys its state by (HsId, client secret keys, isolation) and reuses a record only when `Isolation::join` succeeds; `IsolationToken::join_same_type` is `None` for unequal tokens. The descriptor cache lives in that per-isolation record. HSDir, intro and rendezvous circuits come from a shared `HsCircPool`, but each pooled stem is removed from the pool and owned by one caller (`take_one_where`), so none is shared between isolations. Residual, as in C tor: guards are shared. A doc comment in tor-hsclient `state.rs` mentions `launch_specific_isolated`, which no longer exists; stale, no effect. | arti-client 0.48.0 `src/client.rs`; docs.rs source of tor-hsclient 0.48.0 (`isol_map.rs`, `state.rs`, `connect.rs`), tor-circmgr 0.48.0 (`hspool/pool.rs`, `isolation.rs`) | 2026-11-20 |
+| Arti vanguards (phase 2) | Built with the `vanguards` feature; the client default mode is `Lite` (tor-guardmgr 0.48.0 `VanguardParams` default). | docs.rs tor-guardmgr 0.48.0 `vanguards/config.rs` | 2026-11-20 |
+| Per-isolation teardown in Arti (phase 2) | No API in arti-client / tor-hsclient 0.48 closes one isolation's circuits. Idle onion-service tunnels close after 10 min (`RETAIN_CIRCUIT_AFTER_LAST_USE`); cached descriptor data is dropped 48 h after last use. `ArtiTransport::retire` therefore rotates the key's token (see Deviations). | docs.rs tor-hsclient 0.48.0 `state.rs` | 2026-11-20 |
+| Arti bridges and pluggable transports (phase 2) | Bridge lines parse into `BridgeConfigBuilder` (`builder.bridges().bridges().push(line.parse()?)`); transports via `config::pt::TransportConfigBuilder` (`protocols`, `path`). Bridges are used when listed (`enabled` defaults to auto). Tested: a malformed bridge line is refused at start. | `arti-client-0.48.0/src/config.rs` doc example; `ungov-transport` unit test | 2026-11-20 |
+| Fedora package for the bridge transport binary (phase 2) | Package `obfs4` (0.0.14, in Fedora 43/44/45); there is no `lyrebird` package. Binary path to confirm with `rpm -ql obfs4` when installed (task 3). | packages.fedoraproject.org search for `obfs4` and `lyrebird` | 2026-11-20 |
+| Arti onion-service hosting status (phase 2) | **Open.** gitlab.torproject.org refused automated fetches (HTTP 403), so `doc/OnionService.md` was not read. Relays keep using the tor daemon (guide 8.4); switching needs owner approval anyway. Re-check in task 3. | — | 2026-11-20 |
+| Fedora tor version (phase 2) | `tor` 0.4.9.16-1.fc44. `torrc` options, PoW support and SELinux behaviour are checked in task 3 on the installed daemon. | packages.fedoraproject.org/pkgs/tor/tor | 2026-11-20 |
 
 ## Relay reason prefixes
 
@@ -80,6 +89,8 @@ media specs are vendored at the start of the phase that needs them.
 | 2026-11-18 | 9.9: `deleted (id PRIMARY KEY, pubkey)`. | Primary key `(id, pubkey)`. | With `id` alone, a deletion request from another key claims the row first and the author's own deletion is ignored (found by a test). |
 | 2026-11-18 | 9.4: reject broad filters "if the operator enables that option"; Appendix A sets `reject_unscoped_filters = true`. | Default `false` in code; the example file enables it. | Follows the section 9.4 wording. |
 | 2026-11-20 | Section 5 / owner rule: every dependency on its newest version. | `rusqlite` held at 0.40.2 (newest is 0.43.0). `RUSTSEC-2026-0459` (bundled SQLite < 3.54.0 can return stale memory when opening a crafted database + `-wal` pair) ignored in `deny.toml` and `.cargo/audit.toml`. | Owner decisions 2026-11-20. arti-client 0.48's tor-dirmgr requires `rusqlite >=0.36,<0.41`; Cargo allows one `sqlite3` link per workspace. Exploiting the CVE needs write access to our own 0700 data dirs, which already means full compromise. The system SQLite (3.51.2) is affected too. Undo both at the first `/phase-start` where Arti accepts `>=0.41`. |
+| 2026-11-20 | 8.1: `retire` tears down the circuits tied to a key. | `ArtiTransport::retire` drops the key's `IsolationToken`; the next connect under that key gets new circuits, and the old ones close when their streams drop or after 10 idle minutes. Guide 8.1 reworded. | Arti 0.48 has no per-isolation teardown API (VERIFY results). |
+| 2026-11-20 | R-6 / section 14: `cargo deny` and `cargo audit` pass with no exceptions. | Owner decision 2026-11-20, all transitive via arti-client 0.48 with no reachable fix: ignored RUSTSEC-2023-0071 (`rsa` Marvin; needs RSA private-key decryption, an Arti client only verifies RSA signatures), RUSTSEC-2026-0387 (`crypto-bigint` 0.5 via `elliptic-curve` 0.13 via Arti's ssh-key fork; needs secret EC key operations, which the client never performs), RUSTSEC-2024-0436 / RUSTSEC-2026-0542 (`paste`, `humantime` unmaintained, no advisory). Licence exception: `async_executors` under the Unlicense (public domain, OSI). | Arti is mandated by the guide (section 5). Re-check every `/phase-start`; drop each entry when Arti's tree no longer needs it. |
 
 ## Conflicts between guide and specs
 
@@ -95,6 +106,8 @@ media specs are vendored at the start of the phase that needs them.
 | `nostr` 0.45.7 | Event types, IDs, signatures, PoW (section 5). | No (see VERIFY results) |
 | `tokio` 1.54.1 | Async runtime, Unix sockets, channels (section 5). Features are enabled per crate; `net` only where sockets are legitimate. | Only when our code calls it |
 | `async-trait` 0.1.92 | `dyn Transport` with async methods (section 8.1). | No |
+| `arti-client` 0.48.0 (features in VERIFY results) | Embedded Tor client, `ArtiTransport` (section 8.2). Brings Unlicense-licensed `async_executors` via tor-rtcompat. | **Yes, by design**: it is the network owner (INV-1); only `ungov-transport` depends on it, and the INV-2 boundary check keeps it out of the UI, CLI and IPC crates. |
+| `tor-rtcompat` 0.48.0 | Names Arti's `PreferredRuntime` type. | Only through Arti |
 | `thiserror` 2.0.21 | Error types (section 5). | No |
 
 | `rusqlite` 0.40.2 (`bundled`, `cache`) | Relay storage (section 9.9). Bundled so the SQLite version is the same everywhere. | No |
@@ -125,6 +138,11 @@ Each crate gets its row when first used.
 | 1 | Query 10 IDs | 0.008 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
 | 1 | Fuzz `client_message` (`message::parse`), 10 min | 26.6M runs, no crash; 44k exec/s, coverage 3016, corpus 3980 | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
 | 2 | Store re-run on rusqlite 0.40.2 (SQLite 3.53.2): inserts / `kinds:[1]` / one author / 100 authors / `#p` / 10 IDs | 130 ms per batch (~3,900/s) / 0.81 / 0.17 / 3.1 / 0.69 / 0.008 ms | AMD Ryzen 5 5600, 15 GiB, NVMe on btrfs |
+| 2 | Arti cold bootstrap (empty state dir) | 8.75 s | AMD Ryzen 5 5600, home broadband |
+| 2 | Arti warm bootstrap (persisted state) | 3.5 s (two runs: 3.49, 3.56) | AMD Ryzen 5 5600, home broadband |
+| 2 | First onion connection after bootstrap (torproject.org onion, port 80) | 2.2–4.4 s (three runs) | AMD Ryzen 5 5600, home broadband |
+| 2 | Second connection, same isolation (tunnel reused) | 0.12–0.38 s | AMD Ryzen 5 5600, home broadband |
+| 2 | Request round trip (HTTP HEAD, first byte) | 0.10–0.51 s | AMD Ryzen 5 5600, home broadband |
 
 Phase 1 notes: `cargo bench -p ungov-relay --bench store`, release build, synthetic events (random IDs, `created_at` uniform over one year, 1,000 authors, a third with a `p` or `e` tag; database 0.95 GB). Storage only: signature checks are not included. Random timestamps are pessimistic for inserts, since real traffic is mostly recent. `PRAGMA cache_size = -65536` (64 MiB) and cached statements on the insert path gave about +14% inserts; the rest is index page writes. The guide's 16.2 targets are for a Raspberry Pi 5 at 10M events and are measured in phase 9.
 

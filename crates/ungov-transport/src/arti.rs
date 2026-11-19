@@ -1,0 +1,293 @@
+//! Embedded Arti backend (guide 8.2): the default client transport.
+//!
+//! Isolation: each `IsolationKey` maps to its own `IsolationToken`. Arti keys onion-service
+//! state (descriptor, intro points, rendezvous tunnel) by isolation and never joins two
+//! different tokens, so streams under different keys never share a circuit (VERIFY result in
+//! docs/DECISIONS.md). Arti 0.48 has no API to close one isolation's circuits, so `retire`
+//! rotates the token: the key gets fresh circuits next time, and the old ones close when their
+//! streams drop or after 10 idle minutes.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arti_client::config::pt::TransportConfigBuilder;
+use arti_client::config::{BoolOrAuto, BridgeConfigBuilder, CfgPath, TorClientConfigBuilder};
+use arti_client::status::{BlockageKind, BootstrapStatus};
+use arti_client::{BootstrapBehavior, ErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
+use futures_util::StreamExt;
+use tokio::sync::watch;
+use tor_rtcompat::PreferredRuntime;
+
+use crate::{AnonStream, IsolationKey, PeerAddr, Transport, TransportError, TransportStatus};
+
+/// Where Tor keeps its state, and how it reaches the network.
+#[derive(Clone, Default)]
+pub struct ArtiConfig {
+    /// Persistent Tor state (guards, keys), so later starts are fast (8.3). Must be private (0700).
+    pub state_dir: PathBuf,
+    /// Directory cache (consensus, descriptors).
+    pub cache_dir: PathBuf,
+    /// Bridge lines, as `Bridge obfs4 <addr> <fingerprint> cert=… iat-mode=…`. Empty: no bridges.
+    pub bridges: Vec<String>,
+    /// Pluggable-transport client binaries for the bridges' transports.
+    pub transports: Vec<PtBinary>,
+}
+
+// Not derived: unlisted bridges must not reach logs, where a censor could learn and block them.
+impl std::fmt::Debug for ArtiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtiConfig")
+            .field("bridges", &self.bridges.len())
+            .field("transports", &self.transports)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PtBinary {
+    /// Transport names this binary provides, such as `obfs4`.
+    pub protocols: Vec<String>,
+    /// Absolute path of the client binary.
+    pub path: PathBuf,
+}
+
+pub struct ArtiTransport {
+    tor: Arc<TorClient<PreferredRuntime>>,
+    tokens: Mutex<HashMap<IsolationKey, IsolationToken>>,
+    status: watch::Sender<TransportStatus>,
+    bootstrapping: AtomicBool,
+}
+
+impl ArtiTransport {
+    /// Build the client without touching the network, and start publishing its status.
+    /// Call [`ArtiTransport::start_bootstrap`] when the network may be used (vault unlock).
+    /// Must run inside a tokio runtime.
+    pub fn new(cfg: &ArtiConfig) -> Result<Arc<Self>, TransportError> {
+        // Generic messages: Arti's errors quote bridge addresses and local paths (R-10).
+        let bad = |msg: String| TransportError::Config(msg);
+        let mut b = TorClientConfigBuilder::from_directories(&cfg.state_dir, &cfg.cache_dir);
+        for (i, line) in cfg.bridges.iter().enumerate() {
+            let bridge: BridgeConfigBuilder = line
+                .parse()
+                .map_err(|_| bad(format!("bridge line {} is invalid", i + 1)))?;
+            b.bridges().bridges().push(bridge);
+        }
+        for (i, pt) in cfg.transports.iter().enumerate() {
+            let protocols = pt.protocols.iter().map(|p| p.parse());
+            let protocols = protocols
+                .collect::<Result<_, _>>()
+                .map_err(|_| bad(format!("transport {} has an invalid protocol name", i + 1)))?;
+            let mut t = TransportConfigBuilder::default();
+            t.protocols(protocols).path(CfgPath::new_literal(&pt.path));
+            b.bridges().transports().push(t);
+        }
+        let config = b.build().map_err(|_| {
+            bad("invalid Tor configuration (bridges, transports or directories)".into())
+        })?;
+        let tor = TorClient::builder()
+            .config(config)
+            .bootstrap_behavior(BootstrapBehavior::Manual)
+            .create_unbootstrapped()
+            .map_err(|e| bad(format!("cannot start Tor: {}", e.kind())))?;
+
+        let status = watch::Sender::new(TransportStatus::Bootstrapping { percent: 0 });
+        let mut events = tor.bootstrap_events();
+        let tx = status.clone();
+        tokio::spawn(async move {
+            while let Some(s) = events.next().await {
+                tx.send_replace(status_of(&s));
+            }
+        });
+
+        Ok(Arc::new(Self {
+            tor,
+            tokens: Mutex::default(),
+            status,
+            bootstrapping: AtomicBool::new(false),
+        }))
+    }
+
+    /// Bootstrap in the background, retrying with backoff and jitter (8.3). Never falls back to
+    /// anything but Tor. Later calls do nothing.
+    pub fn start_bootstrap(&self) {
+        if self.bootstrapping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tor = self.tor.clone();
+        let status = self.status.clone();
+        tokio::spawn(async move {
+            let mut wait = Duration::from_secs(5);
+            while let Err(e) = tor.bootstrap().await {
+                status.send_replace(TransportStatus::Offline {
+                    reason: e.kind().to_string(),
+                });
+                tokio::time::sleep(jitter(wait)).await;
+                wait = (wait * 2).min(Duration::from_secs(300));
+            }
+        });
+    }
+
+    fn token(&self, key: &IsolationKey) -> IsolationToken {
+        *self
+            .tokens
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_insert_with(IsolationToken::new)
+    }
+}
+
+/// Arti's bootstrap state as ours. Reasons are kinds only: Arti's messages can name relays.
+fn status_of(s: &BootstrapStatus) -> TransportStatus {
+    if s.ready_for_traffic() {
+        return TransportStatus::Ready;
+    }
+    // `Disabled` only means "not told to bootstrap yet" (Manual mode), which is not offline.
+    match s
+        .blocked()
+        .filter(|b| !matches!(b.kind(), BlockageKind::Disabled))
+    {
+        Some(b) => TransportStatus::Offline {
+            reason: b.kind().to_string(),
+        },
+        None => TransportStatus::Bootstrapping {
+            percent: (s.as_frac() * 100.0) as u8,
+        },
+    }
+}
+
+/// `d` plus a random 0–50 %, so many clients don't retry in step.
+fn jitter(d: Duration) -> Duration {
+    let r = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0u8);
+    d + d.mul_f64((r % 1000) as f64 / 2000.0)
+}
+
+/// Map Arti's error to ours by kind only, so no address or key reaches a log (R-10).
+fn map_err(e: arti_client::Error) -> TransportError {
+    use ErrorKind as K;
+    match e.kind() {
+        K::BootstrapRequired | K::TorAccessFailed | K::TorDirectoryUnusable | K::ClockSkew => {
+            TransportError::NotReady
+        }
+        K::OnionServiceNotFound
+        | K::OnionServiceNotRunning
+        | K::OnionServiceConnectionFailed
+        | K::OnionServiceAddressInvalid
+        | K::RemoteConnectionRefused => TransportError::Unreachable,
+        k => TransportError::Io(std::io::Error::other(k.to_string())),
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for ArtiTransport {
+    async fn connect(
+        &self,
+        addr: &PeerAddr,
+        port: u16,
+        isolation: &IsolationKey,
+    ) -> Result<Box<dyn AnonStream>, TransportError> {
+        let PeerAddr::OnionV3(onion) = addr;
+        let mut prefs = StreamPrefs::new();
+        prefs
+            .set_isolation(self.token(isolation))
+            .connect_to_onion_services(BoolOrAuto::Explicit(true));
+        let stream = self
+            .tor
+            .connect_with_prefs((onion.to_string(), port), &prefs)
+            .await
+            .map_err(map_err)?;
+        Ok(Box::new(stream))
+    }
+
+    fn status(&self) -> watch::Receiver<TransportStatus> {
+        self.status.subscribe()
+    }
+
+    async fn retire(&self, isolation: &IsolationKey) {
+        self.tokens.lock().unwrap().remove(isolation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ungov_proto::OnionV3Addr;
+
+    use super::*;
+
+    fn cfg(dir: &tempfile::TempDir) -> ArtiConfig {
+        ArtiConfig {
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            ..ArtiConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn isolation_keys_map_to_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = ArtiTransport::new(&cfg(&dir)).unwrap();
+        let (a, b) = (
+            IsolationKey::from_bytes([1; 32]),
+            IsolationKey::from_bytes([2; 32]),
+        );
+        assert_eq!(t.token(&a), t.token(&a.clone()), "equal keys share a token");
+        assert_ne!(t.token(&a), t.token(&b), "different keys never do");
+        let before = t.token(&a);
+        t.retire(&a).await;
+        assert_ne!(t.token(&a), before, "retire rotates the key's token");
+    }
+
+    #[tokio::test]
+    async fn no_network_before_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = ArtiTransport::new(&cfg(&dir)).unwrap();
+        assert_eq!(
+            *t.status().borrow(),
+            TransportStatus::Bootstrapping { percent: 0 }
+        );
+        let addr = PeerAddr::OnionV3(OnionV3Addr::from_public_key([7; 32]));
+        let key = IsolationKey::from_bytes([0; 32]);
+        let err = t.connect(&addr, 80, &key).await.err().unwrap();
+        assert!(matches!(err, TransportError::NotReady), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn bad_bridge_line_is_refused_without_echoing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(&dir);
+        c.bridges
+            .push("Bridge obfs4 192.0.2.55:38114 not-a-fingerprint".into());
+        let Err(TransportError::Config(msg)) = ArtiTransport::new(&c) else {
+            panic!("bridge line accepted");
+        };
+        assert_eq!(msg, "bridge line 1 is invalid");
+        assert!(
+            !format!("{c:?}").contains("192.0.2.55"),
+            "Debug hides bridges"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_client_is_bootstrapping_not_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = ArtiTransport::new(&cfg(&dir)).unwrap();
+        let s = t.tor.bootstrap_status();
+        assert!(matches!(
+            s.blocked().map(|b| b.kind()),
+            Some(BlockageKind::Disabled)
+        ));
+        assert_eq!(status_of(&s), TransportStatus::Bootstrapping { percent: 0 });
+    }
+
+    #[test]
+    fn jitter_stays_within_half() {
+        let d = Duration::from_secs(10);
+        for _ in 0..100 {
+            let j = jitter(d);
+            assert!(j >= d && j <= d + d / 2, "{j:?}");
+        }
+    }
+}

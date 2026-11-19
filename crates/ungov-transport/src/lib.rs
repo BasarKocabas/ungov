@@ -6,6 +6,7 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("INV-11: the `dev` feature must never be enabled in a release build");
 
+mod arti;
 #[cfg(feature = "dev")]
 mod loopback;
 
@@ -13,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use ungov_proto::OnionV3Addr;
 
+pub use arti::{ArtiConfig, ArtiTransport, PtBinary};
 #[cfg(feature = "dev")]
 pub use loopback::LoopbackTransport;
 
@@ -59,6 +61,8 @@ pub enum TransportError {
     NotReady,
     #[error("no service answers at this address")]
     Unreachable,
+    #[error("invalid transport configuration: {0}")]
+    Config(String),
     #[error("connection failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -77,6 +81,7 @@ pub trait Transport: Send + Sync + 'static {
 
     fn status(&self) -> watch::Receiver<TransportStatus>;
 
-    /// Tear down circuits tied to this key (after a Oneshot task, or when an identity is deleted).
+    /// Stop using circuits tied to this key (after a Oneshot task, or when an identity is deleted).
+    /// Backends that cannot close circuits on demand (Arti) rotate to new ones instead.
     async fn retire(&self, isolation: &IsolationKey);
 }

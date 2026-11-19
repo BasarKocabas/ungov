@@ -13,10 +13,25 @@ workspace = true
 ungov-proto.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync"] }
+tokio = { workspace = true, features = ["net", "sync", "rt"] }
+futures-util.workspace = true
+# Network owner by design (INV-1). Feature set: VERIFY results in docs/DECISIONS.md.
+arti-client = { workspace = true, default-features = false, features = [
+  "tokio",
+  "native-tls",
+  "compression",
+  "onion-service-client",
+  "vanguards",
+  "bridge-client",
+  "pt-client",
+  "static-sqlite", # bundled SQLite, same as the relay; no system libsqlite3 needed
+] }
+# Only to name `PreferredRuntime`; same release as arti-client.
+tor-rtcompat.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "io-util", "time"] }
+tempfile.workspace = true
 
 [features]
 # INV-11: loopback transport / plain TCP listeners / direct CLI paths. Never in release.
