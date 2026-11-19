@@ -1,0 +1,47 @@
+# ungov
+
+Anonymous, censorship-resistant social platform: Rust, Nostr events over onion-service relays,
+embedded Arti, SQLCipher, MLS (Marmot/MDK), GPUI desktop UI.
+
+**`docs/IMPLEMENTATION_GUIDE.md` is the spec.** Rules R-1…R-10 (section 0), invariants
+INV-1…INV-11 (section 3) and phases 0–9 (section 13) are binding. `docs/DECISIONS.md` records
+pins, VERIFY results, deviations, measurements and open owner questions. Read the guide section
+for the current task before writing code; don't re-read the whole file each session.
+
+## Status
+Phases 0 and 1 are done (relay on loopback). Next: phase 2 (Tor). Check `CHANGELOG.md` and
+`git log` for where things stand.
+
+## Owner rules (beyond the guide)
+- Every dependency on its newest stable version; no module isolated on an older one.
+  Refresh all pins at the start of each phase (`/phase-start`). The guide may be edited where
+  it is outdated; record why in DECISIONS.md.
+- An incompatibility between MDK and the newest `nostr` goes to the owner (R-7).
+- Never send the owner's name, email or project details to external services.
+
+## Workflow
+- `./ci.sh` must pass before every commit (fmt, clippy -D warnings plain and `--features dev`,
+  deny, audit, nextest `--locked`, dependency boundary INV-2, INV-11 release guard).
+- After adding a dependency: exact `=` pin in the root `Cargo.toml`, a justification row in
+  DECISIONS.md (R-5), then `cargo update -w`.
+- Small commits (R-9); keep CHANGELOG.md and DECISIONS.md current.
+- Never weaken a test, lint or invariant check to get green (R-6). Stop and ask on R-7 triggers.
+- `fuzz/` is its own workspace (nightly, `cargo +nightly fuzz run …`); its corpus is git-ignored.
+- Dev-only code (loopback transport, `--dev-listen`, `ungov-cli dev`) lives behind the `dev`
+  feature; a release build with it must fail (INV-11).
+
+## Library API notes (pinned versions; R-4: check docs, not memory — context7 helps)
+- nostr 0.45: no root re-exports. Import by module: `nostr::event::{Event, EventId, Kind, Tag,
+  EventBuilder, FinalizeEvent}`, `nostr::filter::{Filter, SingleLetterTag}`,
+  `nostr::key::{Keys, PublicKey, SecretKey}`, `nostr::types::Timestamp`,
+  `nostr::nips::nip19::ToBech32`. Sign with `.finalize(&keys)`. `as_json`/`from_json` are
+  inherent methods. Empty tag-value set in a `Filter` matches nothing.
+- rusqlite 0.43: `prepare_cached` needs the `cache` feature; `u64` is not `FromSql` (use i64).
+  SQLCipher via `bundled-sqlcipher` (needs `openssl-devel`).
+- tokio-tungstenite 0.30 with only `handshake`: server side uses
+  `WebSocketStream::from_partially_read`; client side wraps a transport stream with
+  `client_async` (`connect_async` is banned by clippy.toml, INV-1).
+
+## Hooks in `.claude/`
+- Edited `.rs` files are run through rustfmt automatically.
+- Tool input containing a full `nsec1…` key is refused (R-10, INV-3).
