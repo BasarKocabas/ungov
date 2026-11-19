@@ -26,3 +26,7 @@
 - `ungov-cli dev keygen | post | query` (dev feature only).
 - Guide corrected: Marmot kinds 443 and 10051 removed; exact event-shape check spelled out;
   the rejected cache is keyed by the whole event, not its ID; `deleted` table key is `(id, pubkey)`.
+
+### Phase 2 — Tor
+
+- Dependency pins refreshed: `clap` 4.6.8, `zeroize` 1.9.2, lockfile updated; Rust 1.100.0 is still the newest stable.

@@ -23,10 +23,10 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `futures-util` | 0.3.34 | 2026-11-18 | Already in the tree through `tokio-tungstenite`. Features `sink`, `std`. |
 | `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.1 | 2026-11-17 | |
 | `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
-| `zeroize` / `secrecy` | 1.9.1 / 0.10.3 | 2026-11-17 | |
+| `zeroize` / `secrecy` | 1.9.2 / 0.10.3 | 2026-11-20 | Phase 2 refresh: zeroize 1.9.1 → 1.9.2 |
 | `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.1 | 2026-11-17 | |
 | `thiserror` / `tracing` | 2.0.21 / 0.1.44 | 2026-11-17 | |
-| `clap` | 4.6.7 | 2026-11-17 | |
+| `clap` | 4.6.8 | 2026-11-20 | Phase 2 refresh: 4.6.7 → 4.6.8 |
 | `async-trait` | 0.1.92 | 2026-11-17 | For the `Transport` trait (section 8.1). |
 | `gpui` | 0.2.2 | 2026-11-17 | VERIFY in phase 5. |
 | `proptest` / `criterion` | 1.12.0 / 0.8.2 | 2026-11-17 | `criterion` with `default-features = false` + `cargo_bench_support` (no rayon/plotters). |
@@ -102,7 +102,7 @@ media specs are vendored at the start of the phase that needs them.
 | `futures-util` 0.3.34 | `split`/`SinkExt`/`StreamExt` for the WebSocket stream. Already a dependency of `tokio-tungstenite`. | No |
 | `serde` / `serde_json` (`raw_value`) / `toml` | Config, the exact event-shape check and NIP-11 (section 5). `toml` is a relay test dependency until `ungov-relayd` reads the file. | No |
 | `tracing` 0.1.44 | Aggregate warnings only (guide 9.7, R-10). | No |
-| `clap` 4.6.7 (`derive`) | Command lines of `ungov-relayd`, `relayctl`, `ungov-cli` (section 5). In `ungov-cli` it is only pulled in by `dev` for now. | No |
+| `clap` 4.6.8 (`derive`) | Command lines of `ungov-relayd`, `relayctl`, `ungov-cli` (section 5). In `ungov-cli` it is only pulled in by `dev` for now. | No |
 | `tracing-subscriber` 0.3.23 (`fmt`) | Prints the relay daemon's aggregate log lines to stderr. No `env-filter` (avoids the regex stack); level fixed at INFO. | No |
 | `ungov-cli` `dev` dependencies (`nostr`, `tokio`, `tokio-tungstenite`, `futures-util`, `serde_json`, `ungov-proto`) | Phase 1 task 5: talk to a relay socket directly. All optional behind `dev`; the boundary check (normal edges, default features) stays clean. | Unix socket only, `dev` builds only |
 | `criterion` 0.8.2 | Relay storage benchmark at 1M events (dev only). | No |
