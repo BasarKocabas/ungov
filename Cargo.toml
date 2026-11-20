@@ -16,6 +16,7 @@ unsafe_code = "deny"
 [workspace.dependencies]
 ungov-proto = { path = "crates/ungov-proto" }
 ungov-relay = { path = "crates/ungov-relay" }
+ungov-transport = { path = "crates/ungov-transport" }
 
 
 # Never "all-nips".
