@@ -420,7 +420,7 @@ Notes:
 
 - The relay's address is the contents of `hostname` in that directory; its URL is `ws://<address>.onion`.
 - Never enable any "single hop" or "non-anonymous" onion-service mode.
-- On Fedora, SELinux may stop `tor` from connecting to a Unix socket outside its own directories. If so, either ship a small local policy module or bind the relay to `127.0.0.1:<port>` instead and forward to that. Record the choice in `docs/DECISIONS.md`.
+- On Fedora, SELinux stops `tor` from connecting to a Unix socket outside its own directories. The project ships a small local policy module (`deploy/selinux/ungov_relay.te`, see `docs/OPERATOR.md`). Do not bind the relay to TCP instead: a TCP listener in a release build breaks INV-11.
 - The firewall needs no inbound rule. The relay machine makes outbound connections only.
 
 ---
@@ -431,7 +431,7 @@ A relay stores events and returns them on request. It is deliberately simple, ho
 
 ### 9.1 Listener
 
-- Default: a Unix socket (mode 0660, group shared with `tor`), speaking HTTP/1.1 with WebSocket upgrade.
+- Default: a Unix socket speaking HTTP/1.1 with WebSocket upgrade. Mode 0660 in a setgid directory (`/run/ungov-relay`, 2750, group `toranon`), so tor reaches it through its primary group (tor drops supplementary groups). The admin socket lives in a separate 0700 directory (`docs/DECISIONS.md`, 2026-11-20).
 - The same endpoint answers a plain `GET` with header `Accept: application/nostr+json` by returning the NIP-11 document.
 - The server code must accept any `AsyncRead + AsyncWrite` stream, so tests can drive it in-process.
 - A `--dev-listen 127.0.0.1:<port>` flag exists only with the `dev` feature.
@@ -1104,7 +1104,7 @@ Keep this list current. The UI's security description must be consistent with it
 ```toml
 [listen]
 unix_socket = "/run/ungov-relay/relay.sock"
-admin_socket = "/run/ungov-relay/admin.sock"
+admin_socket = "/run/ungov-relay-admin/admin.sock"
 
 [storage]
 path = "/var/lib/ungov-relay/relay.db"

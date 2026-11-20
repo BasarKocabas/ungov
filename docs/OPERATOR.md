@@ -1,0 +1,110 @@
+# Running an ungov relay
+
+A relay is `ungov-relayd` behind the system `tor` daemon on Fedora. tor publishes the onion
+service and forwards each stream to the relay's Unix socket; the relay has no network access
+of its own (guide 8.4, 9). `deploy/check-local.sh` does steps 1–4 on one machine.
+
+## 1. Build and install
+
+```sh
+sudo dnf install -y tor gcc-c++ openssl-devel selinux-policy-devel
+cargo build --release --locked -p ungov-relayd
+sudo install -m 0755 target/release/ungov-relayd target/release/relayctl /usr/local/bin/
+sudo install -D -m 0644 deploy/sysusers.d/ungov-relay.conf  /usr/lib/sysusers.d/ungov-relay.conf
+sudo install -D -m 0644 deploy/tmpfiles.d/ungov-relay.conf  /usr/lib/tmpfiles.d/ungov-relay.conf
+sudo install -D -m 0644 deploy/systemd/ungov-relayd.service /etc/systemd/system/ungov-relayd.service
+sudo install -D -m 0644 deploy/tor/ungov-relay.conf         /etc/tor/torrc.d/ungov-relay.conf
+sudo install -D -m 0644 crates/ungov-relay/relay.example.toml /etc/ungov-relay/relay.toml
+tmp=$(mktemp -d) && cp deploy/selinux/ungov_relay.{te,fc} "$tmp/"     # SELinux, see below
+make -C "$tmp" -f /usr/share/selinux/devel/Makefile ungov_relay.pp && sudo semodule -i "$tmp/ungov_relay.pp"
+sudo restorecon -v /usr/local/bin/ungov-relayd
+sudo systemd-sysusers /usr/lib/sysusers.d/ungov-relay.conf
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/ungov-relay.conf
+sudo restorecon -R /run/ungov-relay /run/ungov-relay-admin
+sudo systemctl daemon-reload
+```
+
+What this sets up:
+
+| Path | Owner, mode | Purpose |
+|---|---|---|
+| `/run/ungov-relay/` | `ungov-relay:toranon`, 2750 (setgid) | Only the relay and tor can enter it. Setgid makes the socket's group `toranon` without the relay joining that group. |
+| `/run/ungov-relay/relay.sock` | `ungov-relay:toranon`, 0660 | Public socket; tor forwards onion streams here. |
+| `/run/ungov-relay-admin/` | `ungov-relay`, 0700 | Kept apart from the public socket so tor can never reach it. |
+| `/run/ungov-relay-admin/admin.sock` | 0600 | Operator socket for `relayctl`. |
+| `/var/lib/ungov-relay/` | `ungov-relay`, 0700 | Database. |
+| `/var/lib/tor/ungov_relay/` | `toranon`, 0700 | Onion service keys and `hostname`. **Back this up, encrypted and offline**: losing it changes the address, and anyone holding `hs_ed25519_secret_key` can impersonate the relay. Restore it as `toranon`, mode 0700. |
+
+## 2. Configure
+
+Edit `/etc/ungov-relay/relay.toml` (every option is in that file, with defaults from the guide,
+section 9.6). Keep `[listen]` and `[storage]` as installed; the unit and tmpfiles entry match them.
+Most settings can also be changed at runtime with `relayctl set` (not saved to the file).
+
+## 3. Start
+
+```sh
+sudo systemctl enable --now ungov-relayd
+sudo systemctl enable tor && sudo systemctl restart tor
+sudo cat /var/lib/tor/ungov_relay/hostname     # the relay URL is ws://<this>
+```
+
+## 4. Check
+
+```sh
+systemctl is-active ungov-relayd tor
+sudo journalctl -u tor -n 30 --no-pager        # look for errors about the onion service
+sudo ausearch -m avc -ts recent                # SELinux denials, see below
+```
+
+From any machine with tor, the relay answers HTTP on the onion address; a NIP-11 request
+(`Accept: application/nostr+json`) returns the relay information document.
+
+## 5. Operate
+
+`relayctl` talks to the admin socket (`/run/ungov-relay-admin/admin.sock`), so run it as the relay user:
+
+```sh
+sudo -u ungov-relay relayctl stats
+sudo -u ungov-relay relayctl ban-key <npub or hex> --note "spam"
+sudo -u ungov-relay relayctl delete-event <id>
+sudo -u ungov-relay relayctl set limits.max_limit 300
+sudo -u ungov-relay relayctl export > backup.jsonl      # backup of all events
+sudo -u ungov-relay relayctl import - < backup.jsonl    # restore (signatures are re-checked)
+```
+
+Upgrade: build, install the new binaries, `sudo systemctl restart ungov-relayd`. Logs go to
+the journal (`journalctl -u ungov-relayd`).
+
+## Never
+
+- Never enable a single-hop or non-anonymous onion-service mode
+  (`HiddenServiceSingleHopMode`, `HiddenServiceNonAnonymousMode`).
+- Never give the relay a TCP listener or network access. Release builds have none; `--dev-listen`
+  exists only in development builds (INV-11).
+- On a tor daemon that clients use through `SocksTransport`, never set `NoIsolateSOCKSAuth`:
+  it silently removes the per-identity circuit isolation, and the client cannot detect it.
+
+## SELinux
+
+Fedora runs tor confined (`tor_t`). By default it may not write the relay's socket file or
+connect to the relay process, so onion streams fail with "network failure at exit" on the client.
+The local module `deploy/selinux/ungov_relay.te` (built with `selinux-policy-devel`) gives the
+relay its own domain (`ungov_relayd_t`, still unconfined inside until phase 9) and
+`/run/ungov-relay` its own type, and lets tor search that directory, write that socket and
+connect to that process, nothing more. The admin socket's directory keeps the default label, so
+tor cannot reach it. Check with `ls -Z /run/ungov-relay` and `ps -eZ | grep ungov-relayd`.
+
+## Remove
+
+```sh
+sudo systemctl disable --now ungov-relayd
+sudo rm /etc/tor/torrc.d/ungov-relay.conf && sudo systemctl restart tor
+sudo rm -rf /run/ungov-relay /run/ungov-relay-admin          # before the module that labels them
+sudo semodule -r ungov_relay
+sudo rm /etc/systemd/system/ungov-relayd.service /usr/lib/tmpfiles.d/ungov-relay.conf \
+        /usr/lib/sysusers.d/ungov-relay.conf /usr/local/bin/ungov-relayd /usr/local/bin/relayctl
+sudo systemctl daemon-reload
+# Kept until you delete them: /var/lib/ungov-relay (data), /var/lib/tor/ungov_relay (onion key),
+# /etc/ungov-relay (config), and the ungov-relay user (sudo userdel ungov-relay).
+```

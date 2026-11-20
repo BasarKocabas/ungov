@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Install the relay on this machine behind the system tor and report the result
+# (phase 2 task 3 live check). Run as your normal user from the repository root;
+# it calls sudo for the privileged steps. Undo: see docs/OPERATOR.md, "Remove".
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() { printf '\n== %s\n' "$*"; }
+
+step "build"
+cargo build --release --locked -p ungov-relayd
+
+step "install"
+sudo install -m 0755 target/release/ungov-relayd target/release/relayctl /usr/local/bin/
+sudo install -D -m 0644 deploy/sysusers.d/ungov-relay.conf /usr/lib/sysusers.d/ungov-relay.conf
+sudo install -D -m 0644 deploy/tmpfiles.d/ungov-relay.conf /usr/lib/tmpfiles.d/ungov-relay.conf
+sudo install -D -m 0644 deploy/systemd/ungov-relayd.service /etc/systemd/system/ungov-relayd.service
+sudo install -D -m 0644 deploy/tor/ungov-relay.conf /etc/tor/torrc.d/ungov-relay.conf
+if ! sudo test -e /etc/ungov-relay/relay.toml; then
+  sudo install -D -m 0644 crates/ungov-relay/relay.example.toml /etc/ungov-relay/relay.toml
+fi
+# The admin socket moved out of the tor-reachable directory (2026-11-20).
+sudo sed -i 's#/run/ungov-relay/admin.sock#/run/ungov-relay-admin/admin.sock#' /etc/ungov-relay/relay.toml
+rpm -q selinux-policy-devel >/dev/null || sudo dnf install -y selinux-policy-devel
+tmp=$(mktemp -d)
+cp deploy/selinux/ungov_relay.te deploy/selinux/ungov_relay.fc "$tmp/"
+make -s -C "$tmp" -f /usr/share/selinux/devel/Makefile ungov_relay.pp
+sudo semodule -i "$tmp/ungov_relay.pp"
+rm -r "$tmp"
+sudo systemd-sysusers /usr/lib/sysusers.d/ungov-relay.conf
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/ungov-relay.conf
+sudo restorecon -v /usr/local/bin/ungov-relayd
+sudo restorecon -R /run/ungov-relay /run/ungov-relay-admin
+sudo systemctl daemon-reload
+
+step "start"
+sudo systemctl restart ungov-relayd
+sudo tor --verify-config --defaults-torrc /usr/share/tor/defaults-torrc -f /etc/tor/torrc | tail -1
+sudo systemctl restart tor
+for _ in $(seq 30); do sudo test -s /var/lib/tor/ungov_relay/hostname && break; sleep 1; done
+
+step "report"
+systemctl is-active ungov-relayd tor || true
+sudo ls -laZ /run/ungov-relay /run/ungov-relay-admin
+ps -eZ | grep ungov-relayd || true
+echo "onion: $(sudo cat /var/lib/tor/ungov_relay/hostname 2>/dev/null || echo MISSING)"
+step "tor log (last 20)"
+sudo journalctl -u tor -n 20 --no-pager -o cat || true
+step "relay log (last 10)"
+sudo journalctl -u ungov-relayd -n 10 --no-pager -o cat || true
+step "SELinux denials (last 10 min)"
+sudo ausearch -m avc -ts recent 2>&1 | tail -20 || true

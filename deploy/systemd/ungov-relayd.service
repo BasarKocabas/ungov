@@ -1,0 +1,30 @@
+# Install as /etc/systemd/system/ungov-relayd.service (docs/OPERATOR.md).
+# Basic hardening now; phase 9 completes it (guide 13, phase 9 task 2).
+[Unit]
+Description=ungov relay
+Documentation=file:///usr/local/share/doc/ungov/OPERATOR.md
+Before=tor.service
+
+[Service]
+Type=simple
+User=ungov-relay
+Group=ungov-relay
+ExecStart=/usr/local/bin/ungov-relayd --config /etc/ungov-relay/relay.toml
+Restart=on-failure
+StateDirectory=ungov-relay
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+
+# The relay talks only through Unix sockets: tor in front, relayctl beside it.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/ungov-relay /run/ungov-relay-admin
+
+[Install]
+WantedBy=multi-user.target

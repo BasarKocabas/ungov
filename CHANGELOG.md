@@ -33,3 +33,4 @@
 - `rusqlite` held at 0.40.2 for arti-client 0.48 compatibility; RUSTSEC-2026-0459 ignored with a recorded rationale.
 - `ArtiTransport` (task 1): embedded Arti 0.48 with persistent state, bootstrap status, per-key isolation tokens, bridges and pluggable transports; onion-only, retries bootstrap with backoff. Live test reaches a public onion service over Tor.
 - `SocksTransport` (task 2): SOCKS5 to a tor daemon over a Unix socket, random per-key credentials for isolation, tor extended error codes; live test through a private tor.
+- Relay deployment (task 3): `deploy/` (torrc fragment, systemd unit, sysusers/tmpfiles entries, SELinux module, `check-local.sh`) and `docs/OPERATOR.md`; public socket 0660 in a setgid `toranon` directory, admin socket in its own 0700 directory, relay in its own SELinux domain. Verified live on Fedora 44 behind the system tor.

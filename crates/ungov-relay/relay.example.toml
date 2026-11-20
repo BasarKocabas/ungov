@@ -1,6 +1,6 @@
 [listen]
 unix_socket = "/run/ungov-relay/relay.sock"
-admin_socket = "/run/ungov-relay/admin.sock"
+admin_socket = "/run/ungov-relay-admin/admin.sock"
 
 [storage]
 path = "/var/lib/ungov-relay/relay.db"

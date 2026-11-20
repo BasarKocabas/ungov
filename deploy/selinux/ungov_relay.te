@@ -1,0 +1,32 @@
+# Lets the system tor (tor_t) reach the relay's public socket, and nothing else.
+# Build with selinux-policy-devel (docs/OPERATOR.md, "SELinux").
+#
+# Observed on Fedora 44 (selinux-policy 44.11), one denial at a time: tor_t write on the socket
+# file (labelled var_run_t), then tor_t connectto the relay process (unconfined_service_t).
+# Granting either generically would let tor reach other services, including their abstract
+# sockets, which have no file to check. So the relay gets its own domain and its socket directory
+# its own type, and tor is allowed exactly those.
+policy_module(ungov_relay, 2.1)
+
+require {
+	type tor_t;
+}
+
+# The relay's own domain. Still unconfined inside (phase 9 confines it); for now the type exists
+# so the rules below name this process and no other.
+type ungov_relayd_t;
+type ungov_relayd_exec_t;
+init_daemon_domain(ungov_relayd_t, ungov_relayd_exec_t)
+# The unit sets NoNewPrivileges=yes; without this the transition is refused and the relay stays
+# in init_t (observed: SQLite then fails with "disk I/O error" on mmap of relay.db-shm).
+init_nnp_daemon_domain(ungov_relayd_t)
+unconfined_domain(ungov_relayd_t)
+
+# /run/ungov-relay: the public socket only. The admin socket lives elsewhere and keeps the default
+# label, which tor may not use.
+type ungov_relay_sock_t;
+files_pid_file(ungov_relay_sock_t)
+
+allow tor_t ungov_relay_sock_t:dir search_dir_perms;
+allow tor_t ungov_relay_sock_t:sock_file write_sock_file_perms;
+allow tor_t ungov_relayd_t:unix_stream_socket connectto;

@@ -56,6 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let relay = Relay::open(cfg.clone())?;
 
+    // Group access is for tor. tor keeps only its primary group, so the deployment puts the socket
+    // in a setgid directory owned by group toranon (deploy/tmpfiles.d); the relay never joins it.
     let public = bind(&cfg.listen.unix_socket, 0o660)?;
     let admin_sock = bind(&cfg.listen.admin_socket, 0o600)?;
     tracing::info!("relay listening");

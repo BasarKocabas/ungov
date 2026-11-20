@@ -100,7 +100,7 @@ impl Default for Listen {
     fn default() -> Self {
         Self {
             unix_socket: "/run/ungov-relay/relay.sock".into(),
-            admin_socket: "/run/ungov-relay/admin.sock".into(),
+            admin_socket: "/run/ungov-relay-admin/admin.sock".into(),
         }
     }
 }

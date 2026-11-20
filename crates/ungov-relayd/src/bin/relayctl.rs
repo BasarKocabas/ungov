@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 #[command(version, about = "Operate one ungov relay")]
 struct Args {
     /// Admin socket of the relay.
-    #[arg(long, default_value = "/run/ungov-relay/admin.sock")]
+    #[arg(long, default_value = "/run/ungov-relay-admin/admin.sock")]
     socket: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
