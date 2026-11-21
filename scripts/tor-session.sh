@@ -48,10 +48,12 @@ step "post"
 t=$(now)
 if [ "${CUT:-0}" = 1 ]; then
   nmcli networking off
+  for _ in $(seq 20); do [ "$(nmcli networking connectivity)" = none ] && break; sleep 0.5; done
+  echo "network: $(nmcli networking) / connectivity $(nmcli networking connectivity)"
   (sleep 30; nmcli networking on) &
   restore=$!
 fi
-"$cli" dev post --key "$dir/key" --relay "$relay" --tor-dir "$dir/arti" --pow 8 "$nonce"
+"$cli" dev post --key "$dir/key" --relay "$relay" --tor-dir "$dir/arti" "$nonce" # default PoW 16, the relay minimum
 echo "post: $(since "$t")"
 [ -z "${restore:-}" ] || wait "$restore" # not a bare wait: tcpdump runs in the background too
 
