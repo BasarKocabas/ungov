@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tokio::task::block_in_place;
@@ -179,30 +179,35 @@ impl Daemon {
             Ok(c) if c.uid() == self.opts.own_uid => {}
             _ => return,
         }
-        let (r, mut w) = stream.into_split();
-        let mut r = BufReader::new(r);
+        let (mut r, mut w) = stream.into_split();
+        // Lines carry passphrases. No `BufReader` (its buffer is never wiped); bytes only ever
+        // live in `Zeroizing` buffers, and growing copies into a new one instead of reallocating.
+        let mut pending = Zeroizing::new(Vec::with_capacity(8192));
+        let mut chunk = Zeroizing::new([0u8; 4096]);
         loop {
-            // Lines carry passphrases; wiped on drop. Sized so a short line never reallocates.
-            let mut line = Zeroizing::new(Vec::with_capacity(4096));
-            match (&mut r)
-                .take(MAX_LINE as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await
-            {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-            let reply = if line.last() == Some(&b'\n') {
-                line.pop();
-                self.handle(&line).await
-            } else if line.len() > MAX_LINE {
+            let Some(pos) = pending.iter().position(|&b| b == b'\n') else {
+                if pending.len() > MAX_LINE {
+                    let e = err(code::INVALID_REQUEST, "line too long");
+                    let reply = ungov_ipc::response_line::<()>(None, Err(e));
+                    let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                    return;
+                }
+                match r.read(&mut chunk[..]).await {
+                    Ok(0) | Err(_) => return, // closed, possibly in the middle of a line
+                    Ok(n) => append_wiped(&mut pending, &chunk[..n]),
+                }
+                continue;
+            };
+            if pos > MAX_LINE {
                 let e = err(code::INVALID_REQUEST, "line too long");
                 let reply = ungov_ipc::response_line::<()>(None, Err(e));
                 let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
                 return;
-            } else {
-                return; // closed in the middle of a line
-            };
+            }
+            let line = Zeroizing::new(pending[..pos].to_vec());
+            // Shifts the rest down in place; the spare capacity is wiped when `pending` drops.
+            pending.drain(..=pos);
+            let reply = self.handle(&line).await;
             if w.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
                 return;
             }
@@ -385,6 +390,18 @@ impl Daemon {
     }
 }
 
+/// Append without ever freeing an unwiped copy: grow into a new `Zeroizing` buffer.
+fn append_wiped(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
+    if buf.len() + data.len() > buf.capacity() {
+        let mut bigger = Zeroizing::new(Vec::with_capacity(
+            (buf.capacity() * 2).max(buf.len() + data.len()),
+        ));
+        bigger.extend_from_slice(buf);
+        *buf = bigger;
+    }
+    buf.extend_from_slice(data);
+}
+
 fn known_identity(store: &ungov_core::Store, id: i64) -> Result<(), RpcError> {
     let ids = store.identity_list().map_err(rpc)?;
     if ids.iter().any(|i| i.id == id) {
@@ -411,6 +428,17 @@ mod tests {
         disable_core_dumps().unwrap();
         let r = rustix::process::getrlimit(rustix::process::Resource::Core);
         assert_eq!((r.current, r.maximum), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn append_wiped_grows_without_reallocating_in_place() {
+        let mut b = Zeroizing::new(Vec::with_capacity(4));
+        append_wiped(&mut b, b"abc");
+        let before = b.as_ptr();
+        append_wiped(&mut b, b"defgh");
+        assert_eq!(b.as_slice(), b"abcdefgh");
+        assert_ne!(b.as_ptr(), before, "grew into a new buffer");
+        assert!(b.capacity() >= 8);
     }
 
     #[test]

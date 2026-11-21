@@ -34,7 +34,7 @@ pub mod code {
 
 /// A request as the daemon reads it. Fields borrow from the line, so `params` (which may hold
 /// a passphrase) is parsed once, straight into its typed struct, never into a `Value`.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request<'a> {
     pub jsonrpc: &'a str,
@@ -42,6 +42,16 @@ pub struct Request<'a> {
     pub method: &'a str,
     #[serde(borrow, default)]
     pub params: Option<&'a RawValue>,
+}
+
+// Not derived: `params` may hold a passphrase.
+impl std::fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -100,6 +110,8 @@ impl Serialize for Passphrase {
     }
 }
 
+// shortcut: a JSON string with escapes passes through serde_json's unwiped scratch buffer;
+// write a visitor over raw bytes if that matters (our CLI sends no escapes for plain text).
 impl<'de> Deserialize<'de> for Passphrase {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         SecretString::deserialize(d).map(Self)
@@ -375,6 +387,7 @@ mod tests {
         let line =
             r#"{"jsonrpc":"2.0","id":7,"method":"vault.unlock","params":{"passphrase":"p"}}"#;
         let r: Request = serde_json::from_str(line).unwrap();
+        assert!(!format!("{r:?}").contains("passphrase"));
         assert_eq!((r.id, r.method), (7, "vault.unlock"));
         let p: PassParams = serde_json::from_str(r.params.unwrap().get()).unwrap();
         assert_eq!(p.passphrase.0.expose_secret(), "p");

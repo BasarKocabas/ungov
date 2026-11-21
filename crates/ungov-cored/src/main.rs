@@ -40,7 +40,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-/// Hold an exclusive lock for the life of the process: one daemon per socket directory.
+/// Hold an exclusive lock on `dir/core.lock` for the life of the process.
 fn single_instance(dir: &Path) -> Result<File, String> {
     let f = OpenOptions::new()
         .create(true)
@@ -84,7 +84,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let sock_dir = socket.parent().ok_or("socket path has no directory")?;
     private_dir(sock_dir)?;
-    let _instance = single_instance(sock_dir)?;
+    // Two locks: the data dir (one writer per vault and database) and the socket dir (so the
+    // stale socket below is only ever removed by its owner).
+    private_dir(&data_dir)?;
+    let _data_lock = single_instance(&data_dir)?;
+    let _sock_lock = single_instance(sock_dir)?;
     // Safe to replace now: no other daemon holds the lock.
     if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
         fs::remove_file(&socket)?;

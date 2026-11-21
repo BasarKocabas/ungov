@@ -5784,11 +5784,15 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "nostr",
+ "rustix",
+ "secrecy",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "ungov-ipc",
  "ungov-proto",
  "ungov-transport",
+ "zeroize",
 ]
 
 [[package]]

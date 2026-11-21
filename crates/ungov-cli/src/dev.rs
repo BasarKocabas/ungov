@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::Subcommand;
 use futures_util::{SinkExt, StreamExt};
 use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, SignEvent};
 use nostr::key::Keys;
@@ -24,22 +24,8 @@ use ungov_transport::{
 
 type Ws = WebSocketStream<Box<dyn AnonStream>>;
 
-#[derive(Parser)]
-#[command(about = "ungov command-line client")]
-struct Args {
-    #[command(subcommand)]
-    cmd: Top,
-}
-
 #[derive(Subcommand)]
-enum Top {
-    /// Development commands that bypass the client daemon.
-    #[command(subcommand)]
-    Dev(Dev),
-}
-
-#[derive(Subcommand)]
-enum Dev {
+pub enum Dev {
     /// Generate a key; writes the secret key to a 0600 file and prints the public key.
     Keygen {
         #[arg(long)]
@@ -66,7 +52,7 @@ enum Dev {
 
 /// Where the relay is: its Unix socket, or its onion URL reached through Tor.
 #[derive(clap::Args)]
-struct Target {
+pub struct Target {
     /// The relay's Unix socket.
     #[arg(long, conflicts_with = "relay", required_unless_present = "relay")]
     socket: Option<PathBuf>,
@@ -78,8 +64,7 @@ struct Target {
     tor_dir: Option<PathBuf>,
 }
 
-pub fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let Top::Dev(cmd) = Args::parse().cmd;
+pub fn main(cmd: Dev) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -219,6 +204,8 @@ async fn run(cmd: Dev) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Args;
+    use clap::Parser;
 
     #[test]
     fn backoff_grows_then_gives_up() {

@@ -11,14 +11,19 @@ workspace = true
 
 [features]
 # INV-11: loopback transport / plain TCP listeners / direct CLI paths. Never in release.
-dev = ["dep:clap", "dep:futures-util", "dep:nostr", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:ungov-proto", "dep:ungov-transport", "dep:getrandom"]
+dev = ["dep:futures-util", "dep:nostr", "dep:tokio", "dep:tokio-tungstenite", "dep:ungov-proto", "dep:ungov-transport", "dep:getrandom"]
 
-# Everything below is used only by the `dev` commands.
 [dependencies]
-clap = { workspace = true, features = ["derive"], optional = true }
+ungov-ipc.workspace = true
+clap = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+# Terminal echo off while a passphrase is typed.
+rustix = { workspace = true, features = ["termios"] }
+# Everything below is used only by the `dev` commands.
 futures-util = { workspace = true, features = ["sink", "std"], optional = true }
 nostr = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "net", "macros", "time"], optional = true }
 tokio-tungstenite = { workspace = true, features = ["handshake"], optional = true }
 ungov-proto = { workspace = true, optional = true }

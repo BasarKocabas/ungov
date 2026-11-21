@@ -19,7 +19,6 @@ use arti_client::status::{BlockageKind, BootstrapStatus};
 use arti_client::{BootstrapBehavior, ErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
 use futures_util::StreamExt;
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
 use tor_rtcompat::PreferredRuntime;
 
 use crate::{AnonStream, IsolationKey, PeerAddr, Transport, TransportError, TransportStatus};
@@ -60,20 +59,16 @@ pub struct ArtiTransport {
     tokens: Mutex<HashMap<IsolationKey, IsolationToken>>,
     status: watch::Sender<TransportStatus>,
     bootstrapping: AtomicBool,
-    /// Our own background tasks; they hold the client, so they are stopped on drop. Arti's
-    /// internal tasks hold weak references and end once the last `TorClient` is gone.
-    tasks: Mutex<Vec<AbortHandle>>,
+    /// Every Arti task runs here. Arti 0.48 has no shutdown call and its channel tasks outlive
+    /// the `TorClient`, so dropping the transport shuts this runtime down: all Tor tasks end and
+    /// their sockets close (guide 10.2, "`vault.lock` closes everything").
+    rt: Option<tokio::runtime::Runtime>,
 }
 
 impl Drop for ArtiTransport {
     fn drop(&mut self) {
-        for t in self
-            .tasks
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-        {
-            t.abort();
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
         }
     }
 }
@@ -81,7 +76,7 @@ impl Drop for ArtiTransport {
 impl ArtiTransport {
     /// Build the client without touching the network, and start publishing its status.
     /// Call [`ArtiTransport::start_bootstrap`] when the network may be used (vault unlock).
-    /// Must run inside a tokio runtime.
+    /// Arti gets a runtime of its own, stopped when the transport is dropped.
     pub fn new(cfg: &ArtiConfig) -> Result<Arc<Self>, TransportError> {
         // Generic messages: Arti's errors quote bridge addresses and local paths (R-10).
         let bad = |msg: String| TransportError::Config(msg);
@@ -110,6 +105,12 @@ impl ArtiTransport {
         let config = b.build().map_err(|_| {
             bad("invalid Tor configuration (bridges, transports or directories)".into())
         })?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("arti")
+            .enable_all()
+            .build()?;
+        let _in_rt = rt.enter();
         let tor = TorClient::builder()
             .config(config)
             .bootstrap_behavior(BootstrapBehavior::Manual)
@@ -119,7 +120,7 @@ impl ArtiTransport {
         let status = watch::Sender::new(TransportStatus::Bootstrapping { percent: 0 });
         let mut events = tor.bootstrap_events();
         let tx = status.clone();
-        let watcher = tokio::spawn(async move {
+        rt.spawn(async move {
             while let Some(s) = events.next().await {
                 tx.send_replace(status_of(&s));
             }
@@ -130,7 +131,7 @@ impl ArtiTransport {
             tokens: Mutex::default(),
             status,
             bootstrapping: AtomicBool::new(false),
-            tasks: Mutex::new(vec![watcher.abort_handle()]),
+            rt: Some(rt),
         }))
     }
 
@@ -142,7 +143,8 @@ impl ArtiTransport {
         }
         let tor = self.tor.clone();
         let status = self.status.clone();
-        let task = tokio::spawn(async move {
+        let Some(rt) = &self.rt else { return };
+        rt.spawn(async move {
             let mut wait = Duration::from_secs(5);
             while let Err(e) = tor.bootstrap().await {
                 status.send_replace(TransportStatus::Offline {
@@ -152,7 +154,6 @@ impl ArtiTransport {
                 wait = (wait * 2).min(Duration::from_secs(300));
             }
         });
-        self.tasks.lock().unwrap().push(task.abort_handle());
     }
 
     fn token(&self, key: &IsolationKey) -> IsolationToken {
@@ -219,10 +220,13 @@ impl Transport for ArtiTransport {
         prefs
             .set_isolation(self.token(isolation))
             .connect_to_onion_services(BoolOrAuto::Explicit(true));
-        let stream = self
-            .tor
-            .connect_with_prefs((onion.to_string(), port), &prefs)
+        let (tor, target) = (self.tor.clone(), (onion.to_string(), port));
+        let rt = self.rt.as_ref().ok_or(TransportError::NotReady)?;
+        // Connect inside Arti's runtime; the returned stream works from any runtime.
+        let stream = rt
+            .spawn(async move { tor.connect_with_prefs(target, &prefs).await })
             .await
+            .map_err(|_| TransportError::NotReady)?
             .map_err(map_err)?;
         Ok(Box::new(stream))
     }

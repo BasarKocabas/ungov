@@ -13,7 +13,7 @@ workspace = true
 ungov-proto.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "rt"] }
+tokio = { workspace = true, features = ["net", "sync", "rt", "rt-multi-thread", "time"] }
 futures-util.workspace = true
 # Network owner by design (INV-1). Feature set: VERIFY results in docs/DECISIONS.md.
 arti-client = { workspace = true, default-features = false, features = [

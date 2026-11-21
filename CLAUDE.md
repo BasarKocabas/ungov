@@ -42,7 +42,7 @@ transports; dev CLI posts over Tor). Next: phase 3 (client daemon). Check `CHANG
   `/phase-start` check whether Arti allows >=0.41, and if so bump and drop both ignores.
   `u64` is not `FromSql` (use i64).
   SQLCipher via `bundled-sqlcipher` (needs `openssl-devel`).
-- arti-client 0.48: `DataStream` buffers writes, so flush after writing (tokio-tungstenite's
+- arti-client 0.48: `ArtiTransport` owns a Tokio runtime for Arti and shuts it down on drop (Arti has no shutdown call); `connect` runs inside it. `DataStream` buffers writes, so flush after writing (tokio-tungstenite's
   `send` does). Isolation = one `IsolationToken` per `IsolationKey`. Building the transport crate
   alone needs the `static-sqlite` feature (no system `libsqlite3` on Fedora).
 - tokio-tungstenite 0.30 with only `handshake`: server side uses
