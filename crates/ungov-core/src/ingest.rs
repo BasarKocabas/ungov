@@ -228,7 +228,7 @@ fn recount(tx: &Transaction, target: &EventId) -> Result<(), Error> {
     tx.prepare_cached(
         "INSERT INTO note_stat (event_id, reply_count, like_count) VALUES (?1,
            (SELECT count(*) FROM thread_edge t JOIN event e ON e.rowid = t.child_rowid
-             WHERE t.parent_id = ?1 AND e.pow >= ?2),
+             WHERE t.parent_id = ?1 AND e.pow >= ?2 AND e.id NOT IN (SELECT old_id FROM remined)),
            (SELECT count(DISTINCT e.pubkey) FROM reaction r JOIN event e ON e.rowid = r.event_rowid
              WHERE r.target = ?1 AND r.positive AND e.pow >= ?2))
          ON CONFLICT (event_id) DO UPDATE

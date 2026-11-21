@@ -9,9 +9,10 @@ pins, VERIFY results, deviations, measurements and open owner questions. Read th
 for the current task before writing code; don't re-read the whole file each session.
 
 ## Status
-Phases 0–2 are done (relay behind the system tor as an onion service; Arti and SOCKS
-transports; dev CLI posts over Tor). Next: phase 3 (client daemon). Check `CHANGELOG.md` and
-`git log` for where things stand.
+Phases 0–3 are done (relay behind the system tor as an onion service; Arti and SOCKS
+transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
+feature 11.1; `ungov-cli` is an IPC client). Next: phase 4 (direct messages). Check
+`CHANGELOG.md` and `git log` for where things stand.
 
 ## Owner rules (beyond the guide)
 - Every dependency on its newest stable version; no module isolated on an older one.

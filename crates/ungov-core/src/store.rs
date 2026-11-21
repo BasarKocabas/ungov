@@ -3,7 +3,7 @@
 //! Storage semantics (NIP-01 replacement, NIP-09 deletion) follow `ungov-relay`'s store; the
 //! client schema differs (seen_on, derived tables), so the code is not shared.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS outbox (
   not_before INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, last_error TEXT
 );
+-- An event deleted (NIP-09) or replaced is never sent afterwards: its queued rows go.
+CREATE TRIGGER IF NOT EXISTS outbox_cancel AFTER DELETE ON event BEGIN
+  UPDATE outbox SET state = 'cancelled' WHERE event_id = old.id AND state = 'pending';
+END;
 -- Events re-mined after a `pow:` refusal: repair never offers either version (guide 10.5).
 CREATE TABLE IF NOT EXISTS remined (
   old_id BLOB NOT NULL, new_id BLOB NOT NULL, PRIMARY KEY (old_id, new_id)
@@ -293,12 +297,21 @@ impl Store {
     }
 
     /// Detach a relay from an identity. Returns whether it was attached.
+    /// Queued rows for that relay are cancelled, so re-adding it later sends nothing stale.
     pub fn relay_remove(&mut self, identity: i64, url: &OnionUrl) -> Result<bool, Error> {
-        let n = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let url = url.to_string();
+        tx.execute(
+            "UPDATE outbox SET state = 'cancelled' WHERE identity_id = ? AND state = 'pending'
+               AND relay_id = (SELECT id FROM relay WHERE url = ?)",
+            params![identity, url],
+        )?;
+        let n = tx.execute(
             "DELETE FROM identity_relay WHERE identity_id = ?
                AND relay_id = (SELECT id FROM relay WHERE url = ?)",
-            params![identity, url.to_string()],
+            params![identity, url],
         )?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -545,6 +558,34 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Own events still queued for this relay on the Identity class. A Feed connection to that
+    /// relay must not mention them yet: only their author could know them (P-6, INV-6).
+    pub fn pending_for(&self, identity: i64, relay: i64) -> Result<HashSet<[u8; 32]>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT event_id FROM outbox
+             WHERE identity_id = ? AND relay_id = ? AND class = 'identity' AND state = 'pending'",
+        )?;
+        let rows = stmt.query_map(params![identity, relay], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = HashSet::new();
+        for id in rows {
+            out.extend(<[u8; 32]>::try_from(id?.as_slice()).ok());
+        }
+        Ok(out)
+    }
+
+    /// `id` and every copy it was re-mined from or into.
+    pub fn remined_group(&self, id: &EventId) -> Result<Vec<EventId>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT new_id FROM remined WHERE old_id = ?1 UNION SELECT old_id FROM remined WHERE new_id = ?1",
+        )?;
+        let rows = stmt.query_map([id.as_bytes().as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = vec![*id];
+        for other in rows {
+            out.extend(EventId::from_slice(&other?).ok());
+        }
+        Ok(out)
     }
 
     pub fn is_remined(&self, id: &EventId) -> Result<bool, Error> {

@@ -206,7 +206,8 @@ pub(crate) fn deletion(store: &Store, identity: i64, id: &EventId) -> Result<Dra
     if event.pubkey != me {
         return Err(Error::NotYours);
     }
-    Ok(deletion_of(&[event.id], event.kind))
+    // Every copy: a re-mined note exists under two IDs on different relays.
+    Ok(deletion_of(&store.remined_group(&event.id)?, event.kind))
 }
 
 /// Kind 0 with only `name` and `about` (guide 11.1).
@@ -343,7 +344,8 @@ fn view(
     let replies_followed: i64 = c
         .prepare_cached(&format!(
             "SELECT count(*) FROM thread_edge t JOIN event e ON e.rowid = t.child_rowid
-              WHERE t.parent_id = ?1 AND {FOLLOWED}"
+              WHERE t.parent_id = ?1 AND {FOLLOWED}
+                AND e.id NOT IN (SELECT old_id FROM remined)"
         ))?
         .query_row(args, |r| r.get(0))?;
     let liked_by_me = !my_likes(store, me, &e.id)?.is_empty();
@@ -435,7 +437,9 @@ fn within_budget<R>(
     Ok((out, false))
 }
 
-const NOT_MUTED: &str = "e.pubkey NOT IN (SELECT pubkey FROM mute WHERE identity_id = ?2)";
+/// Not muted, and not the original of a re-mined copy (that copy is shown instead).
+const NOT_MUTED: &str = "e.pubkey NOT IN (SELECT pubkey FROM mute WHERE identity_id = ?2)
+    AND e.id NOT IN (SELECT old_id FROM remined)";
 
 /// Strangers' notes need the local PoW minimum to be shown (P-10); the identity's own and
 /// followed authors' do not. `?1` is the identity's key, `?2` the identity.
@@ -880,5 +884,102 @@ mod tests {
 
         let list = relay_list(&t.s, alice).unwrap();
         assert_eq!(values(&list, "r"), [["r", &url.to_string()]]);
+    }
+
+    #[test]
+    fn a_remined_note_shows_once_and_deletes_everywhere() {
+        let mut t = T::new();
+        let (alice, ak) = t.identity();
+        let bob = Keys::generate();
+        t.s.follow_add(alice, &bob.public_key()).unwrap();
+        let root = t.note(&bob, "root", vec![], 0);
+        let re = vec![tag(&["e", &root.to_hex(), "", "root"])];
+        let old = t.note(&ak, "reply", re.clone(), 0);
+        // The re-mined copy, as the engine records it: pair first, then ingest.
+        t.at += 1;
+        let copy = sign(
+            &ak,
+            Draft {
+                kind: Kind::TextNote,
+                content: "reply".into(),
+                tags: re,
+            },
+            t.at,
+            LOCAL_MIN_POW,
+        )
+        .unwrap();
+        t.s.remined(&old, &copy).unwrap();
+        ingest::ingest(&mut t.s, &copy.as_json(), None, NOW).unwrap();
+
+        let ids: Vec<EventId> = home(&t.s, alice, None, 100)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(ids, [copy.id, root], "one copy only");
+        let v = t.view(alice, &root);
+        assert_eq!(
+            (v.replies_followed, v.replies_total),
+            (1, 1),
+            "counted once"
+        );
+
+        let d = deletion(&t.s, alice, &copy.id).unwrap();
+        let mut tagged: Vec<String> = values(&d, "e").into_iter().map(|t| t[1].clone()).collect();
+        tagged.sort();
+        let mut want = vec![old.to_hex(), copy.id.to_hex()];
+        want.sort();
+        assert_eq!(tagged, want, "both copies deleted");
+    }
+
+    /// Measurement, not a check (guide 16.2: ingest ≥ 2,000 verified events/s):
+    /// `cargo test --release -p ungov-core ingest_rate -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement; prints ingest and feed timings"]
+    fn ingest_rate_and_feed_page_on_this_machine() {
+        use std::time::Instant;
+        let mut t = T::new();
+        let (alice, _) = t.identity();
+        let authors: Vec<Keys> = (0..50).map(|_| Keys::generate()).collect();
+        for k in &authors[..25] {
+            t.s.follow_add(alice, &k.public_key()).unwrap();
+        }
+        let n = 20_000;
+        let raws: Vec<String> = (0..n)
+            .map(|i| {
+                let d = Draft {
+                    kind: Kind::TextNote,
+                    content: format!("note {i}"),
+                    tags: vec![],
+                };
+                sign(&authors[i % authors.len()], d, NOW - 100_000 + i as u64, 0)
+                    .unwrap()
+                    .as_json()
+            })
+            .collect();
+        let start = Instant::now();
+        for raw in &raws {
+            ingest::ingest(&mut t.s, raw, Some(1), NOW).unwrap();
+        }
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "ingest: {n} events in {secs:.2} s = {:.0} events/s",
+            n as f64 / secs
+        );
+        let start = Instant::now();
+        let page = home(&t.s, alice, None, 50).unwrap();
+        println!(
+            "home feed, first page of {} at {n} stored events: {:.1} ms",
+            page.notes.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        let start = Instant::now();
+        let deep = home(&t.s, alice, page.next.as_deref(), 50).unwrap();
+        println!(
+            "next page ({}): {:.1} ms",
+            deep.notes.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }

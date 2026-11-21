@@ -90,22 +90,24 @@ struct Ctx {
     transport: Arc<dyn Transport>,
     iso: Isolation,
     cfg: EngineConfig,
-    /// Per identity, bumped by [`Engine::wake`]: that identity's Feed sessions recompute
-    /// their filters. Per identity, so one identity's change never moves another's
-    /// connections in step with it (INV-6).
-    wakes: Mutex<HashMap<i64, watch::Sender<u64>>>,
+    /// Per (identity, relay): bumped to make that Feed session recompute its filters. Never
+    /// shared, so one change does not move unrelated connections in step (INV-6).
+    wakes: Mutex<HashMap<(i64, i64), watch::Sender<u64>>>,
 }
 
 impl Ctx {
-    fn wake(&self, identity: i64) {
-        if let Some(tx) = lock_map(&self.wakes).get(&identity) {
-            tx.send_modify(|n| *n = n.wrapping_add(1));
+    /// Wake this identity's Feed sessions: all of them, or only the one on `relay`.
+    fn wake(&self, identity: i64, relay: Option<i64>) {
+        for ((i, r), tx) in lock_map(&self.wakes).iter() {
+            if *i == identity && relay.is_none_or(|x| x == *r) {
+                tx.send_modify(|n| *n = n.wrapping_add(1));
+            }
         }
     }
 
-    fn wake_rx(&self, identity: i64) -> watch::Receiver<u64> {
+    fn wake_rx(&self, identity: i64, relay: i64) -> watch::Receiver<u64> {
         lock_map(&self.wakes)
-            .entry(identity)
+            .entry((identity, relay))
             .or_insert_with(|| watch::Sender::new(0))
             .subscribe()
     }
@@ -190,7 +192,7 @@ impl Engine {
     /// Make this identity's Feed sessions recompute their standing filters and catch up now,
     /// instead of at the next resync (after a follow change).
     pub fn wake(&self, identity: i64) {
-        self.ctx.wake(identity);
+        self.ctx.wake(identity, None);
     }
 
     /// Run an on-demand read (see [`crate::sync::fetch`]) as an engine task, so shutting the
@@ -283,10 +285,10 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
                 let _ = s.outbox_update(row.id, "sent", None, None, None);
                 let _ = s.relay_health(relay.id, true, now / 1000);
                 drop(s);
-                // A new own note: subscribe to its replies now. Only after it is sent, so the
-                // Feed connections never move before the public event appears (P-6).
+                // A new own note: subscribe to its replies on this relay, now that it holds the
+                // note. Other relays wait for their own copy (see `standing_filters`).
                 if class == Class::Identity && event.kind == Kind::TextNote {
-                    ctx.wake(identity);
+                    ctx.wake(identity, Some(relay.id));
                 }
             }
             Ok(Err(reason)) => {
@@ -351,8 +353,9 @@ async fn remine_row(
     let mut s = lock(&ctx.store);
     match mined {
         Ok(Ok(new)) => {
-            let _ = ingest::ingest(&mut s, &new.as_json(), None, now_ms() / 1000);
+            // Pair first, so the new copy's counts already treat the old one as replaced.
             let _ = s.remined(&old, &new);
+            let _ = ingest::ingest(&mut s, &new.as_json(), None, now_ms() / 1000);
             let _ = s.outbox_update(row.id, "pending", Some(now_ms()), Some(&new), Some(reason));
         }
         _ => {
@@ -365,7 +368,7 @@ async fn remine_row(
 /// lacks, then follow live events. Never sends an `EVENT` (section 7).
 async fn feed_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
     let key = ctx.iso.key(identity, Class::Feed, &relay.url.to_string());
-    let mut wake = ctx.wake_rx(identity);
+    let mut wake = ctx.wake_rx(identity, relay.id);
     let mut failures = 0;
     loop {
         if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
@@ -398,7 +401,7 @@ async fn feed_session(
 ) -> Result<(), ConnError> {
     loop {
         wake.borrow_and_update();
-        let filters = standing_filters(&lock(&ctx.store), identity, pubkey)
+        let filters = standing_filters(&lock(&ctx.store), identity, pubkey, relay.id)
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
         for filter in &filters {
             catch_up(ctx, conn, identity, relay, filter).await?;
@@ -429,7 +432,14 @@ async fn feed_session(
 
 /// What this identity reads (guide 10.5 "Catch-up"): its own events; profiles, notes and
 /// relay lists of the people it follows; replies and reactions to its own notes.
-fn standing_filters(store: &Store, identity: i64, pubkey: PublicKey) -> Result<Vec<Filter>, Error> {
+/// Own events still queued for `relay` are left out: the relay must not see them named before
+/// it receives them, or it would know this Feed connection is their author's.
+fn standing_filters(
+    store: &Store,
+    identity: i64,
+    pubkey: PublicKey,
+    relay: i64,
+) -> Result<Vec<Filter>, Error> {
     let mut filters = vec![Filter::new().author(pubkey)];
     // The vault's own identities never appear in another identity's filters (INV-6).
     let mut follows = store.follows(identity)?;
@@ -442,7 +452,9 @@ fn standing_filters(store: &Store, identity: i64, pubkey: PublicKey) -> Result<V
             Kind::RelayList,
         ]));
     }
+    let pending = store.pending_for(identity, relay)?;
     let mut own = store.events_matching(&Filter::new().author(pubkey).kind(Kind::TextNote))?;
+    own.retain(|(_, id)| !pending.contains(id));
     own.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     let own: Vec<EventId> = own
         .into_iter()
@@ -467,9 +479,18 @@ async fn catch_up(
     filter: &Filter,
 ) -> Result<(), ConnError> {
     let hash = filter_hash(filter);
-    let items = lock(&ctx.store)
-        .events_matching(filter)
-        .map_err(|e| ConnError::Protocol(e.to_string()))?;
+    let items = {
+        let s = lock(&ctx.store);
+        let mut items = s
+            .events_matching(filter)
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        // As in `standing_filters`: never offer an own event this relay has not been sent.
+        let pending = s
+            .pending_for(identity, relay.id)
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        items.retain(|(_, id)| !pending.contains(id));
+        items
+    };
     let started = now_ms() / 1000;
     match conn.reconcile(filter, items).await? {
         Some((have, need)) => {

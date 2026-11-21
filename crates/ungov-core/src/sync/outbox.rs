@@ -307,4 +307,68 @@ mod tests {
         .unwrap();
         assert_eq!(third.created_at.as_secs() % 60, 0);
     }
+
+    #[test]
+    fn deleted_replaced_or_unrouted_events_are_never_sent() {
+        let (_d, mut s, id) = store();
+        let pending = |s: &Store| -> Vec<String> {
+            s.relays(id)
+                .unwrap()
+                .iter()
+                .flat_map(|r| s.outbox_pending(id, "identity", r.id).unwrap())
+                .map(|r| r.event_raw)
+                .collect()
+        };
+        let note = publish(&mut s, id, draft(), Preset::Fast, 0, NOW_MS, &mut os_rng).unwrap();
+        assert_eq!(pending(&s).len(), 2);
+        // Deleting it before it went out cancels its rows; only the deletion is queued.
+        let del = Draft {
+            kind: Kind::EventDeletion,
+            content: String::new(),
+            tags: vec![Tag::event(note.id)],
+        };
+        let del = publish(&mut s, id, del, Preset::Fast, 0, NOW_MS, &mut os_rng).unwrap();
+        assert!(
+            pending(&s).iter().all(|raw| raw == &del.as_json()),
+            "note rows cancelled"
+        );
+
+        // A replaced profile is not sent either.
+        let profile = |name: &str| Draft {
+            kind: Kind::Metadata,
+            content: format!(r#"{{"name":"{name}"}}"#),
+            tags: vec![],
+        };
+        let old = publish(
+            &mut s,
+            id,
+            profile("a"),
+            Preset::Fast,
+            0,
+            NOW_MS,
+            &mut os_rng,
+        )
+        .unwrap();
+        let new = publish(
+            &mut s,
+            id,
+            profile("b"),
+            Preset::Fast,
+            0,
+            NOW_MS,
+            &mut os_rng,
+        )
+        .unwrap();
+        let raws = pending(&s);
+        assert!(!raws.contains(&old.as_json()) && raws.contains(&new.as_json()));
+
+        // Removing a relay cancels what was queued for it.
+        let first = s.relays(id).unwrap()[0].clone();
+        assert!(s.relay_remove(id, &first.url).unwrap());
+        assert!(
+            s.outbox_pending(id, "identity", first.id)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

@@ -211,3 +211,53 @@ async fn two_vaults_follow_post_reply_and_like() {
     assert_eq!(offline.notes.len(), 2);
     assert_eq!(counts(&offline.notes[0]), (0, 0, 1, 1));
 }
+
+/// A note still waiting in the outbox for a relay is never named on that relay's Feed
+/// connection: only its author could know it, so that would tie the Feed to the identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn feed_never_names_an_own_note_before_the_relay_has_it() {
+    let net = Net::new(2).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut alice = vault_at(dir.path(), &net).await;
+    let a = identity_on_all(&mut alice, &net, "a").await;
+    // Paranoid: every relay waits 30-300 s for the note.
+    alice.set_policy(Policy {
+        preset: Preset::Paranoid,
+        ..Policy::default()
+    });
+    let note = alice.post(a.id, "not out yet", None).unwrap();
+
+    // A follow change makes both Feed sessions rebuild their filters right away.
+    let stranger = nostr::key::Keys::generate().public_key();
+    alice
+        .follow_add(
+            a.id,
+            &nostr::nips::nip19::ToBech32::to_bech32(&stranger).unwrap(),
+        )
+        .unwrap();
+    wait_until("both Feed sessions re-subscribed", || {
+        net.relays.iter().all(|r| {
+            r.conns().iter().any(|c| {
+                c.filters
+                    .iter()
+                    .any(|f| f.authors.as_ref().is_some_and(|x| x.contains(&stranger)))
+            })
+        })
+    })
+    .await;
+    let hex = note.to_hex();
+    for (i, r) in net.relays.iter().enumerate() {
+        for c in r.conns() {
+            for f in &c.filters {
+                let by_id = f.ids.as_ref().is_some_and(|ids| ids.contains(&note));
+                let by_tag = f.generic_tags.values().any(|v| v.contains(&hex));
+                assert!(
+                    !by_id && !by_tag,
+                    "relay {i} saw the queued note named: {f:?}"
+                );
+            }
+        }
+        assert!(r.offers(&note).is_empty(), "still queued");
+    }
+    alice.lock().await;
+}
