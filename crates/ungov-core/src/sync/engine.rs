@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nostr::event::{Event, EventId, Kind};
 use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 use ungov_proto::OnionUrl;
@@ -59,7 +60,7 @@ pub fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -72,6 +73,7 @@ fn backoff(failures: u32) -> Duration {
 
 pub struct Engine {
     tasks: JoinSet<()>,
+    ctx: Arc<Ctx>,
 }
 
 struct Ctx {
@@ -79,11 +81,13 @@ struct Ctx {
     transport: Arc<dyn Transport>,
     iso: Isolation,
     cfg: EngineConfig,
+    /// Bumped by [`Engine::wake`]; Feed sessions recompute their filters and catch up.
+    wake: watch::Sender<u64>,
 }
 
 impl Engine {
-    /// Start tasks for every identity and relay in the store.
-    // shortcut: identities and relays added later need a restart; add a refresh when task 4 needs it.
+    /// Start tasks for every identity and relay in the store. Identities and relays added
+    /// later need a restart (`Core::refresh_sync`); follows and new notes need [`Self::wake`].
     pub fn start(
         store: SharedStore,
         transport: Arc<dyn Transport>,
@@ -94,6 +98,7 @@ impl Engine {
             transport,
             iso: Isolation::new()?,
             cfg,
+            wake: watch::Sender::new(0),
         });
         let mut tasks = JoinSet::new();
         let identities = lock(&ctx.store).identity_list()?;
@@ -120,7 +125,13 @@ impl Engine {
                 }
             }
         }
-        Ok(Self { tasks })
+        Ok(Self { tasks, ctx })
+    }
+
+    /// Make every Feed session recompute its standing filters and catch up now, instead of at
+    /// the next resync (after a follow change or a new own note).
+    pub fn wake(&self) {
+        self.ctx.wake.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Stop every task and wait until they are gone, so no connection and no store handle
@@ -272,11 +283,21 @@ async fn remine_row(
 /// lacks, then follow live events. Never sends an `EVENT` (section 7).
 async fn feed_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
     let key = ctx.iso.key(identity, Class::Feed, &relay.url.to_string());
+    let mut wake = ctx.wake.subscribe();
     let mut failures = 0;
     loop {
         if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
             // A relay that accepts the connection and then refuses must not be retried every 2 s.
-            let _ = feed_session(&ctx, &mut conn, identity, pubkey, &relay, &mut failures).await;
+            let _ = feed_session(
+                &ctx,
+                &mut conn,
+                identity,
+                pubkey,
+                &relay,
+                &mut failures,
+                &mut wake,
+            )
+            .await;
         }
         let _ = lock(&ctx.store).relay_health(relay.id, false, now_ms() / 1000);
         sleep(backoff(failures)).await;
@@ -291,8 +312,10 @@ async fn feed_session(
     pubkey: PublicKey,
     relay: &RelayRow,
     failures: &mut u32,
+    wake: &mut watch::Receiver<u64>,
 ) -> Result<(), ConnError> {
     loop {
+        wake.borrow_and_update();
         let filters = standing_filters(&lock(&ctx.store), identity, pubkey)
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
         for filter in &filters {
@@ -312,6 +335,7 @@ async fn feed_session(
                     let _ = ingest::ingest(&mut lock(&ctx.store), &raw, Some(relay.id), now_ms() / 1000);
                 }
                 _ = &mut resync => break,
+                _ = wake.changed() => break,
             }
         }
         conn.unsubscribe(&sub).await?;
@@ -366,7 +390,7 @@ async fn catch_up(
         Some((have, need)) => {
             for batch in need.chunks(FETCH_BATCH) {
                 let ids = Filter::new().ids(batch.iter().copied()).limit(batch.len());
-                ingest_all(ctx, relay, conn.fetch(&[ids]).await?);
+                ingest_all(&ctx.store, relay, conn.fetch(&[ids]).await?);
             }
             repair(ctx, identity, relay, &have);
         }
@@ -380,7 +404,7 @@ async fn catch_up(
             let since = nostr::types::Timestamp::from_secs(last.saturating_sub(3_600));
             // shortcut: one page (the relay's limit); page backwards with `until` if feeds outgrow it.
             ingest_all(
-                ctx,
+                &ctx.store,
                 relay,
                 conn.fetch(&[filter.clone().since(since)]).await?,
             );
@@ -391,12 +415,17 @@ async fn catch_up(
     Ok(())
 }
 
-fn ingest_all(ctx: &Ctx, relay: &RelayRow, raws: Vec<String>) {
-    let mut s = lock(&ctx.store);
+/// Ingest `raws` as received from `relay`; returns how many were new.
+pub(crate) fn ingest_all(store: &SharedStore, relay: &RelayRow, raws: Vec<String>) -> usize {
+    let mut s = lock(store);
+    let mut stored = 0;
     let now = now_ms() / 1000;
     for raw in raws {
-        let _ = ingest::ingest(&mut s, &raw, Some(relay.id), now);
+        if let Ok(ingest::Ingested::Stored(_)) = ingest::ingest(&mut s, &raw, Some(relay.id), now) {
+            stored += 1;
+        }
     }
+    stored
 }
 
 /// Queue events we hold and this relay lacks, if their author publishes there (guide 10.5

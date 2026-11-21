@@ -2,6 +2,7 @@
 
 pub mod conn;
 pub mod engine;
+pub mod fetch;
 pub mod isolation;
 pub mod outbox;
 

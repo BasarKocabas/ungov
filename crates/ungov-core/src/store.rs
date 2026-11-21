@@ -218,6 +218,15 @@ impl Store {
         .collect()
     }
 
+    pub fn identity_pubkey(&self, id: i64) -> Result<PublicKey, Error> {
+        let pk: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached("SELECT pubkey FROM identity WHERE id = ?")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        PublicKey::from_slice(&pk.ok_or(Error::NoSuchIdentity)?).map_err(|_| Error::BadDatabase)
+    }
+
     /// The identity's secret key. Stays inside the core (INV-3).
     pub(crate) fn identity_secret(&self, id: i64) -> Result<SecretKey, Error> {
         let bytes: Option<Zeroizing<Vec<u8>>> = self
@@ -283,6 +292,16 @@ impl Store {
         Ok(id)
     }
 
+    /// Detach a relay from an identity. Returns whether it was attached.
+    pub fn relay_remove(&mut self, identity: i64, url: &OnionUrl) -> Result<bool, Error> {
+        let n = self.conn.execute(
+            "DELETE FROM identity_relay WHERE identity_id = ?
+               AND relay_id = (SELECT id FROM relay WHERE url = ?)",
+            params![identity, url.to_string()],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn relays(&self, identity: i64) -> Result<Vec<RelayRow>, Error> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT r.id, r.url, ir.can_read, ir.can_write FROM identity_relay ir
@@ -320,6 +339,40 @@ impl Store {
             params![identity, pubkey.as_bytes().as_slice()],
         )?;
         Ok(())
+    }
+
+    pub fn follow_remove(&mut self, identity: i64, pubkey: &PublicKey) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM follow WHERE identity_id = ? AND pubkey = ?",
+            params![identity, pubkey.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Mutes are local only (P-4): they hide authors from this identity's views.
+    pub fn mute_add(&mut self, identity: i64, pubkey: &PublicKey) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mute (identity_id, pubkey) VALUES (?, ?)",
+            params![identity, pubkey.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mute_remove(&mut self, identity: i64, pubkey: &PublicKey) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM mute WHERE identity_id = ? AND pubkey = ?",
+            params![identity, pubkey.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mutes(&self, identity: i64) -> Result<Vec<PublicKey>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT pubkey FROM mute WHERE identity_id = ? ORDER BY pubkey")?;
+        let rows = stmt.query_map([identity], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|pk| PublicKey::from_slice(&pk?).map_err(|_| Error::BadDatabase))
+            .collect()
     }
 
     pub fn follows(&self, identity: i64) -> Result<Vec<PublicKey>, Error> {

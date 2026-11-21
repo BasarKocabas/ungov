@@ -67,3 +67,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.salsa20]
 opt-level = 3
+# NIP-13 mining hashes with these; tests mine at the local PoW minimum (16 bits).
+[profile.dev.package.nostr]
+opt-level = 3
+[profile.dev.package.bitcoin_hashes]
+opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3

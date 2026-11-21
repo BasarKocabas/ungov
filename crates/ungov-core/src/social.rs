@@ -1,0 +1,776 @@
+//! Feature 11.1: notes, replies, likes, profiles, relay lists, and the views over them.
+//!
+//! Drafts here go through [`crate::sync::publish`] (rounded time, no `client` tag, PoW,
+//! outbox). Views read only the local database; counts come from the derived tables that
+//! ingest maintains.
+
+use nostr::event::{Event, EventId, Kind, Tag};
+use nostr::key::PublicKey;
+use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
+use nostr::types::RelayUrl;
+use rusqlite::{OptionalExtension, params};
+use ungov_proto::OnionUrl;
+
+use crate::Error;
+use crate::ingest::marked;
+use crate::store::Store;
+use crate::sync::Draft;
+
+/// Longest note text, in bytes.
+pub const MAX_NOTE: usize = 16 * 1024;
+/// Most notes per page.
+pub const MAX_PAGE: usize = 100;
+/// Most notes returned for one thread.
+pub const MAX_THREAD: usize = 1000;
+const MAX_NAME: usize = 64;
+const MAX_ABOUT: usize = 1024;
+
+/// Who wrote something. Names are not unique, so the UI always shows the fingerprint (and an
+/// identicon drawn from the key) next to the name (guide 11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Author {
+    pub pubkey: PublicKey,
+    pub name: Option<String>,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub author: Author,
+    pub about: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteView {
+    pub id: EventId,
+    pub author: Author,
+    pub created_at: u64,
+    pub content: String,
+    pub reply_to: Option<EventId>,
+    pub root: Option<EventId>,
+    /// Distinct likers among the people this identity follows (and itself).
+    pub likes_followed: u32,
+    /// All likers meeting the local PoW minimum; unverified (guide 11.1 "Counts").
+    pub likes_total: u32,
+    pub replies_followed: u32,
+    pub replies_total: u32,
+    pub liked_by_me: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub notes: Vec<NoteView>,
+    /// Pass back to get the next (older) page; `None` at the end.
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thread {
+    pub root: EventId,
+    /// Root first (if stored), then replies oldest first.
+    pub notes: Vec<NoteView>,
+}
+
+/// Short key fingerprint shown next to every name.
+pub fn fingerprint(pk: &PublicKey) -> String {
+    let h = pk.to_hex();
+    format!("{} {}", &h[..4], &h[4..8])
+}
+
+fn tag(parts: &[&str]) -> Tag {
+    Tag::parse(parts.iter().copied()).expect("non-empty tag")
+}
+
+/// Refuse to point one of this vault's identities at another (INV-6, P-11).
+fn not_linking(store: &Store, me: &PublicKey, other: &PublicKey) -> Result<(), Error> {
+    if other != me && store.identity_by_pubkey(other)?.is_some() {
+        return Err(Error::LinksIdentities);
+    }
+    Ok(())
+}
+
+fn stored(store: &Store, id: &EventId) -> Result<Event, Error> {
+    store.event(id)?.ok_or(Error::NoSuchEvent)
+}
+
+/// Kind 1, optionally a NIP-10 reply: marked `root` and `reply` tags, and `p` tags for the
+/// parent's author and everyone the parent tagged, except this vault's identities.
+pub(crate) fn note(
+    store: &Store,
+    identity: i64,
+    text: &str,
+    reply_to: Option<&EventId>,
+) -> Result<Draft, Error> {
+    if text.trim().is_empty() || text.len() > MAX_NOTE {
+        return Err(Error::Invalid("note text is empty or too long"));
+    }
+    let me = store.identity_pubkey(identity)?;
+    let mut tags = Vec::new();
+    if let Some(parent) = reply_to {
+        let parent = stored(store, parent)?;
+        not_linking(store, &me, &parent.pubkey)?;
+        let root = marked(&parent, "root").unwrap_or(parent.id);
+        tags.push(tag(&["e", &root.to_hex(), "", "root"]));
+        if root != parent.id {
+            tags.push(tag(&["e", &parent.id.to_hex(), "", "reply"]));
+        }
+        let mut people = vec![parent.pubkey];
+        people.extend(parent.tags.public_keys());
+        people.sort();
+        people.dedup();
+        for pk in people {
+            // Never tag ourselves or another identity of this vault.
+            if store.identity_by_pubkey(&pk)?.is_none() {
+                tags.push(tag(&["p", &pk.to_hex()]));
+            }
+        }
+    }
+    Ok(Draft {
+        kind: Kind::TextNote,
+        content: text.to_owned(),
+        tags,
+    })
+}
+
+/// IDs of this identity's stored likes of `target`.
+fn my_likes(store: &Store, me: &PublicKey, target: &EventId) -> Result<Vec<EventId>, Error> {
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT e.id FROM reaction r JOIN event e ON e.rowid = r.event_rowid
+          WHERE r.target = ? AND r.positive AND e.pubkey = ?",
+    )?;
+    let rows = stmt.query_map(
+        params![target.as_bytes().as_slice(), me.as_bytes().as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    rows.map(|id| EventId::from_slice(&id?).map_err(|_| Error::BadDatabase))
+        .collect()
+}
+
+/// Kind 7 `+` on `target`, or `None` if this identity already likes it.
+pub(crate) fn like(store: &Store, identity: i64, target: &EventId) -> Result<Option<Draft>, Error> {
+    let me = store.identity_pubkey(identity)?;
+    let target = stored(store, target)?;
+    not_linking(store, &me, &target.pubkey)?;
+    if !my_likes(store, &me, &target.id)?.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Draft {
+        kind: Kind::Reaction,
+        content: "+".into(),
+        tags: vec![
+            tag(&["e", &target.id.to_hex()]),
+            tag(&["p", &target.pubkey.to_hex()]),
+            tag(&["k", &target.kind.as_u16().to_string()]),
+        ],
+    }))
+}
+
+/// Deletion request for this identity's likes of `target`, or `None` if there are none.
+pub(crate) fn unlike(
+    store: &Store,
+    identity: i64,
+    target: &EventId,
+) -> Result<Option<Draft>, Error> {
+    let me = store.identity_pubkey(identity)?;
+    let likes = my_likes(store, &me, target)?;
+    if likes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(deletion_of(&likes, Kind::Reaction)))
+}
+
+fn deletion_of(ids: &[EventId], kind: Kind) -> Draft {
+    let mut tags: Vec<Tag> = ids.iter().map(|id| tag(&["e", &id.to_hex()])).collect();
+    tags.push(tag(&["k", &kind.as_u16().to_string()]));
+    Draft {
+        kind: Kind::EventDeletion,
+        content: String::new(),
+        tags,
+    }
+}
+
+/// NIP-09 deletion of one of this identity's own events.
+pub(crate) fn deletion(store: &Store, identity: i64, id: &EventId) -> Result<Draft, Error> {
+    let me = store.identity_pubkey(identity)?;
+    let event = stored(store, id)?;
+    if event.pubkey != me {
+        return Err(Error::NotYours);
+    }
+    Ok(deletion_of(&[event.id], event.kind))
+}
+
+/// Kind 0 with only `name` and `about` (guide 11.1).
+pub(crate) fn profile_draft(name: Option<&str>, about: Option<&str>) -> Result<Draft, Error> {
+    let bad = |s: Option<&str>, max: usize| {
+        s.is_some_and(|s| s.chars().count() > max || s.chars().any(|c| c.is_control() && c != '\n'))
+    };
+    if bad(name, MAX_NAME) || bad(about, MAX_ABOUT) {
+        return Err(Error::Invalid(
+            "name or about too long or has control characters",
+        ));
+    }
+    let mut json = serde_json::Map::new();
+    if let Some(n) = name {
+        json.insert("name".into(), n.into());
+    }
+    if let Some(a) = about {
+        json.insert("about".into(), a.into());
+    }
+    Ok(Draft {
+        kind: Kind::Metadata,
+        content: serde_json::Value::Object(json).to_string(),
+        tags: vec![],
+    })
+}
+
+/// Kind 10002 listing the identity's relays (onion URLs only, NIP-65 markers).
+pub(crate) fn relay_list(store: &Store, identity: i64) -> Result<Draft, Error> {
+    let tags = store
+        .relays(identity)?
+        .into_iter()
+        .map(|r| {
+            let url = r.url.to_string();
+            match (r.read, r.write) {
+                (true, false) => tag(&["r", &url, "read"]),
+                (false, true) => tag(&["r", &url, "write"]),
+                _ => tag(&["r", &url]),
+            }
+        })
+        .collect();
+    Ok(Draft {
+        kind: Kind::RelayList,
+        content: String::new(),
+        tags,
+    })
+}
+
+/// `nprofile` for sharing an identity: its key and its write relays as hints.
+pub fn share(store: &Store, identity: i64) -> Result<String, Error> {
+    let me = store.identity_pubkey(identity)?;
+    let hints = store
+        .relays(identity)?
+        .into_iter()
+        .filter(|r| r.write)
+        .filter_map(|r| RelayUrl::parse(&r.url.to_string()).ok());
+    Nip19Profile::new(me, hints)
+        .to_bech32()
+        .map_err(|_| Error::Invalid("cannot encode nprofile"))
+}
+
+/// A key given as `npub`, hex or `nprofile`. Relay hints come back as candidates only; only
+/// onion URLs survive (P-7).
+pub fn parse_contact(s: &str) -> Result<(PublicKey, Vec<OnionUrl>), Error> {
+    let s = s.trim();
+    if s.starts_with("nprofile1") {
+        let p = Nip19Profile::from_bech32(s).map_err(|_| Error::Invalid("bad nprofile"))?;
+        let hints = p
+            .relays
+            .iter()
+            .filter_map(|u| u.as_str().trim_end_matches('/').parse().ok())
+            .collect();
+        return Ok((p.public_key, hints));
+    }
+    let pk = PublicKey::parse(s).map_err(|_| Error::Invalid("bad public key"))?;
+    Ok((pk, vec![]))
+}
+
+pub fn author(store: &Store, pk: &PublicKey) -> Result<Author, Error> {
+    Ok(profile(store, pk)?.author)
+}
+
+pub fn profile(store: &Store, pk: &PublicKey) -> Result<Profile, Error> {
+    let row: Option<(Option<String>, Option<String>)> = store
+        .conn
+        .prepare_cached("SELECT name, about FROM profile WHERE pubkey = ?")?
+        .query_row([pk.as_bytes().as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (name, about) = row.unwrap_or_default();
+    Ok(Profile {
+        author: Author {
+            pubkey: *pk,
+            name,
+            fingerprint: fingerprint(pk),
+        },
+        about,
+    })
+}
+
+/// Authors this identity counts as "people you follow": its follows and itself.
+const FOLLOWED: &str =
+    "(e.pubkey = ?2 OR e.pubkey IN (SELECT pubkey FROM follow WHERE identity_id = ?3))";
+
+fn view(
+    store: &Store,
+    identity: i64,
+    me: &PublicKey,
+    rowid: i64,
+    raw: &str,
+) -> Result<NoteView, Error> {
+    let e = Event::from_json(raw).map_err(|_| Error::BadDatabase)?;
+    let c = &store.conn;
+    let id = |b: Option<Vec<u8>>| b.and_then(|b| EventId::from_slice(&b).ok());
+    let (reply_to, root) = c
+        .prepare_cached("SELECT parent_id, root_id FROM thread_edge WHERE child_rowid = ?")?
+        .query_row([rowid], |r| Ok((id(r.get(0)?), id(r.get(1)?))))
+        .optional()?
+        .unwrap_or_default();
+    let (replies_total, likes_total): (i64, i64) = c
+        .prepare_cached("SELECT reply_count, like_count FROM note_stat WHERE event_id = ?")?
+        .query_row([e.id.as_bytes().as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or((0, 0));
+    let args = params![
+        e.id.as_bytes().as_slice(),
+        me.as_bytes().as_slice(),
+        identity
+    ];
+    let likes_followed: i64 = c
+        .prepare_cached(&format!(
+            "SELECT count(DISTINCT e.pubkey) FROM reaction r JOIN event e ON e.rowid = r.event_rowid
+              WHERE r.target = ?1 AND r.positive AND {FOLLOWED}"
+        ))?
+        .query_row(args, |r| r.get(0))?;
+    let replies_followed: i64 = c
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM thread_edge t JOIN event e ON e.rowid = t.child_rowid
+              WHERE t.parent_id = ?1 AND {FOLLOWED}"
+        ))?
+        .query_row(args, |r| r.get(0))?;
+    let liked_by_me = !my_likes(store, me, &e.id)?.is_empty();
+    Ok(NoteView {
+        id: e.id,
+        author: author(store, &e.pubkey)?,
+        created_at: e.created_at.as_secs(),
+        content: e.content,
+        reply_to,
+        root,
+        likes_followed: likes_followed as u32,
+        likes_total: likes_total as u32,
+        replies_followed: replies_followed as u32,
+        replies_total: replies_total as u32,
+        liked_by_me,
+    })
+}
+
+fn parse_cursor(cursor: Option<&str>) -> Result<(i64, i64), Error> {
+    let Some(c) = cursor else {
+        return Ok((i64::MAX, i64::MAX));
+    };
+    c.split_once('.')
+        .and_then(|(t, r)| Some((t.parse().ok()?, r.parse().ok()?)))
+        .ok_or(Error::Invalid("bad cursor"))
+}
+
+/// Run a page query whose `?1` is the identity's key, `?2` the identity, `?3`/`?4` the cursor,
+/// `?5` the limit and (optionally) `?6` a relay; rows are `(rowid, created_at, raw)`.
+fn page(
+    store: &Store,
+    identity: i64,
+    sql: &str,
+    relay: Option<i64>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Page, Error> {
+    let me = store.identity_pubkey(identity)?;
+    let (t, r) = parse_cursor(cursor)?;
+    let limit = limit.clamp(1, MAX_PAGE);
+    let mut args: Vec<rusqlite::types::Value> = vec![
+        me.as_bytes().to_vec().into(),
+        identity.into(),
+        t.into(),
+        r.into(),
+        (limit as i64).into(),
+    ];
+    args.extend(relay.map(Into::into));
+    let mut stmt = store.conn.prepare_cached(sql)?;
+    let rows: Vec<(i64, i64, String)> = stmt
+        .query_map(rusqlite::params_from_iter(args), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let next = (rows.len() == limit)
+        .then(|| rows.last().map(|(rowid, at, _)| format!("{at}.{rowid}")))
+        .flatten();
+    let notes = rows
+        .iter()
+        .map(|(rowid, _, raw)| view(store, identity, &me, *rowid, raw))
+        .collect::<Result<_, _>>()?;
+    Ok(Page { notes, next })
+}
+
+const NOT_MUTED: &str = "e.pubkey NOT IN (SELECT pubkey FROM mute WHERE identity_id = ?2)";
+
+/// Home feed: notes by the people this identity follows and by itself, newest first.
+pub fn home(
+    store: &Store,
+    identity: i64,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Page, Error> {
+    let sql = format!(
+        "SELECT e.rowid, e.created_at, e.raw FROM event e
+          WHERE e.kind = 1
+            AND (e.pubkey = ?1 OR e.pubkey IN (SELECT pubkey FROM follow WHERE identity_id = ?2))
+            AND {NOT_MUTED} AND (e.created_at, e.rowid) < (?3, ?4)
+          ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
+    );
+    page(store, identity, &sql, None, cursor, limit)
+}
+
+/// Relay view: notes received from one relay, newest first (guide 11.1 "broad mode").
+pub fn relay_view(
+    store: &Store,
+    identity: i64,
+    relay: i64,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Page, Error> {
+    let sql = format!(
+        "SELECT e.rowid, e.created_at, e.raw FROM event e
+           JOIN seen_on s ON s.event_rowid = e.rowid AND s.relay_id = ?6
+          WHERE e.kind = 1 AND {NOT_MUTED} AND (e.created_at, e.rowid) < (?3, ?4)
+          ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
+    );
+    page(store, identity, &sql, Some(relay), cursor, limit)
+}
+
+/// The thread `id` belongs to: its root, then every stored reply under that root.
+pub fn root_of(store: &Store, id: &EventId) -> Result<EventId, Error> {
+    let root: Option<Vec<u8>> = store
+        .conn
+        .prepare_cached(
+            "SELECT t.root_id FROM thread_edge t JOIN event e ON e.rowid = t.child_rowid
+              WHERE e.id = ?",
+        )?
+        .query_row([id.as_bytes().as_slice()], |r| r.get(0))
+        .optional()?;
+    Ok(root
+        .and_then(|r| EventId::from_slice(&r).ok())
+        .unwrap_or(*id))
+}
+
+pub fn thread(store: &Store, identity: i64, id: &EventId) -> Result<Thread, Error> {
+    let me = store.identity_pubkey(identity)?;
+    let root = root_of(store, id)?;
+    let mut stmt = store.conn.prepare_cached(&format!(
+        "SELECT e.rowid, e.raw FROM event e
+          WHERE e.kind = 1 AND {NOT_MUTED}
+            AND (e.id = ?3 OR e.rowid IN (SELECT child_rowid FROM thread_edge WHERE root_id = ?3))
+          ORDER BY e.id = ?3 DESC, e.created_at, e.rowid LIMIT ?4"
+    ))?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(
+            params![
+                me.as_bytes().as_slice(),
+                identity,
+                root.as_bytes().as_slice(),
+                MAX_THREAD as i64
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let notes = rows
+        .iter()
+        .map(|(rowid, raw)| view(store, identity, &me, *rowid, raw))
+        .collect::<Result<_, _>>()?;
+    Ok(Thread { root, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use nostr::key::Keys;
+    use secrecy::SecretBox;
+
+    use super::*;
+    use crate::ingest::{self, Ingested, LOCAL_MIN_POW};
+    use crate::sync::outbox::sign;
+
+    const NOW: u64 = 1_700_000_000;
+
+    struct T {
+        _dir: tempfile::TempDir,
+        s: Store,
+        at: u64,
+    }
+
+    impl T {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let s = Store::open(
+                &dir.path().join("main.db"),
+                &SecretBox::new(Box::new([7; 32])),
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                s,
+                at: NOW - 1000,
+            }
+        }
+
+        fn identity(&mut self) -> (i64, Keys) {
+            let id = self.s.identity_create(None, NOW).unwrap().id;
+            (id, Keys::new(self.s.identity_secret(id).unwrap()))
+        }
+
+        /// Sign and ingest; each call one second later than the last.
+        fn put(&mut self, keys: &Keys, draft: Draft, bits: u8) -> EventId {
+            self.at += 1;
+            let e = sign(keys, draft, self.at, bits).unwrap();
+            let r = ingest::ingest(&mut self.s, &e.as_json(), None, NOW).unwrap();
+            assert!(matches!(r, Ingested::Stored(_)), "{r:?}");
+            e.id
+        }
+
+        fn note(&mut self, keys: &Keys, text: &str, tags: Vec<Tag>, bits: u8) -> EventId {
+            let d = Draft {
+                kind: Kind::TextNote,
+                content: text.into(),
+                tags,
+            };
+            self.put(keys, d, bits)
+        }
+
+        fn view(&self, identity: i64, id: &EventId) -> NoteView {
+            let t = thread(&self.s, identity, id).unwrap();
+            t.notes.into_iter().find(|n| &n.id == id).unwrap()
+        }
+    }
+
+    fn values(d: &Draft, name: &str) -> Vec<Vec<String>> {
+        d.tags
+            .iter()
+            .filter(|t| t.kind() == name)
+            .map(|t| t.as_slice().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn replies_mark_root_and_parent_and_never_tag_local_identities() {
+        let mut t = T::new();
+        let (alice, _) = t.identity();
+        let (_, alice2) = t.identity();
+        let (bob, carol) = (Keys::generate(), Keys::generate());
+        let root = t.note(&bob, "root", vec![], 0);
+        let mid = t.note(
+            &carol,
+            "mid",
+            vec![
+                tag(&["e", &root.to_hex(), "", "root"]),
+                tag(&["p", &bob.public_key().to_hex()]),
+                tag(&["p", &alice2.public_key().to_hex()]),
+            ],
+            0,
+        );
+
+        let to_root = note(&t.s, alice, "hi", Some(&root)).unwrap();
+        assert_eq!(values(&to_root, "e"), [["e", &root.to_hex(), "", "root"]]);
+
+        let d = note(&t.s, alice, "hi", Some(&mid)).unwrap();
+        assert_eq!(
+            values(&d, "e"),
+            [
+                ["e", &root.to_hex(), "", "root"],
+                ["e", &mid.to_hex(), "", "reply"]
+            ]
+        );
+        let mut want = vec![bob.public_key().to_hex(), carol.public_key().to_hex()];
+        want.sort();
+        let mut got: Vec<String> = values(&d, "p").into_iter().map(|t| t[1].clone()).collect();
+        got.sort();
+        assert_eq!(
+            got, want,
+            "parent author and its p tags, minus this vault's identities"
+        );
+
+        assert!(matches!(
+            note(&t.s, alice, " ", None),
+            Err(Error::Invalid(_))
+        ));
+        let long = "x".repeat(MAX_NOTE + 1);
+        assert!(matches!(
+            note(&t.s, alice, &long, None),
+            Err(Error::Invalid(_))
+        ));
+        let missing = EventId::from_byte_array([9; 32]);
+        assert!(matches!(
+            note(&t.s, alice, "x", Some(&missing)),
+            Err(Error::NoSuchEvent)
+        ));
+    }
+
+    #[test]
+    fn nothing_links_two_identities_of_the_vault() {
+        let mut t = T::new();
+        let (alice, _) = t.identity();
+        let (alice2_id, alice2) = t.identity();
+        let theirs = t.note(&alice2, "mine", vec![], 0);
+        assert!(matches!(
+            note(&t.s, alice, "x", Some(&theirs)),
+            Err(Error::LinksIdentities)
+        ));
+        assert!(matches!(
+            like(&t.s, alice, &theirs),
+            Err(Error::LinksIdentities)
+        ));
+        assert!(matches!(
+            deletion(&t.s, alice, &theirs),
+            Err(Error::NotYours)
+        ));
+        assert!(deletion(&t.s, alice2_id, &theirs).is_ok());
+        // Replying to oneself is fine.
+        assert!(note(&t.s, alice2_id, "x", Some(&theirs)).is_ok());
+    }
+
+    #[test]
+    fn like_once_unlike_deletes_and_counts_follow_the_rules() {
+        let mut t = T::new();
+        let (alice, ak) = t.identity();
+        let (bob, dave, erin) = (Keys::generate(), Keys::generate(), Keys::generate());
+        t.s.follow_add(alice, &bob.public_key()).unwrap();
+        let root = t.note(&bob, "root", vec![], 0);
+
+        let d = like(&t.s, alice, &root).unwrap().unwrap();
+        assert_eq!(d.content, "+");
+        assert_eq!(values(&d, "k"), [["k", "1"]]);
+        assert_eq!(values(&d, "p"), [["p", &bob.public_key().to_hex()]]);
+        t.put(&ak, d, LOCAL_MIN_POW);
+        assert!(
+            like(&t.s, alice, &root).unwrap().is_none(),
+            "liking again is a no-op"
+        );
+
+        // Not followed, with PoW: total only. Without PoW: neither.
+        let plus = |target: &EventId| Draft {
+            kind: Kind::Reaction,
+            content: "+".into(),
+            tags: vec![tag(&["e", &target.to_hex()])],
+        };
+        t.put(&dave, plus(&root), LOCAL_MIN_POW);
+        t.put(&erin, plus(&root), 0);
+        // A followed reply with PoW counts in both.
+        t.note(
+            &bob,
+            "re",
+            vec![tag(&["e", &root.to_hex(), "", "root"])],
+            LOCAL_MIN_POW,
+        );
+
+        let v = t.view(alice, &root);
+        assert_eq!(
+            (
+                v.likes_followed,
+                v.likes_total,
+                v.replies_followed,
+                v.replies_total
+            ),
+            (1, 2, 1, 1)
+        );
+        assert!(v.liked_by_me);
+
+        let undo = unlike(&t.s, alice, &root).unwrap().unwrap();
+        assert_eq!(undo.kind, Kind::EventDeletion);
+        assert_eq!(values(&undo, "k"), [["k", "7"]]);
+        t.put(&ak, undo, LOCAL_MIN_POW);
+        let v = t.view(alice, &root);
+        assert_eq!(
+            (v.likes_followed, v.likes_total, v.liked_by_me),
+            (0, 1, false)
+        );
+        assert!(unlike(&t.s, alice, &root).unwrap().is_none());
+    }
+
+    #[test]
+    fn home_is_newest_first_paged_and_muted() {
+        let mut t = T::new();
+        let (alice, ak) = t.identity();
+        let (bob, carol, dave) = (Keys::generate(), Keys::generate(), Keys::generate());
+        t.s.follow_add(alice, &bob.public_key()).unwrap();
+        t.s.follow_add(alice, &carol.public_key()).unwrap();
+        let mut want = vec![];
+        for (k, text) in [
+            (&bob, "b1"),
+            (&carol, "c1"),
+            (&dave, "d1"),
+            (&bob, "b2"),
+            (&ak, "a1"),
+        ] {
+            let id = t.note(k, text, vec![], 0);
+            if text != "d1" {
+                want.push(id);
+            }
+        }
+        want.reverse();
+
+        let mut got = vec![];
+        let mut cursor = None;
+        loop {
+            let p = home(&t.s, alice, cursor.as_deref(), 2).unwrap();
+            got.extend(p.notes.iter().map(|n| n.id));
+            match p.next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(got, want);
+        assert!(matches!(
+            home(&t.s, alice, Some("x"), 2),
+            Err(Error::Invalid(_))
+        ));
+
+        t.s.mute_add(alice, &carol.public_key()).unwrap();
+        assert_eq!(home(&t.s, alice, None, 100).unwrap().notes.len(), 3);
+    }
+
+    #[test]
+    fn profile_has_only_name_and_about() {
+        let mut t = T::new();
+        let (alice, ak) = t.identity();
+        let d = profile_draft(Some("Al"), Some("hello")).unwrap();
+        assert_eq!(d.content, r#"{"about":"hello","name":"Al"}"#);
+        t.put(&ak, d, 0);
+        let p = profile(&t.s, &ak.public_key()).unwrap();
+        assert_eq!(
+            (p.author.name.as_deref(), p.about.as_deref()),
+            (Some("Al"), Some("hello"))
+        );
+        assert_eq!(p.author.fingerprint.len(), 9);
+        assert!(profile_draft(Some(&"n".repeat(65)), None).is_err());
+        assert!(profile_draft(Some("a\u{7}"), None).is_err());
+        let _ = alice;
+    }
+
+    #[test]
+    fn share_and_follow_round_trip_with_onion_hints_only() {
+        let mut t = T::new();
+        let (alice, ak) = t.identity();
+        let url: OnionUrl = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([3; 32])
+        )
+        .parse()
+        .unwrap();
+        t.s.relay_add(alice, &url, true, true).unwrap();
+        let s = share(&t.s, alice).unwrap();
+        let (pk, hints) = parse_contact(&s).unwrap();
+        assert_eq!((pk, hints), (ak.public_key(), vec![url.clone()]));
+
+        let clearnet = Nip19Profile::new(
+            ak.public_key(),
+            [RelayUrl::parse("wss://example.com").unwrap()],
+        )
+        .to_bech32()
+        .unwrap();
+        assert_eq!(
+            parse_contact(&clearnet).unwrap().1,
+            vec![],
+            "P-7: onion hints only"
+        );
+        let npub = ak.public_key().to_bech32().unwrap();
+        assert_eq!(parse_contact(&npub).unwrap().0, ak.public_key());
+        assert!(parse_contact("nope").is_err());
+
+        let list = relay_list(&t.s, alice).unwrap();
+        assert_eq!(values(&list, "r"), [["r", &url.to_string()]]);
+    }
+}

@@ -194,7 +194,7 @@ fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, E
 }
 
 /// NIP-10 marked `e` tag: `["e", <id>, <relay>, <marker>, ...]`.
-fn marked(event: &Event, marker: &str) -> Option<EventId> {
+pub(crate) fn marked(event: &Event, marker: &str) -> Option<EventId> {
     event.tags.iter().find_map(|t| match t.as_slice() {
         [e, id, _, m, ..] if e == "e" && m == marker => EventId::from_hex(id).ok(),
         _ => None,
