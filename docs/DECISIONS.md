@@ -8,7 +8,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 
 | Crate / tool | Version | Date pinned | Notes |
 |---|---|---|---|
-| Rust toolchain | 1.100.0 | 2026-11-21 | Newest stable (re-checked phase 3). Edition 2024, resolver 3. |
+| Rust toolchain | 1.100.0 | 2026-11-21 | Newest stable (re-checked phases 3 and 4). Edition 2024, resolver 3. |
 | `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `os-rng`, `nip44`, `nip49`, `nip59`. |
 | MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6. One newest `nostr` for the whole workspace; no older copy and no isolation module for MDK. If they cannot be combined, ask the owner. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
@@ -18,7 +18,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
-| `rusqlite` | 0.40.2 | 2026-11-21 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` (re-checked phase 3: still `>=0.36, <0.41`; arti-client 0.48.0 is the newest) and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
+| `rusqlite` | 0.40.2 | 2026-11-21 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` (re-checked phases 3 and 4: still `>=0.36, <0.41`; arti-client 0.48.0 is the newest) and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
 | `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
 | `tracing-subscriber` | 0.3.23 | 2026-11-18 | `default-features = false`; `fmt`, `std` in `ungov-relayd`. |
