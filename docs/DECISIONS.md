@@ -150,6 +150,10 @@ Each crate gets its row when first used.
 | 2 | Second connection, same isolation (tunnel reused) | 0.12–0.38 s | AMD Ryzen 5 5600, home broadband |
 | 2 | Request round trip (HTTP HEAD, first byte) | 0.10–0.51 s | AMD Ryzen 5 5600, home broadband |
 | 2 | Onion connection through a local tor daemon (SOCKS over Unix socket, tor already bootstrapped) | 1.74 s first key, 0.65 s second key | AMD Ryzen 5 5600, home broadband |
+| 2 | `scripts/tor-session.sh`: dev CLI post to the local relay's onion (warm Arti bootstrap + PoW 16 in a debug build + connect + OK) / read back (bootstrap + connect + REQ to EOSE) | 11.34 s / 9.53 s | AMD Ryzen 5 5600, home broadband |
+| 2 | DNS packets (ports 53, 853) during that session | 0 | AMD Ryzen 5 5600, home broadband |
+| 2 | `CUT=1`: networking off (confirmed `connectivity none`) for 30 s from the start of the post | Bootstrap waited, completed after the network returned, post accepted at 56.98 s; read back 9.63 s. 22 DNS packets, all from system services at the two moments the network came up (NetworkManager connectivity check `fedoraproject.org`, geoclue `api.beacondb.net`, the Claude Code session `api.anthropic.com`, a PTR for the host's own address); none from ungov. | AMD Ryzen 5 5600, home broadband |
+| 2 | Connect retry with the relay down (onion not published) | Retried at 2, 4, 8, 16, 32, 60, 60 s, then exited `Unreachable`; no other connection attempted | AMD Ryzen 5 5600, home broadband |
 
 Phase 1 notes: `cargo bench -p ungov-relay --bench store`, release build, synthetic events (random IDs, `created_at` uniform over one year, 1,000 authors, a third with a `p` or `e` tag; database 0.95 GB). Storage only: signature checks are not included. Random timestamps are pessimistic for inserts, since real traffic is mostly recent. `PRAGMA cache_size = -65536` (64 MiB) and cached statements on the insert path gave about +14% inserts; the rest is index page writes. The guide's 16.2 targets are for a Raspberry Pi 5 at 10M events and are measured in phase 9.
 
