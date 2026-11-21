@@ -8,7 +8,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 
 | Crate / tool | Version | Date pinned | Notes |
 |---|---|---|---|
-| Rust toolchain | 1.100.0 | 2026-11-17 | Newest stable. Edition 2024, resolver 3. |
+| Rust toolchain | 1.100.0 | 2026-11-21 | Newest stable (re-checked phase 3). Edition 2024, resolver 3. |
 | `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `os-rng`, `nip44`, `nip49`, `nip59`. |
 | MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6. One newest `nostr` for the whole workspace; no older copy and no isolation module for MDK. If they cannot be combined, ask the owner. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
@@ -18,7 +18,7 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
-| `rusqlite` | 0.40.2 | 2026-11-20 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
+| `rusqlite` | 0.40.2 | 2026-11-21 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` (re-checked phase 3: still `>=0.36, <0.41`; arti-client 0.48.0 is the newest) and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
 | `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
 | `tracing-subscriber` | 0.3.23 | 2026-11-18 | `default-features = false`; `fmt`, `std` in `ungov-relayd`. |
@@ -26,9 +26,9 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 | `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.1 | 2026-11-17 | |
 | `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
 | `zeroize` / `secrecy` | 1.9.2 / 0.10.3 | 2026-11-20 | Phase 2 refresh: zeroize 1.9.1 → 1.9.2 |
-| `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.1 | 2026-11-17 | |
+| `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.2 | 2026-11-21 | Phase 3 refresh: toml 1.2.1 → 1.2.2 |
 | `thiserror` / `tracing` | 2.0.21 / 0.1.44 | 2026-11-17 | |
-| `clap` | 4.6.8 | 2026-11-20 | Phase 2 refresh: 4.6.7 → 4.6.8 |
+| `clap` | 4.6.9 | 2026-11-21 | Phase 3 refresh: 4.6.8 → 4.6.9 |
 | `async-trait` | 0.1.92 | 2026-11-17 | For the `Transport` trait (section 8.1). |
 | `gpui` | 0.2.2 | 2026-11-17 | VERIFY in phase 5. |
 | `proptest` / `criterion` | 1.12.0 / 0.8.2 | 2026-11-17 | `criterion` with `default-features = false` + `cargo_bench_support` (no rayon/plotters). |
@@ -122,7 +122,7 @@ media specs are vendored at the start of the phase that needs them.
 | `futures-util` 0.3.34 | `split`/`SinkExt`/`StreamExt` for the WebSocket stream. Already a dependency of `tokio-tungstenite`. | No |
 | `serde` / `serde_json` (`raw_value`) / `toml` | Config, the exact event-shape check and NIP-11 (section 5). `toml` is a relay test dependency until `ungov-relayd` reads the file. | No |
 | `tracing` 0.1.44 | Aggregate warnings only (guide 9.7, R-10). | No |
-| `clap` 4.6.8 (`derive`) | Command lines of `ungov-relayd`, `relayctl`, `ungov-cli` (section 5). In `ungov-cli` it is only pulled in by `dev` for now. | No |
+| `clap` 4.6.9 (`derive`) | Command lines of `ungov-relayd`, `relayctl`, `ungov-cli` (section 5). In `ungov-cli` it is only pulled in by `dev` for now. | No |
 | `tracing-subscriber` 0.3.23 (`fmt`) | Prints the relay daemon's aggregate log lines to stderr. No `env-filter` (avoids the regex stack); level fixed at INFO. | No |
 | `ungov-cli` `dev` dependencies (`nostr`, `tokio`, `tokio-tungstenite`, `futures-util`, `serde_json`, `ungov-proto`) | Phase 1 task 5: talk to a relay socket directly. All optional behind `dev`; the boundary check (normal edges, default features) stays clean. | Unix socket only, `dev` builds only |
 | `criterion` 0.8.2 | Relay storage benchmark at 1M events (dev only). | No |

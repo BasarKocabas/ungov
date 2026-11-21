@@ -36,3 +36,7 @@
 - Relay deployment (task 3): `deploy/` (torrc fragment, systemd unit, sysusers/tmpfiles entries, SELinux module, `check-local.sh`) and `docs/OPERATOR.md`; public socket 0660 in a setgid `toranon` directory, admin socket in its own 0700 directory, relay in its own SELinux domain. Verified live on Fedora 44 behind the system tor.
 - CLI over Tor (task 4): `ungov-cli dev post/query --relay ws://….onion` through embedded Arti, retrying with backoff; `scripts/tor-session.sh` posts and reads back over the onion while capturing DNS. Non-dev builds still have no network path.
 - Phase close: `ArtiTransport::new` refuses relative or empty state/cache directories; an unused `cargo deny` advisory ignore removed. All phase 2 acceptance items met (evidence in DECISIONS.md).
+
+### Phase 3 — Client daemon and social basics
+
+- Dependency pins refreshed: `clap` 4.6.9, `toml` 1.2.2; everything else, including Rust 1.100.0, is already the newest. `rusqlite` stays at 0.40.2 (Arti 0.48 still needs `<0.41`).
