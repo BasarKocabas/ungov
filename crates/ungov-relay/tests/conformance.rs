@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use nostr::event::{
-    Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, SignEvent, Tag,
+    Event, EventBuilder, EventId, FinalizeEvent, FinalizeUnsignedEvent, Kind, SignEvent, Tag,
 };
 use nostr::key::Keys;
 use nostr::nips::nip01::Coordinate;
@@ -613,4 +613,117 @@ async fn retention_purge() {
     let left = c.req("a", vec![json!({"kinds": [1, 1059]})]).await.unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].kind, Kind::from_u16(1));
+}
+
+/// NIP-77: run a client-side negentropy session to completion. `Err(reason)` on NEG-ERR.
+async fn reconcile(
+    c: &mut Client,
+    filter: Value,
+    local: &[&Event],
+) -> Result<(Vec<EventId>, Vec<EventId>), String> {
+    use negentropy::{Id, Negentropy, NegentropyStorageVector};
+    let mut storage = NegentropyStorageVector::new();
+    for e in local {
+        storage
+            .insert(e.created_at.as_secs(), Id::from_byte_array(e.id.to_bytes()))
+            .unwrap();
+    }
+    storage.seal().unwrap();
+    let mut neg = Negentropy::owned(storage, 0).unwrap();
+    let hex = |b: &[u8]| ungov_relay::message::hex(b);
+    c.send(json!([
+        "NEG-OPEN",
+        "n",
+        filter,
+        hex(&neg.initiate().unwrap())
+    ]))
+    .await;
+    let (mut have, mut need) = (Vec::new(), Vec::new());
+    loop {
+        let m = c.recv().await;
+        match m[0].as_str().unwrap() {
+            "NEG-MSG" => {
+                let msg = ungov_relay::message::unhex(m[2].as_str().unwrap()).unwrap();
+                match neg.reconcile_with_ids(&msg, &mut have, &mut need).unwrap() {
+                    Some(next) => c.send(json!(["NEG-MSG", "n", hex(&next)])).await,
+                    None => break,
+                }
+            }
+            "NEG-ERR" => return Err(m[2].as_str().unwrap().to_string()),
+            other => panic!("unexpected {other}: {m}"),
+        }
+    }
+    c.send(json!(["NEG-CLOSE", "n"])).await;
+    let ids = |v: Vec<Id>| -> Vec<EventId> {
+        let mut v: Vec<_> = v
+            .into_iter()
+            .map(|i| EventId::from_byte_array(i.to_bytes()))
+            .collect();
+        v.sort();
+        v
+    };
+    Ok((ids(have), ids(need)))
+}
+
+#[tokio::test]
+async fn negentropy_finds_what_each_side_lacks() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let shared = note(&k, 1, "both", vec![]);
+    let relay_only = note(&k, 1, "relay", vec![]);
+    let client_only = note(&k, 1, "client", vec![]);
+    let other_kind = note(&k, 7, "+", vec![]);
+    for e in [&shared, &relay_only, &other_kind] {
+        assert!(c.publish(e).await.0);
+    }
+    let (have, need) = reconcile(&mut c, json!({"kinds": [1]}), &[&shared, &client_only])
+        .await
+        .unwrap();
+    assert_eq!(have, vec![client_only.id]);
+    assert_eq!(need, vec![relay_only.id]);
+
+    // Same sub id again after close, and the connection still serves REQ.
+    let (have, need) = reconcile(&mut c, json!({"kinds": [1]}), &[&shared, &relay_only])
+        .await
+        .unwrap();
+    assert!(have.is_empty() && need.is_empty());
+    assert_eq!(
+        c.req("r", vec![json!({"kinds": [7]})]).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn negentropy_limits_and_errors() {
+    let h = Harness::new(|cfg| cfg.limits.max_negentropy_records = 2);
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    for i in 0..3 {
+        assert!(c.publish(&note(&k, 1, &format!("n{i}"), vec![])).await.0);
+    }
+    let err = reconcile(&mut c, json!({"kinds": [1]}), &[])
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("blocked:"), "{err}");
+    // Within the cap through the filter's own limit.
+    assert!(
+        reconcile(&mut c, json!({"kinds": [1], "limit": 2}), &[])
+            .await
+            .is_ok()
+    );
+
+    c.send(json!(["NEG-MSG", "nope", "61"])).await;
+    let m = c.recv().await;
+    assert_eq!(
+        (m[0].as_str(), m[1].as_str()),
+        (Some("NEG-ERR"), Some("nope"))
+    );
+    assert!(m[2].as_str().unwrap().starts_with("closed:"));
+    c.send(json!(["NEG-OPEN", "x", {"kinds": [1]}, "zz"])).await;
+    let m = c.recv().await;
+    assert_eq!(m[0], "NEG-ERR");
+    c.send(json!(["NEG-OPEN", "x", {"kinds": [1]}, "ff"])).await; // not protocol V1
+    let m = c.recv().await;
+    assert_eq!(m[0], "NEG-ERR", "{m}");
 }

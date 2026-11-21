@@ -18,6 +18,17 @@ pub enum ClientMessage<'a> {
     },
     Close(String),
     Count(String),
+    /// NIP-77: `msg` is the decoded negentropy message.
+    NegOpen {
+        sub: String,
+        filter: Box<Filter>,
+        msg: Vec<u8>,
+    },
+    NegMsg {
+        sub: String,
+        msg: Vec<u8>,
+    },
+    NegClose(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +37,29 @@ pub enum ParseError {
     Notice(String),
     /// Reply `["CLOSED", sub, reason]`.
     Closed { sub: String, reason: String },
+    /// Reply `["NEG-ERR", sub, reason]`.
+    NegErr { sub: String, reason: String },
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(DIGITS[usize::from(b >> 4)] as char);
+        s.push(DIGITS[usize::from(b & 0xf)] as char);
+    }
+    s
+}
+
+/// Lowercase or uppercase hex to bytes.
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Exactly the seven NIP-01 fields, each once (guide 9.3 step 2). `nostr`'s own
@@ -94,6 +128,27 @@ pub fn parse(text: &str, max_bytes: usize) -> Result<ClientMessage<'_>, ParseErr
             Ok(ClientMessage::Req { sub, filters })
         }
         ("CLOSE", 2) => Ok(ClientMessage::Close(string(1)?)),
+        ("NEG-OPEN", 4) | ("NEG-MSG", 3) => {
+            let sub = string(1)?;
+            let neg_err = |reason: String| ParseError::NegErr {
+                sub: sub.clone(),
+                reason,
+            };
+            let hex: String = serde_json::from_str(parts[parts.len() - 1].get())
+                .map_err(|_| neg_err("invalid: message must be a hex string".into()))?;
+            let msg = unhex(&hex).ok_or_else(|| neg_err("invalid: message is not hex".into()))?;
+            if kind == "NEG-MSG" {
+                return Ok(ClientMessage::NegMsg { sub, msg });
+            }
+            let filter: Filter = serde_json::from_str(parts[2].get())
+                .map_err(|e| neg_err(format!("invalid: filter: {e}")))?;
+            Ok(ClientMessage::NegOpen {
+                sub,
+                filter: Box::new(filter),
+                msg,
+            })
+        }
+        ("NEG-CLOSE", 2) => Ok(ClientMessage::NegClose(string(1)?)),
         ("COUNT", n) if n >= 2 => Ok(ClientMessage::Count(string(1)?)),
         _ => Err(notice(format!("invalid: unsupported message {kind}"))),
     }
@@ -142,6 +197,21 @@ mod tests {
             }
         );
         assert!(matches!(parse(r#"["CLOSE","s"]"#, 100), Ok(ClientMessage::Close(s)) if s == "s"));
+        assert!(matches!(
+            parse(r#"["NEG-OPEN","n",{"kinds":[1]},"61ff"]"#, 100),
+            Ok(ClientMessage::NegOpen { sub, msg, .. }) if sub == "n" && msg == [0x61, 0xff]
+        ));
+        assert!(matches!(
+            parse(r#"["NEG-MSG","n","6"]"#, 100),
+            Err(ParseError::NegErr { sub, .. }) if sub == "n"
+        ));
+        assert!(matches!(
+            parse(r#"["NEG-OPEN","n",{"kinds":"x"},"61"]"#, 100),
+            Err(ParseError::NegErr { .. })
+        ));
+        assert!(
+            matches!(parse(r#"["NEG-CLOSE","n"]"#, 100), Ok(ClientMessage::NegClose(s)) if s == "n")
+        );
     }
 
     fn parse_reason(filter: &str) -> String {

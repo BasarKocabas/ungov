@@ -227,7 +227,7 @@ pub fn query(conn: &Connection, filters: &[Filter], now: Timestamp) -> Result<Ve
     let mut out: Vec<(i64, [u8; 32], String)> = Vec::new();
     let mut seen = BTreeSet::new();
     for filter in filters {
-        let Some((sql, args)) = filter_sql(filter, now) else {
+        let Some((sql, args)) = filter_sql(filter, now, "created_at, id, raw") else {
             continue;
         };
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -256,6 +256,39 @@ pub fn query(conn: &Connection, filters: &[Filter], now: Timestamp) -> Result<Ve
         .collect()
 }
 
+/// `(created_at, id)`: one negentropy item.
+pub type IdItem = (u64, [u8; 32]);
+
+/// `(created_at, id)` of every stored event matching `filter`, for NIP-77. `None` if more than
+/// `cap` match (the filter's own `limit` still applies).
+pub fn query_ids(
+    conn: &Connection,
+    filter: &Filter,
+    now: Timestamp,
+    cap: usize,
+) -> Result<Option<Vec<IdItem>>, DbError> {
+    let mut filter = filter.clone();
+    filter.limit = Some(
+        filter
+            .limit
+            .unwrap_or(usize::MAX)
+            .min(cap.saturating_add(1)),
+    );
+    let Some((sql, args)) = filter_sql(&filter, now, "created_at, id") else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (at, id) = row?;
+        out.push((at, id.try_into().map_err(|_| DbError::InvalidQuery)?));
+    }
+    Ok((out.len() <= cap).then_some(out))
+}
+
 enum Arg {
     Int(i64),
     Blob(Vec<u8>),
@@ -275,13 +308,12 @@ impl rusqlite::ToSql for Arg {
 /// Build the SQL for one filter, or `None` if it can match nothing.
 /// Empty `ids`/`authors`/`kinds` sets mean "no constraint" and an empty tag set
 /// means "match nothing", the same as `nostr::Filter::match_event`.
-fn filter_sql(filter: &Filter, now: Timestamp) -> Option<(String, Vec<Arg>)> {
+fn filter_sql(filter: &Filter, now: Timestamp, columns: &str) -> Option<(String, Vec<Arg>)> {
     if filter.limit == Some(0) || filter.generic_tags.values().any(BTreeSet::is_empty) {
         return None;
     }
-    let mut sql = String::from(
-        "SELECT created_at, id, raw FROM event WHERE (expires_at IS NULL OR expires_at > ?)",
-    );
+    let mut sql =
+        format!("SELECT {columns} FROM event WHERE (expires_at IS NULL OR expires_at > ?)");
     let mut args = vec![Arg::Int(now.as_secs() as i64)];
     let mut in_list = |sql: &mut String, col: &str, vals: Vec<Arg>| {
         sql.push_str(&format!(

@@ -41,3 +41,4 @@
 
 - Dependency pins refreshed: `clap` 4.6.9, `toml` 1.2.2; everything else, including Rust 1.100.0, is already the newest. `rusqlite` stays at 0.40.2 (Arti 0.48 still needs `<0.41`).
 - Vault, client store and ingest (task 1): `ungov-core` starts locked; Argon2id (tuned to about 1 s, never below 64 MiB / 3 passes) wraps a random data key with XChaCha20-Poly1305; `main.db` is SQLCipher keyed by an HKDF sub-key; identities with NIP-49 export; one ingest function (size, kind allowlist, dedupe with `seen_on`, ID and signature check, future-timestamp check, NIP-01/NIP-09 semantics, profile, thread and count tables). A byte search of the files finds no note text or secret key.
+- Relay NIP-77 (task 2): `NEG-OPEN`/`NEG-MSG`/`NEG-CLOSE` over the same filter query path, capped by `limits.max_negentropy_records` (`NEG-ERR blocked:`); NIP-11 lists 77.

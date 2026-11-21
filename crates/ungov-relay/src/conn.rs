@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use nostr::event::Event;
 use nostr::filter::{Filter, MatchEventOptions};
 use serde_json::json;
@@ -146,7 +147,7 @@ pub fn nip11(cfg: &Config) -> serde_json::Value {
     json!({
         "name": cfg.info.name,
         "description": cfg.info.description,
-        "supported_nips": [1, 9, 11, 13, 40],
+        "supported_nips": [1, 9, 11, 13, 40, 77],
         "version": env!("CARGO_PKG_VERSION"),
         "limitation": {
             "max_message_length": cfg.limits.max_message_bytes,
@@ -172,6 +173,10 @@ fn closed(sub: &str, reason: &str) -> Message {
     text(json!(["CLOSED", sub, reason]))
 }
 
+fn neg_err(sub: &str, reason: &str) -> Message {
+    text(json!(["NEG-ERR", sub, reason]))
+}
+
 fn notice(msg: &str) -> Message {
     text(json!(["NOTICE", msg]))
 }
@@ -184,6 +189,8 @@ struct Session {
     relay: Arc<Relay>,
     out: mpsc::Sender<Message>,
     subs: HashMap<String, Vec<Filter>>,
+    /// Open NIP-77 sessions; they count against `max_subscriptions` with `subs`.
+    negs: HashMap<String, Negentropy<'static, NegentropyStorageVector>>,
     limits: ConnLimits,
     /// Times the outbound queue overflowed; the second one closes the connection.
     overflows: u8,
@@ -212,6 +219,7 @@ where
         relay: relay.clone(),
         out,
         subs: HashMap::new(),
+        negs: HashMap::new(),
         limits: ConnLimits::new(&cfg),
         overflows: 0,
     };
@@ -254,6 +262,7 @@ impl Session {
         match message::parse(text, cfg.limits.max_message_bytes) {
             Err(ParseError::Notice(m)) => self.send(notice(&m)).await,
             Err(ParseError::Closed { sub, reason }) => self.send(closed(&sub, &reason)).await,
+            Err(ParseError::NegErr { sub, reason }) => self.send(neg_err(&sub, &reason)).await,
             Ok(ClientMessage::Event { raw, event }) => {
                 let r = self.relay.handle_event(raw, *event, &mut self.limits).await;
                 self.send(text_ok(&r.id.to_hex(), r.accepted, &r.message))
@@ -264,6 +273,20 @@ impl Session {
                 self.subs.remove(&sub);
                 true
             }
+            Ok(ClientMessage::NegOpen { sub, filter, msg }) => {
+                self.neg_open(&cfg, sub, *filter, &msg).await
+            }
+            Ok(ClientMessage::NegMsg { sub, msg }) => {
+                let reply = match self.negs.get_mut(&sub) {
+                    None => Err("closed: no such negentropy session".to_string()),
+                    Some(neg) => neg.reconcile(&msg).map_err(|e| format!("invalid: {e}")),
+                };
+                self.neg_reply(&sub, reply).await
+            }
+            Ok(ClientMessage::NegClose(sub)) => {
+                self.negs.remove(&sub);
+                true
+            }
             Ok(ClientMessage::Count(sub)) => {
                 self.send(closed(&sub, "invalid: COUNT is not supported"))
                     .await
@@ -271,12 +294,12 @@ impl Session {
         }
     }
 
-    async fn req(&mut self, cfg: &Config, sub: String, filters: Vec<Filter>) -> bool {
-        self.relay.stats.reqs.fetch_add(1, Ordering::Relaxed);
+    /// Why a new `REQ` or `NEG-OPEN` under `sub` must be refused, if it must.
+    fn refuse(&mut self, cfg: &Config, sub: &str, filters: &[Filter]) -> Option<String> {
         let unscoped = |f: &Filter| {
             f.ids.is_none() && f.authors.is_none() && f.kinds.is_none() && f.generic_tags.is_empty()
         };
-        let reason = if sub.is_empty() || sub.chars().count() > cfg.limits.max_subid_length {
+        if sub.is_empty() || sub.chars().count() > cfg.limits.max_subid_length {
             Some("invalid: bad subscription id length".to_string())
         } else if filters.is_empty() {
             Some("invalid: no filters".into())
@@ -285,7 +308,10 @@ impl Session {
                 "invalid: at most {} filters",
                 cfg.limits.max_filters
             ))
-        } else if !self.subs.contains_key(&sub) && self.subs.len() >= cfg.limits.max_subscriptions {
+        } else if !self.subs.contains_key(sub)
+            && !self.negs.contains_key(sub)
+            && self.subs.len() + self.negs.len() >= cfg.limits.max_subscriptions
+        {
             Some(format!(
                 "rate-limited: at most {} subscriptions",
                 cfg.limits.max_subscriptions
@@ -301,8 +327,12 @@ impl Session {
             Some("restricted: filter needs ids, authors, kinds or a tag".into())
         } else {
             None
-        };
-        if let Some(reason) = reason {
+        }
+    }
+
+    async fn req(&mut self, cfg: &Config, sub: String, filters: Vec<Filter>) -> bool {
+        self.relay.stats.reqs.fetch_add(1, Ordering::Relaxed);
+        if let Some(reason) = self.refuse(cfg, &sub, &filters) {
             return self.send(closed(&sub, &reason)).await;
         }
         // Register first so nothing accepted during the query is missed (it may arrive twice).
@@ -321,6 +351,60 @@ impl Session {
             }
         }
         self.send(text(json!(["EOSE", sub]))).await
+    }
+
+    /// NIP-77 over the same query path as `REQ`, capped at `max_negentropy_records`.
+    async fn neg_open(&mut self, cfg: &Config, sub: String, filter: Filter, msg: &[u8]) -> bool {
+        self.relay.stats.reqs.fetch_add(1, Ordering::Relaxed);
+        self.negs.remove(&sub); // a NEG-OPEN on an open sub replaces it (NIP-77)
+        if let Some(reason) = self.refuse(cfg, &sub, std::slice::from_ref(&filter)) {
+            return self.send(neg_err(&sub, &reason)).await;
+        }
+        let items = match self.relay.query_ids(filter).await {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                let reason = format!(
+                    "blocked: more than {} matching events",
+                    cfg.limits.max_negentropy_records
+                );
+                return self.send(neg_err(&sub, &reason)).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "negentropy query failed");
+                return self.send(neg_err(&sub, "error: query failed")).await;
+            }
+        };
+        let mut storage = NegentropyStorageVector::with_capacity(items.len());
+        for (at, id) in items {
+            storage
+                .insert(at, Id::from_byte_array(id))
+                .expect("storage not sealed yet");
+        }
+        storage.seal().expect("sealed once");
+        // Hex doubles the size; keep the frame inside `max_message_bytes` with room for the envelope.
+        let frame = (cfg.limits.max_message_bytes / 2)
+            .saturating_sub(1024)
+            .max(4096) as u64;
+        let mut neg = Negentropy::owned(storage, frame).expect("frame limit is at least 4096");
+        let reply = neg.reconcile(msg).map_err(|e| format!("invalid: {e}"));
+        if reply.is_ok() {
+            self.negs.insert(sub.clone(), neg);
+        }
+        self.neg_reply(&sub, reply).await
+    }
+
+    async fn neg_reply(&mut self, sub: &str, reply: Result<Vec<u8>, String>) -> bool {
+        match reply {
+            Ok(bytes) => {
+                self.send(text(json!(["NEG-MSG", sub, message::hex(&bytes)])))
+                    .await
+            }
+            Err(reason) => {
+                // After NEG-ERR the session is closed (NIP-77).
+                self.negs.remove(sub);
+                self.send(neg_err(sub, &reason)).await
+            }
+        }
     }
 
     /// Push a newly accepted event to matching subscriptions without waiting.

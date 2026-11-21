@@ -20,6 +20,7 @@ max_limit = 500
 created_at_future_secs = 900
 max_connections = 2000
 idle_timeout_secs = 600
+max_negentropy_records = 100000
 
 [limits.kind.445]
 max_event_bytes = 262144

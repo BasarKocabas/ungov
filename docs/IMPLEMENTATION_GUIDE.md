@@ -499,6 +499,7 @@ All configurable in `relay.toml` and advertised through NIP-11 where the spec ha
 | `max_filters` per `REQ` | 10 |
 | `default_limit` / `max_limit` | 100 / 500 |
 | `created_at_future_secs` | 900 |
+| `max_negentropy_records` per NIP-77 session | 100000 |
 | `min_pow` | 16 bits; kind 1059: 20 bits |
 | Events per connection | 30 per minute, burst 10 |
 | `REQ` per connection | 60 per minute |
@@ -1124,6 +1125,7 @@ max_limit = 500
 created_at_future_secs = 900
 max_connections = 2000
 idle_timeout_secs = 600
+max_negentropy_records = 100000
 
 [limits.kind.445]
 max_event_bytes = 262144

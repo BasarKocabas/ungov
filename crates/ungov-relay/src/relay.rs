@@ -322,6 +322,16 @@ impl Relay {
     }
 
     /// The acceptance pipeline of guide 9.3. `raw` is the event object as received.
+    /// `(created_at, id)` of events matching `filter` for NIP-77, or `None` over the cap.
+    pub async fn query_ids(
+        self: &Arc<Self>,
+        filter: Filter,
+    ) -> Result<Option<Vec<store::IdItem>>, RelayError> {
+        let cap = self.config().limits.max_negentropy_records;
+        self.read(move |c| store::query_ids(c, &filter, Timestamp::now(), cap))
+            .await
+    }
+
     pub async fn handle_event(
         self: &Arc<Self>,
         text: &str,
