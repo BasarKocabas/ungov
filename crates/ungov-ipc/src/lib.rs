@@ -173,6 +173,80 @@ pub struct RelayAdd {
     pub write: bool,
 }
 
+/// `relay.remove`, `feed.relay` (with paging).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayRef {
+    pub identity: i64,
+    pub url: String,
+}
+
+/// `profile.get`: `npub`, hex or `nprofile`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyRef {
+    pub pubkey: String,
+}
+
+/// `profile.set`: kind 0 with only these two fields.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSet {
+    pub identity: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub about: Option<String>,
+}
+
+/// `follow.add|remove`, `mute.add|remove`: `npub`, hex or `nprofile`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contact {
+    pub identity: i64,
+    pub contact: String,
+}
+
+/// `feed.page`, and `feed.relay` with `url`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedPage {
+    pub identity: i64,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `thread.get`, `event.delete`: an event ID as hex or `note1…`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventRef {
+    pub identity: i64,
+    pub id: String,
+}
+
+/// `note.publish`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotePublish {
+    pub identity: i64,
+    pub content: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
+
+/// `reaction.set`: like or unlike.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactionSet {
+    pub identity: i64,
+    pub target: String,
+    pub like: bool,
+}
+
 // ---- results ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +298,76 @@ pub struct RelayInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exported {
     pub ncryptsec: String,
+}
+
+/// Who wrote something. Names are not unique: always show the fingerprint with them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Author {
+    pub npub: String,
+    pub name: Option<String>,
+    pub fingerprint: String,
+}
+
+/// `profile.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub author: Author,
+    pub about: Option<String>,
+}
+
+/// One note with its counts. `*_followed` counts the identity's follows and itself;
+/// `*_total_unverified` counts every author meeting the local PoW minimum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    pub author: Author,
+    pub created_at: u64,
+    pub content: String,
+    pub reply_to: Option<String>,
+    pub root: Option<String>,
+    pub likes_followed: u32,
+    pub likes_total_unverified: u32,
+    pub replies_followed: u32,
+    pub replies_total_unverified: u32,
+    pub liked_by_me: bool,
+    /// `content` was cut (notes over 16 KiB).
+    pub truncated: bool,
+}
+
+/// `feed.page`, `feed.relay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page {
+    pub notes: Vec<Note>,
+    /// Opaque; pass as `cursor` for the next page. `None` at the end.
+    pub next: Option<String>,
+}
+
+/// `thread.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadView {
+    pub root: String,
+    pub notes: Vec<Note>,
+    /// Later replies were left out to keep the response small.
+    pub more: bool,
+}
+
+/// `identity.share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shared {
+    pub nprofile: String,
+}
+
+/// `follow.add`: the key, and relay hints from an `nprofile` as candidates to add by hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Followed {
+    pub npub: String,
+    pub hints: Vec<String>,
+}
+
+/// `note.publish`, `reaction.set`, `event.delete`, `profile.set`: the new event, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Published {
+    pub id: Option<String>,
 }
 
 // ---- client ----
@@ -322,6 +466,31 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    fn author() -> Author {
+        Author {
+            npub: "npub1".into(),
+            name: Some("n".into()),
+            fingerprint: "abcd ef01".into(),
+        }
+    }
+
+    fn note() -> Note {
+        Note {
+            id: "i".into(),
+            author: author(),
+            created_at: 1,
+            content: "c".into(),
+            reply_to: Some("p".into()),
+            root: Some("r".into()),
+            likes_followed: 1,
+            likes_total_unverified: 1,
+            replies_followed: 1,
+            replies_total_unverified: 1,
+            liked_by_me: true,
+            truncated: false,
+        }
+    }
+
     /// Phase 3 acceptance: no response type contains a secret-key field.
     #[test]
     fn no_result_type_has_a_secret_field() {
@@ -347,6 +516,29 @@ mod tests {
                 ncryptsec: "ncryptsec1".into()
             }),
             json!(RpcError::new(1, "m")),
+            json!(ProfileInfo {
+                author: author(),
+                about: Some("a".into())
+            }),
+            json!(Page {
+                notes: vec![note()],
+                next: Some("c".into())
+            }),
+            json!(ThreadView {
+                root: "r".into(),
+                notes: vec![note()],
+                more: false
+            }),
+            json!(Shared {
+                nprofile: "nprofile1".into()
+            }),
+            json!(Followed {
+                npub: "npub1".into(),
+                hints: vec!["ws://x.onion".into()]
+            }),
+            json!(Published {
+                id: Some("i".into())
+            }),
         ];
         fn keys(v: &Value, out: &mut Vec<String>) {
             match v {

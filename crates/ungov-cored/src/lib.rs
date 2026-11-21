@@ -6,8 +6,9 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use nostr::event::EventId;
+use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
@@ -18,12 +19,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tokio::task::block_in_place;
+use ungov_core::social;
 use ungov_core::sync::EngineConfig;
+use ungov_core::sync::outbox::Pending;
 use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error};
 use ungov_ipc::{
-    ChangePassphrase, IdentityCreate, IdentityExport, IdentityInfo, IdentityRef, MAX_LINE, Network,
-    PassParams, RelayAdd, RelayInfo, Request, RpcError, Status, VaultState, code,
+    Author, ChangePassphrase, Contact, EventRef, FeedPage, Followed, IdentityCreate,
+    IdentityExport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note, NotePublish, Page,
+    PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd, RelayInfo, RelayRef,
+    Request, RpcError, Shared, Status, ThreadView, VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -44,6 +49,7 @@ pub struct Options {
     /// Called on every unlock; the transport is dropped again on lock.
     pub make_transport: MakeTransport,
     pub engine: EngineConfig,
+    pub policy: ungov_core::Policy,
 }
 
 pub struct Daemon {
@@ -69,6 +75,25 @@ pub struct Config {
     pub bridges: Vec<String>,
     #[serde(default)]
     pub transports: Vec<PtConfig>,
+    /// NIP-13 bits mined on every event: 16 (default, the local minimum) to 24.
+    #[serde(default)]
+    pub pow_bits: Option<u8>,
+}
+
+impl Config {
+    pub fn policy(&self) -> Result<ungov_core::Policy, String> {
+        let min = ungov_core::ingest::LOCAL_MIN_POW;
+        let pow_bits = self.pow_bits.unwrap_or(min);
+        // Below the local minimum our events would not count for others; above 24, mining one
+        // event takes minutes.
+        if !(min..=24).contains(&pow_bits) {
+            return Err(format!("pow_bits must be between {min} and 24"));
+        }
+        Ok(ungov_core::Policy {
+            preset: self.preset.into(),
+            pow_bits,
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
@@ -109,12 +134,6 @@ pub fn disable_core_dumps() -> std::io::Result<()> {
     Ok(())
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn err(code: i64, message: &str) -> RpcError {
     RpcError::new(code, message)
 }
@@ -127,9 +146,12 @@ fn rpc(e: Error) -> RpcError {
         Error::NoVault => err(code::NO_VAULT, "no vault yet"),
         Error::VaultExists => err(code::VAULT_EXISTS, "a vault already exists"),
         Error::NoSuchIdentity => err(code::INVALID, "no such identity"),
-        Error::LinksIdentities | Error::OrphanDatabase | Error::BadVault(_) => {
-            RpcError::new(code::INVALID, e.to_string())
-        }
+        Error::LinksIdentities
+        | Error::OrphanDatabase
+        | Error::BadVault(_)
+        | Error::NoSuchEvent
+        | Error::NotYours
+        | Error::Invalid(_) => RpcError::new(code::INVALID, e.to_string()),
         e => {
             tracing::warn!(error = %e, "request failed");
             err(code::INTERNAL, "internal error")
@@ -148,7 +170,8 @@ fn json<T: serde::Serialize>(v: T) -> Result<Value, RpcError> {
 
 impl Daemon {
     pub fn new(opts: Options) -> Result<Arc<Self>, Error> {
-        let core = Core::new(&opts.data_dir)?;
+        let mut core = Core::new(&opts.data_dir)?;
+        core.set_policy(opts.policy);
         Ok(Arc::new(Self {
             opts,
             state: Mutex::new(State {
@@ -234,10 +257,18 @@ impl Daemon {
         } else {
             self.call(req.method, req.params).await
         };
-        ungov_ipc::response_line(Some(req.id), result)
+        let line = ungov_ipc::response_line(Some(req.id), result);
+        if line.len() > MAX_LINE {
+            let e = err(code::INTERNAL, "response too large");
+            return ungov_ipc::response_line::<()>(Some(req.id), Err(e));
+        }
+        line
     }
 
     async fn call(&self, method: &str, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        if let Some(r) = self.call_unlocked(method, p).await {
+            return r;
+        }
         let mut s = self.state.lock().await;
         let s = &mut *s;
         match method {
@@ -313,12 +344,7 @@ impl Daemon {
                         "label too long or has control characters",
                     ));
                 }
-                let mut store = s.core.store().map_err(rpc)?;
-                let id = store
-                    .identity_create(p.label.as_deref(), now())
-                    .map_err(rpc)?;
-                // shortcut: a running engine picks up new identities only at the next unlock;
-                // task 4 adds a refresh.
+                let id = s.core.identity_create(p.label.as_deref()).map_err(rpc)?;
                 json(info(id))
             }
             "identity.export" => {
@@ -346,22 +372,204 @@ impl Daemon {
             "relay.add" => {
                 let p: RelayAdd = params(p)?;
                 // Parsed, never fetched: only onion relays exist for us (INV-1).
-                let url: OnionUrl = p
-                    .url
-                    .parse()
-                    .map_err(|_| err(code::INVALID, "not an onion relay URL"))?;
-                if !p.read && !p.write {
-                    return Err(err(code::INVALID, "a relay must be read or write"));
-                }
-                let mut store = s.core.store().map_err(rpc)?;
-                known_identity(&store, p.identity)?;
-                store
+                let url = onion(&p.url)?;
+                s.core
                     .relay_add(p.identity, &url, p.read, p.write)
                     .map_err(rpc)?;
                 json(())
             }
+            "relay.remove" => {
+                let p: RelayRef = params(p)?;
+                let url = onion(&p.url)?;
+                json(s.core.relay_remove(p.identity, &url).map_err(rpc)?)
+            }
+            "identity.share" => {
+                let p: IdentityRef = params(p)?;
+                let nprofile = s.core.share(p.identity).map_err(rpc)?;
+                json(Shared { nprofile })
+            }
+            "profile.get" => {
+                let p: KeyRef = params(p)?;
+                let (pk, _) = social::parse_contact(&p.pubkey).map_err(rpc)?;
+                let prof = s.core.profile(&pk).map_err(rpc)?;
+                json(ProfileInfo {
+                    author: author(&prof.author),
+                    about: prof.about,
+                })
+            }
+            "follow.list" | "mute.list" => {
+                let p: IdentityRef = params(p)?;
+                let store = s.core.store().map_err(rpc)?;
+                known_identity(&store, p.identity)?;
+                let keys = if method == "follow.list" {
+                    store.follows(p.identity)
+                } else {
+                    store.mutes(p.identity)
+                }
+                .map_err(rpc)?;
+                let authors = keys
+                    .iter()
+                    .map(|k| social::author(&store, k).map(|a| author(&a)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(rpc)?;
+                json(authors)
+            }
+            "follow.add" => {
+                let p: Contact = params(p)?;
+                let (pk, hints) = s.core.follow_add(p.identity, &p.contact).map_err(rpc)?;
+                json(Followed {
+                    npub: npub(&pk),
+                    hints: hints.iter().map(ToString::to_string).collect(),
+                })
+            }
+            "follow.remove" => {
+                let p: Contact = params(p)?;
+                s.core.follow_remove(p.identity, &p.contact).map_err(rpc)?;
+                json(())
+            }
+            "mute.add" | "mute.remove" => {
+                let p: Contact = params(p)?;
+                let (pk, _) = social::parse_contact(&p.contact).map_err(rpc)?;
+                let mut store = s.core.store().map_err(rpc)?;
+                known_identity(&store, p.identity)?;
+                if method == "mute.add" {
+                    store.mute_add(p.identity, &pk)
+                } else {
+                    store.mute_remove(p.identity, &pk)
+                }
+                .map_err(rpc)?;
+                json(())
+            }
+            "feed.page" => {
+                let p: FeedPage = params(p)?;
+                if p.url.is_some() {
+                    return Err(err(code::INVALID_PARAMS, "invalid params"));
+                }
+                let limit = p.limit.unwrap_or(50) as usize;
+                let page = s
+                    .core
+                    .home(p.identity, p.cursor.as_deref(), limit)
+                    .map_err(rpc)?;
+                json(page_of(&page))
+            }
             _ => Err(err(code::METHOD_NOT_FOUND, "method not found")),
         }
+    }
+
+    /// Methods that mine or read from relays: the state lock is held only for the quick
+    /// steps, so `vault.lock` and other requests never wait for PoW or a slow relay. If the
+    /// vault is locked in between, the next step fails with `LOCKED` (and lock has already
+    /// stopped the read).
+    async fn call_unlocked(
+        &self,
+        method: &str,
+        p: Option<&RawValue>,
+    ) -> Option<Result<Value, RpcError>> {
+        let r = match method {
+            "note.publish" => {
+                self.publish(|core| {
+                    let p: NotePublish = params(p)?;
+                    let parent = p.reply_to.as_deref().map(event_id).transpose()?;
+                    core.prepare_post(p.identity, &p.content, parent.as_ref())
+                        .map(Some)
+                        .map_err(rpc)
+                })
+                .await
+            }
+            "reaction.set" => {
+                self.publish(|core| {
+                    let p: ReactionSet = params(p)?;
+                    let target = event_id(&p.target)?;
+                    core.prepare_react(p.identity, &target, p.like).map_err(rpc)
+                })
+                .await
+            }
+            "event.delete" => {
+                self.publish(|core| {
+                    let p: EventRef = params(p)?;
+                    let id = event_id(&p.id)?;
+                    core.prepare_delete(p.identity, &id).map(Some).map_err(rpc)
+                })
+                .await
+            }
+            "profile.set" => {
+                self.publish(|core| {
+                    let p: ProfileSet = params(p)?;
+                    core.prepare_profile(p.identity, p.name.as_deref(), p.about.as_deref())
+                        .map(Some)
+                        .map_err(rpc)
+                })
+                .await
+            }
+            "feed.relay" => self.relay_view(p).await,
+            "thread.get" => self.thread(p).await,
+            _ => return None,
+        };
+        Some(r)
+    }
+
+    /// Prepare under the lock, mine without it, store under it again.
+    async fn publish(
+        &self,
+        prepare: impl FnOnce(&Core) -> Result<Option<Pending>, RpcError>,
+    ) -> Result<Value, RpcError> {
+        let pending = prepare(&self.state.lock().await.core)?;
+        let Some(pending) = pending else {
+            return json(published(None));
+        };
+        let mined = tokio::task::spawn_blocking(move || pending.mine())
+            .await
+            .map_err(|_| err(code::INTERNAL, "internal error"))?
+            .map_err(rpc)?;
+        let id = self.state.lock().await.core.finish(mined).map_err(rpc)?;
+        json(published(Some(id)))
+    }
+
+    async fn relay_view(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: FeedPage = params(p)?;
+        let url = onion(
+            p.url
+                .as_deref()
+                .ok_or(err(code::INVALID_PARAMS, "invalid params"))?,
+        )?;
+        if p.cursor.is_none() {
+            let rx = self.state.lock().await.core.relay_fetch(p.identity, &url);
+            if let Some(rx) = rx.map_err(rpc)? {
+                let _ = rx.await;
+            }
+        }
+        let limit = p.limit.unwrap_or(50) as usize;
+        let s = self.state.lock().await;
+        let page = s
+            .core
+            .relay_page(p.identity, &url, p.cursor.as_deref(), limit)
+            .map_err(rpc)?;
+        json(page_of(&page))
+    }
+
+    async fn thread(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: EventRef = params(p)?;
+        let id = event_id(&p.id)?;
+        let rx = self.state.lock().await.core.fetch_event(p.identity, &id);
+        if let Some(rx) = rx.map_err(rpc)? {
+            let _ = rx.await;
+        }
+        let rx = self.state.lock().await.core.fetch_thread(p.identity, &id);
+        if let Some(rx) = rx.map_err(rpc)? {
+            let _ = rx.await;
+        }
+        let t = self
+            .state
+            .lock()
+            .await
+            .core
+            .thread_local(p.identity, &id)
+            .map_err(rpc)?;
+        json(ThreadView {
+            root: t.root.to_hex(),
+            notes: t.notes.iter().map(note).collect(),
+            more: t.more,
+        })
     }
 
     /// After unlock: create the transport and start sync. On failure, lock again.
@@ -400,6 +608,58 @@ fn append_wiped(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
         *buf = bigger;
     }
     buf.extend_from_slice(data);
+}
+
+/// Parsed, never fetched: only onion relays exist for us (INV-1, P-1).
+fn onion(url: &str) -> Result<OnionUrl, RpcError> {
+    url.parse()
+        .map_err(|_| err(code::INVALID, "not an onion relay URL"))
+}
+
+fn event_id(s: &str) -> Result<EventId, RpcError> {
+    EventId::parse(s.trim()).map_err(|_| err(code::INVALID, "bad event id"))
+}
+
+fn npub(pk: &PublicKey) -> String {
+    pk.to_bech32().unwrap_or_default()
+}
+
+fn author(a: &social::Author) -> Author {
+    Author {
+        npub: npub(&a.pubkey),
+        name: a.name.clone(),
+        fingerprint: a.fingerprint.clone(),
+    }
+}
+
+fn note(n: &social::NoteView) -> Note {
+    Note {
+        id: n.id.to_hex(),
+        author: author(&n.author),
+        created_at: n.created_at,
+        content: n.content.clone(),
+        reply_to: n.reply_to.map(|i| i.to_hex()),
+        root: n.root.map(|i| i.to_hex()),
+        likes_followed: n.likes_followed,
+        likes_total_unverified: n.likes_total,
+        replies_followed: n.replies_followed,
+        replies_total_unverified: n.replies_total,
+        liked_by_me: n.liked_by_me,
+        truncated: n.truncated,
+    }
+}
+
+fn page_of(page: &social::Page) -> Page {
+    Page {
+        notes: page.notes.iter().map(note).collect(),
+        next: page.next.clone(),
+    }
+}
+
+fn published(id: Option<EventId>) -> Published {
+    Published {
+        id: id.map(|i| i.to_hex()),
+    }
 }
 
 fn known_identity(store: &ungov_core::Store, id: i64) -> Result<(), RpcError> {
@@ -447,5 +707,14 @@ mod tests {
         assert!(matches!(c.preset, PresetName::Fast));
         assert!(toml::from_str::<Config>("relays = []").is_err());
         assert!(toml::from_str::<Config>("preset = \"turbo\"").is_err());
+        let c: Config = toml::from_str("pow_bits = 20").unwrap();
+        assert_eq!(c.policy().unwrap().pow_bits, 20);
+        assert_eq!(Config::default().policy().unwrap().pow_bits, 16);
+        for bad in ["pow_bits = 40", "pow_bits = 25", "pow_bits = 0"] {
+            assert!(
+                toml::from_str::<Config>(bad).unwrap().policy().is_err(),
+                "{bad}"
+            );
+        }
     }
 }

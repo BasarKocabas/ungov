@@ -15,8 +15,9 @@ use clap::{Parser, Subcommand};
 use secrecy::SecretString;
 use serde_json::Value;
 use ungov_ipc::{
-    ChangePassphrase, Client, IdentityCreate, IdentityExport, IdentityRef, NoParams, PassParams,
-    Passphrase, RelayAdd,
+    ChangePassphrase, Client, Contact, EventRef, FeedPage, IdentityCreate, IdentityExport,
+    IdentityRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet,
+    RelayAdd, RelayRef,
 };
 use zeroize::Zeroizing;
 
@@ -40,6 +41,46 @@ enum Cmd {
     Identity(Identity),
     #[command(subcommand)]
     Relay(Relay),
+    /// Post a note, or a reply.
+    Post {
+        identity: i64,
+        text: String,
+        #[arg(long)]
+        reply_to: Option<String>,
+    },
+    Like {
+        identity: i64,
+        id: String,
+    },
+    Unlike {
+        identity: i64,
+        id: String,
+    },
+    /// Delete one of the identity's own events.
+    Delete {
+        identity: i64,
+        id: String,
+    },
+    /// Home feed, or one relay's recent notes with `--relay`.
+    Feed {
+        identity: i64,
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Thread {
+        identity: i64,
+        id: String,
+    },
+    #[command(subcommand)]
+    Follow(Contacts),
+    #[command(subcommand)]
+    Mute(Contacts),
+    #[command(subcommand)]
+    Profile(Profile),
     /// Development commands that bypass the client daemon.
     #[cfg(feature = "dev")]
     #[command(subcommand)]
@@ -69,6 +110,31 @@ enum Identity {
     Export {
         id: i64,
     },
+    /// Print an `nprofile` (key and write relays) to give to others.
+    Share {
+        id: i64,
+    },
+}
+
+/// Follows and mutes are local only; contacts are `npub`, hex or `nprofile`.
+#[derive(Subcommand)]
+enum Contacts {
+    List { identity: i64 },
+    Add { identity: i64, contact: String },
+    Remove { identity: i64, contact: String },
+}
+
+#[derive(Subcommand)]
+enum Profile {
+    /// Name and about of any key (`npub`, hex or `nprofile`).
+    Get { pubkey: String },
+    Set {
+        identity: i64,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        about: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -86,6 +152,10 @@ enum Relay {
         /// Do not publish to this relay.
         #[arg(long)]
         no_write: bool,
+    },
+    Remove {
+        identity: i64,
+        url: String,
     },
 }
 
@@ -151,6 +221,18 @@ fn new_secret(prompt: &str) -> Result<Passphrase, Box<dyn std::error::Error>> {
     Ok(p)
 }
 
+fn contacts(c: &mut Client, group: &str, sub: Contacts) -> Result<Value, ungov_ipc::ClientError> {
+    match sub {
+        Contacts::List { identity } => c.call(&format!("{group}.list"), &IdentityRef { identity }),
+        Contacts::Add { identity, contact } => {
+            c.call(&format!("{group}.add"), &Contact { identity, contact })
+        }
+        Contacts::Remove { identity, contact } => {
+            c.call(&format!("{group}.remove"), &Contact { identity, contact })
+        }
+    }
+}
+
 fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
     let socket = match args.socket {
         Some(s) => s,
@@ -183,6 +265,78 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
             let passphrase = read_secret("Passphrase")?;
             c.call("identity.export", &IdentityExport { id, passphrase })?
         }
+        Cmd::Identity(Identity::Share { id }) => {
+            c.call("identity.share", &IdentityRef { identity: id })?
+        }
+        Cmd::Relay(Relay::Remove { identity, url }) => {
+            c.call("relay.remove", &RelayRef { identity, url })?
+        }
+        Cmd::Post {
+            identity,
+            text,
+            reply_to,
+        } => c.call(
+            "note.publish",
+            &NotePublish {
+                identity,
+                content: text,
+                reply_to,
+            },
+        )?,
+        Cmd::Like { identity, id } => c.call(
+            "reaction.set",
+            &ReactionSet {
+                identity,
+                target: id,
+                like: true,
+            },
+        )?,
+        Cmd::Unlike { identity, id } => c.call(
+            "reaction.set",
+            &ReactionSet {
+                identity,
+                target: id,
+                like: false,
+            },
+        )?,
+        Cmd::Delete { identity, id } => c.call("event.delete", &EventRef { identity, id })?,
+        Cmd::Feed {
+            identity,
+            relay,
+            cursor,
+            limit,
+        } => {
+            let method = if relay.is_some() {
+                "feed.relay"
+            } else {
+                "feed.page"
+            };
+            c.call(
+                method,
+                &FeedPage {
+                    identity,
+                    url: relay,
+                    cursor,
+                    limit,
+                },
+            )?
+        }
+        Cmd::Thread { identity, id } => c.call("thread.get", &EventRef { identity, id })?,
+        Cmd::Follow(sub) => contacts(&mut c, "follow", sub)?,
+        Cmd::Mute(sub) => contacts(&mut c, "mute", sub)?,
+        Cmd::Profile(Profile::Get { pubkey }) => c.call("profile.get", &KeyRef { pubkey })?,
+        Cmd::Profile(Profile::Set {
+            identity,
+            name,
+            about,
+        }) => c.call(
+            "profile.set",
+            &ProfileSet {
+                identity,
+                name,
+                about,
+            },
+        )?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {
             identity,

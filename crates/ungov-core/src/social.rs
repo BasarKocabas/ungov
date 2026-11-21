@@ -22,8 +22,9 @@ pub const MAX_NOTE: usize = 16 * 1024;
 pub const MAX_PAGE: usize = 100;
 /// Most notes returned for one thread.
 pub const MAX_THREAD: usize = 1000;
-const MAX_NAME: usize = 64;
-const MAX_ABOUT: usize = 1024;
+/// Profile field limits, for our own profile and (cut) for received ones.
+pub(crate) const MAX_NAME: usize = 64;
+pub(crate) const MAX_ABOUT: usize = 1024;
 
 /// Who wrote something. Names are not unique, so the UI always shows the fingerprint (and an
 /// identicon drawn from the key) next to the name (guide 11.1).
@@ -55,6 +56,8 @@ pub struct NoteView {
     pub replies_followed: u32,
     pub replies_total: u32,
     pub liked_by_me: bool,
+    /// `content` was cut to [`MAX_NOTE`] bytes.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +72,8 @@ pub struct Thread {
     pub root: EventId,
     /// Root first (if stored), then replies oldest first.
     pub notes: Vec<NoteView>,
+    /// Replies were left out to keep the response small.
+    pub more: bool,
 }
 
 /// Short key fingerprint shown next to every name.
@@ -94,7 +99,9 @@ fn stored(store: &Store, id: &EventId) -> Result<Event, Error> {
 }
 
 /// Kind 1, optionally a NIP-10 reply: marked `root` and `reply` tags, and `p` tags for the
-/// parent's author and everyone the parent tagged, except this vault's identities.
+/// parent's author and everyone the parent tagged (minus ourselves). A reply that would tag or
+/// point at another identity of this vault is refused rather than trimmed: a missing key in
+/// an otherwise copied tag set is itself a sign of who wrote it (INV-6, P-11).
 pub(crate) fn note(
     store: &Store,
     identity: i64,
@@ -110,6 +117,9 @@ pub(crate) fn note(
         let parent = stored(store, parent)?;
         not_linking(store, &me, &parent.pubkey)?;
         let root = marked(&parent, "root").unwrap_or(parent.id);
+        if let Some(r) = store.event(&root)? {
+            not_linking(store, &me, &r.pubkey)?;
+        }
         tags.push(tag(&["e", &root.to_hex(), "", "root"]));
         if root != parent.id {
             tags.push(tag(&["e", &parent.id.to_hex(), "", "reply"]));
@@ -119,8 +129,8 @@ pub(crate) fn note(
         people.sort();
         people.dedup();
         for pk in people {
-            // Never tag ourselves or another identity of this vault.
-            if store.identity_by_pubkey(&pk)?.is_none() {
+            not_linking(store, &me, &pk)?;
+            if pk != me {
                 tags.push(tag(&["p", &pk.to_hex()]));
             }
         }
@@ -341,7 +351,8 @@ fn view(
         id: e.id,
         author: author(store, &e.pubkey)?,
         created_at: e.created_at.as_secs(),
-        content: e.content,
+        truncated: e.content.len() > MAX_NOTE,
+        content: e.content[..e.content.floor_char_boundary(MAX_NOTE)].to_owned(),
         reply_to,
         root,
         likes_followed: likes_followed as u32,
@@ -388,17 +399,49 @@ fn page(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<Result<_, _>>()?;
-    let next = (rows.len() == limit)
-        .then(|| rows.last().map(|(rowid, at, _)| format!("{at}.{rowid}")))
+    let (notes, cut) = within_budget(&rows, |(rowid, _, raw)| {
+        view(store, identity, &me, *rowid, raw)
+    })?;
+    let next = (cut || rows.len() == limit)
+        .then(|| {
+            rows.get(notes.len() - 1)
+                .map(|(rowid, at, _)| format!("{at}.{rowid}"))
+        })
         .flatten();
-    let notes = rows
-        .iter()
-        .map(|(rowid, _, raw)| view(store, identity, &me, *rowid, raw))
-        .collect::<Result<_, _>>()?;
     Ok(Page { notes, next })
 }
 
+/// Bytes of text one response may carry (content, names, abouts), so a page stays well under
+/// the IPC line limit even with JSON escaping (6 bytes per control character at worst).
+const RESPONSE_TEXT: usize = 128 * 1024;
+
+/// Views of `rows` until their text exceeds [`RESPONSE_TEXT`] (always at least one).
+/// Returns whether rows were left out.
+fn within_budget<R>(
+    rows: &[R],
+    view: impl Fn(&R) -> Result<NoteView, Error>,
+) -> Result<(Vec<NoteView>, bool), Error> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for row in rows {
+        let v = view(row)?;
+        let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len);
+        if !out.is_empty() && used + size > RESPONSE_TEXT {
+            return Ok((out, true));
+        }
+        used += size;
+        out.push(v);
+    }
+    Ok((out, false))
+}
+
 const NOT_MUTED: &str = "e.pubkey NOT IN (SELECT pubkey FROM mute WHERE identity_id = ?2)";
+
+/// Strangers' notes need the local PoW minimum to be shown (P-10); the identity's own and
+/// followed authors' do not. `?1` is the identity's key, `?2` the identity.
+const _: () = assert!(crate::ingest::LOCAL_MIN_POW == 16, "update TRUSTED");
+const TRUSTED: &str = "(e.pow >= 16 OR e.pubkey = ?1
+    OR e.pubkey IN (SELECT pubkey FROM follow WHERE identity_id = ?2))";
 
 /// Home feed: notes by the people this identity follows and by itself, newest first.
 pub fn home(
@@ -428,7 +471,8 @@ pub fn relay_view(
     let sql = format!(
         "SELECT e.rowid, e.created_at, e.raw FROM event e
            JOIN seen_on s ON s.event_rowid = e.rowid AND s.relay_id = ?6
-          WHERE e.kind = 1 AND {NOT_MUTED} AND (e.created_at, e.rowid) < (?3, ?4)
+          WHERE e.kind = 1 AND {NOT_MUTED} AND {TRUSTED}
+            AND (e.created_at, e.rowid) < (?3, ?4)
           ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
     );
     page(store, identity, &sql, Some(relay), cursor, limit)
@@ -455,7 +499,8 @@ pub fn thread(store: &Store, identity: i64, id: &EventId) -> Result<Thread, Erro
     let mut stmt = store.conn.prepare_cached(&format!(
         "SELECT e.rowid, e.raw FROM event e
           WHERE e.kind = 1 AND {NOT_MUTED}
-            AND (e.id = ?3 OR e.rowid IN (SELECT child_rowid FROM thread_edge WHERE root_id = ?3))
+            AND (e.id = ?3 OR (e.rowid IN (SELECT child_rowid FROM thread_edge WHERE root_id = ?3)
+                               AND {TRUSTED}))
           ORDER BY e.id = ?3 DESC, e.created_at, e.rowid LIMIT ?4"
     ))?;
     let rows: Vec<(i64, String)> = stmt
@@ -469,11 +514,10 @@ pub fn thread(store: &Store, identity: i64, id: &EventId) -> Result<Thread, Erro
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
         .collect::<Result<_, _>>()?;
-    let notes = rows
-        .iter()
-        .map(|(rowid, raw)| view(store, identity, &me, *rowid, raw))
-        .collect::<Result<_, _>>()?;
-    Ok(Thread { root, notes })
+    let (notes, more) = within_budget(&rows, |(rowid, raw)| {
+        view(store, identity, &me, *rowid, raw)
+    })?;
+    Ok(Thread { root, notes, more })
 }
 
 #[cfg(test)]
@@ -546,9 +590,9 @@ mod tests {
     }
 
     #[test]
-    fn replies_mark_root_and_parent_and_never_tag_local_identities() {
+    fn replies_mark_root_and_parent_and_copy_p_tags() {
         let mut t = T::new();
-        let (alice, _) = t.identity();
+        let (alice, ak) = t.identity();
         let (_, alice2) = t.identity();
         let (bob, carol) = (Keys::generate(), Keys::generate());
         let root = t.note(&bob, "root", vec![], 0);
@@ -558,7 +602,7 @@ mod tests {
             vec![
                 tag(&["e", &root.to_hex(), "", "root"]),
                 tag(&["p", &bob.public_key().to_hex()]),
-                tag(&["p", &alice2.public_key().to_hex()]),
+                tag(&["p", &ak.public_key().to_hex()]),
             ],
             0,
         );
@@ -578,10 +622,34 @@ mod tests {
         want.sort();
         let mut got: Vec<String> = values(&d, "p").into_iter().map(|t| t[1].clone()).collect();
         got.sort();
-        assert_eq!(
-            got, want,
-            "parent author and its p tags, minus this vault's identities"
+        assert_eq!(got, want, "parent author and its p tags, minus ourselves");
+
+        // A parent that tags another identity of this vault: refused, not silently trimmed.
+        let tags_a2 = t.note(
+            &carol,
+            "tags a2",
+            vec![
+                tag(&["e", &root.to_hex(), "", "root"]),
+                tag(&["p", &alice2.public_key().to_hex()]),
+            ],
+            0,
         );
+        assert!(matches!(
+            note(&t.s, alice, "x", Some(&tags_a2)),
+            Err(Error::LinksIdentities)
+        ));
+        // A thread rooted at another identity's note: refused too.
+        let a2_root = t.note(&alice2, "a2 root", vec![], 0);
+        let under = t.note(
+            &carol,
+            "under",
+            vec![tag(&["e", &a2_root.to_hex(), "", "root"])],
+            0,
+        );
+        assert!(matches!(
+            note(&t.s, alice, "x", Some(&under)),
+            Err(Error::LinksIdentities)
+        ));
 
         assert!(matches!(
             note(&t.s, alice, " ", None),
@@ -597,6 +665,46 @@ mod tests {
             note(&t.s, alice, "x", Some(&missing)),
             Err(Error::NoSuchEvent)
         ));
+    }
+
+    #[test]
+    fn strangers_need_pow_and_big_texts_are_cut() {
+        let mut t = T::new();
+        let (alice, _) = t.identity();
+        let (bob, spam, honest) = (Keys::generate(), Keys::generate(), Keys::generate());
+        t.s.follow_add(alice, &bob.public_key()).unwrap();
+        let root = t.note(&bob, "root", vec![], 0);
+        let re = |id: &EventId| vec![tag(&["e", &id.to_hex(), "", "root"])];
+        let junk = t.note(&spam, "junk", re(&root), 0);
+        let fine = t.note(&honest, "fine", re(&root), LOCAL_MIN_POW);
+        let ids: Vec<EventId> = thread(&t.s, alice, &root)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(ids, [root, fine], "zero-PoW stranger hidden");
+        assert!(!ids.contains(&junk));
+
+        // Huge notes: each cut to MAX_NOTE, and a response stops at the text budget.
+        let big = "é".repeat(MAX_NOTE); // 2 bytes each: twice the limit
+        for _ in 0..20 {
+            t.note(&bob, &big, vec![], 0);
+        }
+        let page = home(&t.s, alice, None, 100).unwrap();
+        assert!(
+            page.notes
+                .iter()
+                .all(|n| n.content.len() <= MAX_NOTE && n.truncated)
+        );
+        assert!(
+            page.notes.len() < 20 && page.next.is_some(),
+            "{}",
+            page.notes.len()
+        );
+        let rest = home(&t.s, alice, page.next.as_deref(), 100).unwrap();
+        assert!(!rest.notes.is_empty());
+        assert!(rest.notes.iter().all(|n| !page.notes.contains(n)));
     }
 
     #[test]

@@ -81,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(p) => toml::from_str(&fs::read_to_string(p)?)?,
         None => Config::default(),
     };
+    let policy = cfg.policy()?;
 
     let sock_dir = socket.parent().ok_or("socket path has no directory")?;
     private_dir(sock_dir)?;
@@ -120,8 +121,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             t.start_bootstrap();
             Ok(t as Arc<dyn Transport>)
         }),
+        policy,
         engine: EngineConfig {
-            preset: cfg.preset.into(),
+            preset: policy.preset,
             ..EngineConfig::default()
         },
     })?;

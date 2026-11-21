@@ -8,8 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nostr::event::{Event, EventId, Kind};
 use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
-use tokio::sync::watch;
-use tokio::task::JoinSet;
+use std::collections::HashMap;
+
+use tokio::sync::{oneshot, watch};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::sleep;
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -19,6 +21,7 @@ use crate::Error;
 use crate::ingest;
 use crate::store::{OutboxRow, RelayRow, Store};
 use crate::sync::conn::{ConnError, RelayConn};
+use crate::sync::fetch;
 use crate::sync::isolation::{Class, Isolation};
 use crate::sync::outbox::{os_rng, remine, uniform_ms};
 
@@ -60,6 +63,9 @@ pub fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Seconds before "now" that live subscriptions start: twice the coarsest rounding.
+const LIVE_OVERLAP: u64 = 600;
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -73,6 +79,9 @@ fn backoff(failures: u32) -> Duration {
 
 pub struct Engine {
     tasks: JoinSet<()>,
+    /// Running tasks per (identity, relay, read, write), so [`Engine::sync`] touches only
+    /// what changed.
+    running: HashMap<(i64, i64, bool, bool), Vec<AbortHandle>>,
     ctx: Arc<Ctx>,
 }
 
@@ -81,13 +90,33 @@ struct Ctx {
     transport: Arc<dyn Transport>,
     iso: Isolation,
     cfg: EngineConfig,
-    /// Bumped by [`Engine::wake`]; Feed sessions recompute their filters and catch up.
-    wake: watch::Sender<u64>,
+    /// Per identity, bumped by [`Engine::wake`]: that identity's Feed sessions recompute
+    /// their filters. Per identity, so one identity's change never moves another's
+    /// connections in step with it (INV-6).
+    wakes: Mutex<HashMap<i64, watch::Sender<u64>>>,
+}
+
+impl Ctx {
+    fn wake(&self, identity: i64) {
+        if let Some(tx) = lock_map(&self.wakes).get(&identity) {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    fn wake_rx(&self, identity: i64) -> watch::Receiver<u64> {
+        lock_map(&self.wakes)
+            .entry(identity)
+            .or_insert_with(|| watch::Sender::new(0))
+            .subscribe()
+    }
+}
+
+fn lock_map<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Engine {
-    /// Start tasks for every identity and relay in the store. Identities and relays added
-    /// later need a restart (`Core::refresh_sync`); follows and new notes need [`Self::wake`].
+    /// Start tasks for every identity and relay in the store.
     pub fn start(
         store: SharedStore,
         transport: Arc<dyn Transport>,
@@ -98,40 +127,87 @@ impl Engine {
             transport,
             iso: Isolation::new()?,
             cfg,
-            wake: watch::Sender::new(0),
+            wakes: Mutex::default(),
         });
-        let mut tasks = JoinSet::new();
-        let identities = lock(&ctx.store).identity_list()?;
-        for identity in identities {
-            for relay in lock(&ctx.store).relays(identity.id)? {
-                if relay.write {
-                    tasks.spawn(send_task(
-                        ctx.clone(),
-                        identity.id,
-                        identity.pubkey,
-                        relay.clone(),
-                        Class::Identity,
-                    ));
-                }
-                tasks.spawn(send_task(
-                    ctx.clone(),
-                    identity.id,
-                    identity.pubkey,
-                    relay.clone(),
-                    Class::Oneshot,
-                ));
-                if relay.read {
-                    tasks.spawn(feed_task(ctx.clone(), identity.id, identity.pubkey, relay));
-                }
-            }
-        }
-        Ok(Self { tasks, ctx })
+        let mut engine = Self {
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            ctx,
+        };
+        engine.sync()?;
+        Ok(engine)
     }
 
-    /// Make every Feed session recompute its standing filters and catch up now, instead of at
-    /// the next resync (after a follow change or a new own note).
-    pub fn wake(&self) {
-        self.ctx.wake.send_modify(|n| *n = n.wrapping_add(1));
+    /// Match the running tasks to the store's identities and relays: start tasks for new or
+    /// changed (identity, relay) pairs, stop those that are gone. Every other connection stays
+    /// as it is, so one identity's change is not visible on another's connections.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        let mut want = HashMap::new();
+        let store = lock(&self.ctx.store);
+        for identity in store.identity_list()? {
+            for relay in store.relays(identity.id)? {
+                let key = (identity.id, relay.id, relay.read, relay.write);
+                want.insert(key, (identity.pubkey, relay));
+            }
+        }
+        drop(store);
+        self.running.retain(|key, handles| {
+            let keep = want.contains_key(key);
+            if !keep {
+                handles.iter().for_each(AbortHandle::abort);
+            }
+            keep
+        });
+        for (key, (pubkey, relay)) in want {
+            if self.running.contains_key(&key) {
+                continue;
+            }
+            let (ctx, id) = (&self.ctx, key.0);
+            let mut handles = vec![self.tasks.spawn(send_task(
+                ctx.clone(),
+                id,
+                pubkey,
+                relay.clone(),
+                Class::Oneshot,
+            ))];
+            if relay.write {
+                handles.push(self.tasks.spawn(send_task(
+                    ctx.clone(),
+                    id,
+                    pubkey,
+                    relay.clone(),
+                    Class::Identity,
+                )));
+            }
+            if relay.read {
+                handles.push(self.tasks.spawn(feed_task(ctx.clone(), id, pubkey, relay)));
+            }
+            self.running.insert(key, handles);
+        }
+        Ok(())
+    }
+
+    /// Make this identity's Feed sessions recompute their standing filters and catch up now,
+    /// instead of at the next resync (after a follow change).
+    pub fn wake(&self, identity: i64) {
+        self.ctx.wake(identity);
+    }
+
+    /// Run an on-demand read (see [`crate::sync::fetch`]) as an engine task, so shutting the
+    /// engine down (lock) also stops it. The receiver yields the number of new events, or an
+    /// error if the read was stopped.
+    pub fn fetch(
+        &mut self,
+        relays: Vec<RelayRow>,
+        filters: Vec<Filter>,
+    ) -> oneshot::Receiver<usize> {
+        let (tx, rx) = oneshot::channel();
+        let ctx = self.ctx.clone();
+        self.tasks.spawn(async move {
+            let n = fetch::oneshot(&ctx.store, &ctx.transport, &relays, &filters).await;
+            let _ = tx.send(n);
+        });
+        rx
     }
 
     /// Stop every task and wait until they are gone, so no connection and no store handle
@@ -206,6 +282,12 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
                 let mut s = lock(&ctx.store);
                 let _ = s.outbox_update(row.id, "sent", None, None, None);
                 let _ = s.relay_health(relay.id, true, now / 1000);
+                drop(s);
+                // A new own note: subscribe to its replies now. Only after it is sent, so the
+                // Feed connections never move before the public event appears (P-6).
+                if class == Class::Identity && event.kind == Kind::TextNote {
+                    ctx.wake(identity);
+                }
             }
             Ok(Err(reason)) => {
                 if let Some(bits) = refused(&ctx, &row, &event, &reason, now) {
@@ -283,7 +365,7 @@ async fn remine_row(
 /// lacks, then follow live events. Never sends an `EVENT` (section 7).
 async fn feed_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
     let key = ctx.iso.key(identity, Class::Feed, &relay.url.to_string());
-    let mut wake = ctx.wake.subscribe();
+    let mut wake = ctx.wake_rx(identity);
     let mut failures = 0;
     loop {
         if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
@@ -323,7 +405,10 @@ async fn feed_session(
         }
         *failures = 0;
         let _ = lock(&ctx.store).relay_health(relay.id, true, now_ms() / 1000);
-        let since = nostr::types::Timestamp::from_secs(now_ms() / 1000);
+        // Public timestamps are rounded down by up to 300 s (P-5, Paranoid), so a live `since`
+        // of "now" would miss fresh events; the overlap only re-sends a few stored ones.
+        let since =
+            nostr::types::Timestamp::from_secs((now_ms() / 1000).saturating_sub(LIVE_OVERLAP));
         let live: Vec<Filter> = filters.into_iter().map(|f| f.since(since)).collect();
         let sub = conn.subscribe(&live).await?;
         let resync = sleep(ctx.cfg.resync);

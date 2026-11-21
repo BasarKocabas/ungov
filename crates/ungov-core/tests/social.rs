@@ -19,7 +19,8 @@ use ungov_transport::Transport;
 fn cfg() -> EngineConfig {
     EngineConfig {
         preset: Preset::Fast,
-        resync: Duration::from_secs(1),
+        // Long, so everything below must arrive live or through a wake, not a periodic resync.
+        resync: Duration::from_secs(600),
         poll: Duration::from_millis(100),
     }
 }
@@ -38,9 +39,9 @@ async fn vault_at(dir: &std::path::Path, net: &Net) -> Core {
 }
 
 async fn identity_on_all(core: &mut Core, net: &Net, label: &str) -> Identity {
-    let id = core.identity_create(Some(label)).await.unwrap();
+    let id = core.identity_create(Some(label)).unwrap();
     for r in &net.relays {
-        core.relay_add(id.id, &r.url, true, true).await.unwrap();
+        core.relay_add(id.id, &r.url, true, true).unwrap();
     }
     id
 }
@@ -165,6 +166,39 @@ async fn two_vaults_follow_post_reply_and_like() {
 
     net.assert_inv6(&[b1.pubkey, b2.pubkey]);
     net.assert_feed_class();
+
+    // Changing one identity's relays leaves every other identity's connections alone.
+    let others = [a2.pubkey, b1.pubkey, b2.pubkey];
+    let names = |c: &harness::ConnLog, keys: &[nostr::key::PublicKey]| {
+        c.filters.iter().any(|f| {
+            f.authors
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|k| keys.contains(k)))
+        })
+    };
+    // a1's own Feed connections name a1 (and b1, whom a1 follows); those may go.
+    let names_other = |c: &harness::ConnLog| names(c, &others) && !names(c, &[a1.pubkey]);
+    let open_before: Vec<(usize, usize)> = net
+        .relays
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| {
+            r.conns()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, c)| c.open && names_other(c))
+                .map(move |(n, _)| (i, n))
+        })
+        .collect();
+    assert!(!open_before.is_empty());
+    assert!(alice.relay_remove(a1.id, &net.relays[1].url).unwrap());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (i, n) in open_before {
+        assert!(
+            net.relays[i].conns()[n].open,
+            "relay {i} connection {n} was restarted"
+        );
+    }
 
     // Transport down: a re-opened core serves the same feed from local data.
     let before = alice.home(a1.id, None, 100).unwrap();

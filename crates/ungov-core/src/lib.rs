@@ -14,11 +14,13 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nostr::event::EventId;
+use nostr::event::{EventId, Kind};
+use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
 use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::oneshot;
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
 
@@ -104,8 +106,6 @@ impl Default for Policy {
 struct Session {
     store: SharedStore,
     engine: Option<sync::Engine>,
-    /// Kept so the engine can be restarted and on-demand reads can run.
-    sync: Option<(Arc<dyn Transport>, sync::EngineConfig)>,
 }
 
 impl Core {
@@ -156,7 +156,6 @@ impl Core {
         self.session = Some(Session {
             store: Arc::new(Mutex::new(store)),
             engine: None,
-            sync: None,
         });
         Ok(())
     }
@@ -170,12 +169,7 @@ impl Core {
     ) -> Result<(), Error> {
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         if session.engine.is_none() {
-            session.engine = Some(sync::Engine::start(
-                session.store.clone(),
-                transport.clone(),
-                cfg.clone(),
-            )?);
-            session.sync = Some((transport, cfg));
+            session.engine = Some(sync::Engine::start(session.store.clone(), transport, cfg)?);
         }
         Ok(())
     }
@@ -184,63 +178,75 @@ impl Core {
         self.policy = policy;
     }
 
-    /// Restart sync so it picks up new identities and relays. No-op without sync.
-    pub async fn refresh_sync(&mut self) -> Result<(), Error> {
+    /// Start or stop sync tasks for identities and relays that changed. Connections of
+    /// other identities are left alone (INV-6). No-op without sync.
+    pub fn refresh_sync(&mut self) -> Result<(), Error> {
         let session = self.session.as_mut().ok_or(Error::Locked)?;
-        if let (Some(engine), Some((transport, cfg))) = (session.engine.take(), &session.sync) {
-            engine.shutdown().await;
-            session.engine = Some(sync::Engine::start(
-                session.store.clone(),
-                transport.clone(),
-                cfg.clone(),
-            )?);
+        if let Some(engine) = session.engine.as_mut() {
+            engine.sync()?;
         }
         Ok(())
     }
 
-    /// Feed sessions recompute their filters now (after follows change or a new own note).
-    fn wake(&self) {
+    /// This identity's Feed sessions recompute their filters now (after its follows change).
+    fn wake(&self, identity: i64) {
         if let Some(engine) = self.session.as_ref().and_then(|s| s.engine.as_ref()) {
-            engine.wake();
+            engine.wake(identity);
         }
     }
 
-    /// On-demand read on Oneshot connections; does nothing without a transport.
-    // shortcut: runs while the caller waits (up to FETCH_WAIT); the daemon serialises requests,
-    // so a slow relay delays other calls. Track fetches in the engine if that hurts.
-    async fn fetch(&self, relays: &[store::RelayRow], filters: &[nostr::filter::Filter]) {
-        let Some(session) = &self.session else { return };
-        if let Some((transport, _)) = &session.sync
-            && !relays.is_empty()
-        {
-            sync::fetch::oneshot(&session.store, transport, relays, filters).await;
-        }
+    /// Start an on-demand read on Oneshot connections. `None` without sync or relays.
+    /// The read runs as an engine task: lock stops it.
+    pub fn fetch_start(
+        &mut self,
+        relays: Vec<store::RelayRow>,
+        filters: Vec<Filter>,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        Ok(match session.engine.as_mut() {
+            Some(engine) if !relays.is_empty() => Some(engine.fetch(relays, filters)),
+            _ => None,
+        })
     }
 
-    fn publish(&self, identity: i64, draft: sync::Draft) -> Result<EventId, Error> {
-        let mut store = self.store()?;
-        let event = sync::publish(
-            &mut store,
+    /// Step 1 of publishing: key lookup and timestamp. Then [`sync::outbox::Pending::mine`]
+    /// (slow, needs no lock) and [`Core::finish`].
+    fn prepare(&self, identity: i64, draft: sync::Draft) -> Result<sync::outbox::Pending, Error> {
+        sync::outbox::prepare(
+            &*self.store()?,
             identity,
             draft,
             self.policy.preset,
             self.policy.pow_bits,
             now_ms(),
+        )
+    }
+
+    /// Last step of publishing: store and queue. Fails with `Locked` if the vault was locked
+    /// while mining; the event is then dropped.
+    pub fn finish(&self, mined: sync::outbox::Mined) -> Result<EventId, Error> {
+        let event = sync::outbox::finish(
+            &mut *self.store()?,
+            mined,
+            self.policy.preset,
+            now_ms(),
             &mut sync::outbox::os_rng,
         )?;
-        drop(store);
-        self.wake();
         Ok(event.id)
     }
 
-    pub async fn identity_create(&mut self, label: Option<&str>) -> Result<Identity, Error> {
+    fn publish(&self, pending: sync::outbox::Pending) -> Result<EventId, Error> {
+        self.finish(pending.mine()?)
+    }
+
+    pub fn identity_create(&mut self, label: Option<&str>) -> Result<Identity, Error> {
         let id = self.store()?.identity_create(label, now_ms() / 1000)?;
-        self.refresh_sync().await?;
+        self.refresh_sync()?;
         Ok(id)
     }
 
-    /// Attach a relay, publish the updated relay list (kind 10002), restart sync.
-    pub async fn relay_add(
+    /// Attach a relay, publish the updated relay list (kind 10002), start its tasks.
+    pub fn relay_add(
         &mut self,
         identity: i64,
         url: &OnionUrl,
@@ -252,51 +258,95 @@ impl Core {
         }
         self.store()?.identity_pubkey(identity)?;
         self.store()?.relay_add(identity, url, read, write)?;
-        let list = social::relay_list(&*self.store()?, identity)?;
-        self.publish(identity, list)?;
-        self.refresh_sync().await
+        self.relay_list_changed(identity)
     }
 
-    pub async fn relay_remove(&mut self, identity: i64, url: &OnionUrl) -> Result<bool, Error> {
+    pub fn relay_remove(&mut self, identity: i64, url: &OnionUrl) -> Result<bool, Error> {
         self.store()?.identity_pubkey(identity)?;
         if !self.store()?.relay_remove(identity, url)? {
             return Ok(false);
         }
-        let list = social::relay_list(&*self.store()?, identity)?;
-        self.publish(identity, list)?;
-        self.refresh_sync().await?;
+        self.relay_list_changed(identity)?;
         Ok(true)
     }
 
-    /// Post a note, or a reply to `reply_to` (guide 11.1).
+    // shortcut: mines the kind 10002 inline (pow_bits ≤ 24, so seconds at most); move to
+    // prepare/finish if relay edits become frequent.
+    fn relay_list_changed(&mut self, identity: i64) -> Result<(), Error> {
+        let list = social::relay_list(&*self.store()?, identity)?;
+        let pending = self.prepare(identity, list)?;
+        self.publish(pending)?;
+        self.refresh_sync()
+    }
+
+    /// A note, or a reply to `reply_to` (guide 11.1), ready to mine.
+    pub fn prepare_post(
+        &self,
+        identity: i64,
+        text: &str,
+        reply_to: Option<&EventId>,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = social::note(&*self.store()?, identity, text, reply_to)?;
+        self.prepare(identity, draft)
+    }
+
+    /// Like or unlike `target`, ready to mine. `None` when nothing would change.
+    pub fn prepare_react(
+        &self,
+        identity: i64,
+        target: &EventId,
+        like: bool,
+    ) -> Result<Option<sync::outbox::Pending>, Error> {
+        let draft = if like {
+            social::like(&*self.store()?, identity, target)?
+        } else {
+            social::unlike(&*self.store()?, identity, target)?
+        };
+        draft.map(|d| self.prepare(identity, d)).transpose()
+    }
+
+    pub fn prepare_delete(
+        &self,
+        identity: i64,
+        id: &EventId,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = social::deletion(&*self.store()?, identity, id)?;
+        self.prepare(identity, draft)
+    }
+
+    pub fn prepare_profile(
+        &self,
+        identity: i64,
+        name: Option<&str>,
+        about: Option<&str>,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = social::profile_draft(name, about)?;
+        self.prepare(identity, draft)
+    }
+
+    /// Post and wait (mines in the caller's thread).
     pub fn post(
         &self,
         identity: i64,
         text: &str,
         reply_to: Option<&EventId>,
     ) -> Result<EventId, Error> {
-        let draft = social::note(&*self.store()?, identity, text, reply_to)?;
-        self.publish(identity, draft)
+        self.publish(self.prepare_post(identity, text, reply_to)?)
     }
 
-    /// Like or unlike `target`. `None` when nothing changed (already liked / not liked).
     pub fn react(
         &self,
         identity: i64,
         target: &EventId,
         like: bool,
     ) -> Result<Option<EventId>, Error> {
-        let draft = if like {
-            social::like(&*self.store()?, identity, target)?
-        } else {
-            social::unlike(&*self.store()?, identity, target)?
-        };
-        draft.map(|d| self.publish(identity, d)).transpose()
+        self.prepare_react(identity, target, like)?
+            .map(|p| self.publish(p))
+            .transpose()
     }
 
     pub fn delete_event(&self, identity: i64, id: &EventId) -> Result<EventId, Error> {
-        let draft = social::deletion(&*self.store()?, identity, id)?;
-        self.publish(identity, draft)
+        self.publish(self.prepare_delete(identity, id)?)
     }
 
     pub fn profile_set(
@@ -305,9 +355,7 @@ impl Core {
         name: Option<&str>,
         about: Option<&str>,
     ) -> Result<EventId, Error> {
-        let draft = social::profile_draft(name, about)?;
-        self.store()?.identity_pubkey(identity)?;
-        self.publish(identity, draft)
+        self.publish(self.prepare_profile(identity, name, about)?)
     }
 
     /// Follow a key given as `npub`, hex or `nprofile`; returns it and any onion relay hints,
@@ -322,14 +370,14 @@ impl Core {
         store.identity_pubkey(identity)?;
         store.follow_add(identity, &pk)?;
         drop(store);
-        self.wake();
+        self.wake(identity);
         Ok((pk, hints))
     }
 
     pub fn follow_remove(&self, identity: i64, contact: &str) -> Result<(), Error> {
         let (pk, _) = social::parse_contact(contact)?;
         self.store()?.follow_remove(identity, &pk)?;
-        self.wake();
+        self.wake(identity);
         Ok(())
     }
 
@@ -342,44 +390,54 @@ impl Core {
         social::home(&*self.store()?, identity, cursor, limit)
     }
 
-    /// Relay view: on the first page, fetch recent notes (and their authors' profiles) from
-    /// that relay, then show what is stored from it.
-    pub async fn relay_view(
+    fn own_relay(&self, identity: i64, url: &OnionUrl) -> Result<store::RelayRow, Error> {
+        self.store()?
+            .relays(identity)?
+            .into_iter()
+            .find(|r| &r.url == url)
+            .ok_or(Error::Invalid("not one of this identity's relays"))
+    }
+
+    /// Relay view, step 1: read that relay's recent notes. No profile request: which authors
+    /// one would leave out (our own identities) or include (authors seen through our Feed
+    /// connections) would tell the relay too much (INV-6). Unknown authors show their
+    /// fingerprint until a profile arrives some other way.
+    pub fn relay_fetch(
+        &mut self,
+        identity: i64,
+        url: &OnionUrl,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        let relay = self.own_relay(identity, url)?;
+        let recent = Filter::new().kind(Kind::TextNote).limit(social::MAX_PAGE);
+        self.fetch_start(vec![relay], vec![recent])
+    }
+
+    /// Relay view, step 2: what is stored from that relay.
+    pub fn relay_page(
         &self,
         identity: i64,
         url: &OnionUrl,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<social::Page, Error> {
-        let relay = self
-            .store()?
-            .relays(identity)?
-            .into_iter()
-            .find(|r| &r.url == url)
-            .ok_or(Error::Invalid("not one of this identity's relays"))?;
-        if cursor.is_none() {
-            let recent = nostr::filter::Filter::new()
-                .kind(nostr::event::Kind::TextNote)
-                .limit(social::MAX_PAGE);
-            self.fetch(std::slice::from_ref(&relay), &[recent]).await;
-            let page = social::relay_view(&*self.store()?, identity, relay.id, None, limit)?;
-            // Never this vault's own identities: one filter must not name two of them (INV-6).
-            let authors: Vec<PublicKey> = {
-                let store = self.store()?;
-                let mut a: Vec<PublicKey> = page.notes.iter().map(|n| n.author.pubkey).collect();
-                a.sort();
-                a.dedup();
-                a.retain(|pk| store.identity_by_pubkey(pk).ok().flatten().is_none());
-                a
-            };
-            if !authors.is_empty() {
-                let profiles = nostr::filter::Filter::new()
-                    .authors(authors)
-                    .kind(nostr::event::Kind::Metadata);
-                self.fetch(std::slice::from_ref(&relay), &[profiles]).await;
-            }
-        }
+        let relay = self.own_relay(identity, url)?;
         social::relay_view(&*self.store()?, identity, relay.id, cursor, limit)
+    }
+
+    /// Both relay view steps (fetch on the first page only).
+    pub async fn relay_view(
+        &mut self,
+        identity: i64,
+        url: &OnionUrl,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<social::Page, Error> {
+        if cursor.is_none()
+            && let Some(rx) = self.relay_fetch(identity, url)?
+        {
+            let _ = rx.await;
+        }
+        self.relay_page(identity, url, cursor, limit)
     }
 
     /// `nprofile` with the identity's write relays as hints (guide 11.1 "Sharing").
@@ -391,28 +449,59 @@ impl Core {
         social::profile(&*self.store()?, pubkey)
     }
 
-    /// A thread, after fetching what the identity's read relays have of it.
-    pub async fn thread(&self, identity: i64, id: &EventId) -> Result<social::Thread, Error> {
-        use nostr::event::Kind;
-        use nostr::filter::Filter;
-        let relays: Vec<_> = self
+    fn read_relays(&self, identity: i64) -> Result<Vec<store::RelayRow>, Error> {
+        Ok(self
             .store()?
             .relays(identity)?
             .into_iter()
             .filter(|r| r.read)
-            .collect();
-        if self.store()?.event(id)?.is_none() {
-            self.fetch(&relays, &[Filter::new().id(*id)]).await;
+            .collect())
+    }
+
+    /// Thread, step 1: fetch the event itself if it is not stored.
+    pub fn fetch_event(
+        &mut self,
+        identity: i64,
+        id: &EventId,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        if self.store()?.event(id)?.is_some() {
+            return Ok(None);
         }
+        let relays = self.read_relays(identity)?;
+        self.fetch_start(relays, vec![Filter::new().id(*id)])
+    }
+
+    /// Thread, step 2: fetch the root and everything that tags it.
+    pub fn fetch_thread(
+        &mut self,
+        identity: i64,
+        id: &EventId,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
         let root = social::root_of(&*self.store()?, id)?;
-        let filters = [
+        let relays = self.read_relays(identity)?;
+        let filters = vec![
             Filter::new().id(root),
             Filter::new()
                 .event(root)
                 .kinds([Kind::TextNote, Kind::Reaction]),
         ];
-        self.fetch(&relays, &filters).await;
+        self.fetch_start(relays, filters)
+    }
+
+    /// Thread, step 3: from the local database.
+    pub fn thread_local(&self, identity: i64, id: &EventId) -> Result<social::Thread, Error> {
         social::thread(&*self.store()?, identity, id)
+    }
+
+    /// All thread steps.
+    pub async fn thread(&mut self, identity: i64, id: &EventId) -> Result<social::Thread, Error> {
+        if let Some(rx) = self.fetch_event(identity, id)? {
+            let _ = rx.await;
+        }
+        if let Some(rx) = self.fetch_thread(identity, id)? {
+            let _ = rx.await;
+        }
+        self.thread_local(identity, id)
     }
 
     /// Stop sync, then close the database. When this returns no connection is open and no

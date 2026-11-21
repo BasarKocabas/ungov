@@ -148,15 +148,20 @@ fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, E
         Kind::Metadata => {
             // Only `name` and `about`; every other profile field is ignored (guide 11.1).
             let json: serde_json::Value = serde_json::from_str(&event.content).unwrap_or_default();
-            let field = |k| json.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+            // Cut to our own limits, so one profile cannot bloat every view showing it.
+            let field = |k, max| {
+                json.get(k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(max).collect::<String>())
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO profile (pubkey, event_rowid, name, about, updated_at)
                  VALUES (?, ?, ?, ?, ?)",
                 params![
                     event.pubkey.as_bytes().as_slice(),
                     rowid,
-                    field("name"),
-                    field("about"),
+                    field("name", crate::social::MAX_NAME),
+                    field("about", crate::social::MAX_ABOUT),
                     event.created_at.as_secs() as i64
                 ],
             )?;

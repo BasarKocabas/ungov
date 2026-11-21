@@ -37,6 +37,10 @@ fn start(uid: u32) -> Env {
             Ok(Arc::new(LoopbackTransport::new()) as Arc<dyn Transport>)
         }),
         engine: EngineConfig::default(),
+        policy: ungov_core::Policy {
+            preset: ungov_proto::policy::Preset::Fast,
+            pow_bits: 16,
+        },
     })
     .unwrap();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -292,6 +296,181 @@ async fn session_never_returns_a_secret_key() {
         assert!(!line.contains("nsec1"), "{line}");
         assert!(!line.contains(&hex), "{line}");
         assert!(!line.contains("\"pw"), "{line}");
+    }
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn social_methods_over_ipc() {
+    let env = start(me());
+    let sock = &env.sock;
+    let mut lines = Vec::new();
+    let mut go = async |m: &str, p: Value| {
+        let (line, r) = call(sock, m, p).await;
+        lines.push(line);
+        r
+    };
+    go("vault.create", json!({"passphrase": "pw"}))
+        .await
+        .unwrap();
+    let i1 = go("identity.create", json!({})).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let i2 = go("identity.create", json!({})).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let url = format!(
+        "ws://{}",
+        ungov_proto::OnionV3Addr::from_public_key([7; 32])
+    );
+    go(
+        "relay.add",
+        json!({"identity": i1, "url": url, "read": true, "write": true}),
+    )
+    .await
+    .unwrap();
+
+    let note = go("note.publish", json!({"identity": i1, "content": "hello"}))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let liked = go(
+        "reaction.set",
+        json!({"identity": i1, "target": note, "like": true}),
+    )
+    .await;
+    assert!(liked.unwrap()["id"].is_string());
+    let again = go(
+        "reaction.set",
+        json!({"identity": i1, "target": note, "like": true}),
+    )
+    .await;
+    assert!(again.unwrap()["id"].is_null(), "liking again is a no-op");
+    let reply = go(
+        "note.publish",
+        json!({"identity": i1, "content": "re", "reply_to": note}),
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let page = go("feed.page", json!({"identity": i1})).await.unwrap();
+    let first = &page["notes"][1];
+    assert_eq!(first["id"], note.as_str());
+    assert_eq!(first["liked_by_me"], true);
+    assert_eq!(first["likes_followed"], 1);
+    assert_eq!(first["likes_total_unverified"], 1);
+    assert_eq!(first["replies_followed"], 1);
+    assert_eq!(page["notes"][0]["reply_to"], note.as_str());
+
+    let thread = go("thread.get", json!({"identity": i1, "id": reply}))
+        .await
+        .unwrap();
+    assert_eq!(thread["root"], note.as_str());
+    assert_eq!(thread["notes"].as_array().unwrap().len(), 2);
+    go("event.delete", json!({"identity": i1, "id": reply}))
+        .await
+        .unwrap();
+    let thread = go("thread.get", json!({"identity": i1, "id": note}))
+        .await
+        .unwrap();
+    assert_eq!(thread["notes"].as_array().unwrap().len(), 1);
+
+    // Another identity of this vault: no cross-identity action.
+    let share2 = go("identity.share", json!({"identity": i2})).await.unwrap()["nprofile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        go("follow.add", json!({"identity": i1, "contact": share2})).await,
+        Err(code::INVALID)
+    );
+    let reply2 = json!({"identity": i2, "content": "x", "reply_to": note});
+    assert_eq!(go("note.publish", reply2).await, Err(code::INVALID));
+    assert_eq!(
+        go("event.delete", json!({"identity": i2, "id": note})).await,
+        Err(code::INVALID)
+    );
+
+    let share1 = go("identity.share", json!({"identity": i1})).await.unwrap()["nprofile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(share1.starts_with("nprofile1"));
+
+    let stranger = nostr::key::Keys::generate().public_key();
+    let npub = nostr::nips::nip19::ToBech32::to_bech32(&stranger).unwrap();
+    let f = go("follow.add", json!({"identity": i1, "contact": npub}))
+        .await
+        .unwrap();
+    assert_eq!(f, json!({"npub": npub, "hints": []}));
+    let list = go("follow.list", json!({"identity": i1})).await.unwrap();
+    assert_eq!(list[0]["npub"], npub.as_str());
+    assert_eq!(list[0]["fingerprint"].as_str().unwrap().len(), 9);
+    go("follow.remove", json!({"identity": i1, "contact": npub}))
+        .await
+        .unwrap();
+    assert_eq!(
+        go("follow.list", json!({"identity": i1})).await.unwrap(),
+        json!([])
+    );
+    go("mute.add", json!({"identity": i1, "contact": npub}))
+        .await
+        .unwrap();
+    assert_eq!(
+        go("mute.list", json!({"identity": i1})).await.unwrap()[0]["npub"],
+        npub.as_str()
+    );
+    go("mute.remove", json!({"identity": i1, "contact": npub}))
+        .await
+        .unwrap();
+
+    go(
+        "profile.set",
+        json!({"identity": i1, "name": "Al", "about": "hi"}),
+    )
+    .await
+    .unwrap();
+    let me1 = go("identity.list", json!({})).await.unwrap()[0]["npub"].clone();
+    let prof = go("profile.get", json!({"pubkey": me1})).await.unwrap();
+    assert_eq!(
+        (prof["author"]["name"].clone(), prof["about"].clone()),
+        (json!("Al"), json!("hi"))
+    );
+
+    // Bad input.
+    let bad_id = json!({"identity": i1, "id": "nope"});
+    assert_eq!(go("thread.get", bad_id).await, Err(code::INVALID));
+    let bad_key = json!({"identity": i1, "contact": "nope"});
+    assert_eq!(go("follow.add", bad_key).await, Err(code::INVALID));
+    let empty = json!({"identity": i1, "content": "  "});
+    assert_eq!(go("note.publish", empty).await, Err(code::INVALID));
+    let other = format!(
+        "ws://{}",
+        ungov_proto::OnionV3Addr::from_public_key([8; 32])
+    );
+    let not_mine = json!({"identity": i1, "url": other});
+    assert_eq!(go("feed.relay", not_mine).await, Err(code::INVALID));
+    assert_eq!(
+        go("feed.page", json!({"identity": i1, "url": url})).await,
+        Err(code::INVALID_PARAMS)
+    );
+
+    assert_eq!(
+        go("relay.remove", json!({"identity": i1, "url": url})).await,
+        Ok(json!(true))
+    );
+    assert_eq!(
+        go("relay.remove", json!({"identity": i1, "url": url})).await,
+        Ok(json!(false))
+    );
+
+    for line in &lines {
+        assert!(!line.contains("nsec1"), "{line}");
     }
     env.daemon.shutdown().await;
 }

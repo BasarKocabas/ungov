@@ -25,6 +25,8 @@ pub struct Draft {
 
 /// Sign `draft` as `identity`, store it, and queue it for each of the identity's write relays
 /// on the Identity class. `now_ms` is Unix milliseconds; `rng` yields uniform `u64`s.
+/// Mines while holding `store`; callers that must not block use [`prepare`], [`Pending::mine`]
+/// and [`finish`] instead.
 pub fn publish(
     store: &mut Store,
     identity: i64,
@@ -34,6 +36,45 @@ pub fn publish(
     now_ms: u64,
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<Event, Error> {
+    let mined = prepare(store, identity, draft, preset, pow_bits, now_ms)?.mine()?;
+    finish(store, mined, preset, now_ms, rng)
+}
+
+/// An event ready to mine: everything that needs the store is done.
+pub struct Pending {
+    identity: i64,
+    keys: Keys,
+    draft: Draft,
+    created_at: u64,
+    pow_bits: u8,
+}
+
+/// A signed event, not yet stored or queued.
+pub struct Mined {
+    identity: i64,
+    event: Event,
+}
+
+impl Pending {
+    /// Mine and sign. Blocking and slow at high `pow_bits`; needs no lock.
+    pub fn mine(self) -> Result<Mined, Error> {
+        let event = sign(&self.keys, self.draft, self.created_at, self.pow_bits)?;
+        Ok(Mined {
+            identity: self.identity,
+            event,
+        })
+    }
+}
+
+/// Look up the key and fix `created_at` (rounded, P-5).
+pub fn prepare(
+    store: &Store,
+    identity: i64,
+    draft: Draft,
+    preset: Preset,
+    pow_bits: u8,
+    now_ms: u64,
+) -> Result<Pending, Error> {
     let keys = Keys::new(store.identity_secret(identity)?);
     let mut created_at = preset.round_created_at(now_ms / 1000);
     // A replaceable event must be newer than the stored version, or NIP-01 keeps the old one.
@@ -45,8 +86,24 @@ pub fn publish(
     {
         created_at = prev + 1;
     }
-    // shortcut: mines while the caller holds the store; move mining out of the lock if PoW goes up.
-    let event = sign(&keys, draft, created_at, pow_bits)?;
+    Ok(Pending {
+        identity,
+        keys,
+        draft,
+        created_at,
+        pow_bits,
+    })
+}
+
+/// Store the event locally and queue one outbox row per write relay with a random delay (P-6).
+pub fn finish(
+    store: &mut Store,
+    mined: Mined,
+    preset: Preset,
+    now_ms: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<Event, Error> {
+    let Mined { identity, event } = mined;
     match ingest::ingest(store, &event.as_json(), None, now_ms / 1000)? {
         Ingested::Stored(_) | Ingested::Duplicate => {}
         other => return Err(Error::NotStored(format!("{other:?}"))),
