@@ -20,6 +20,8 @@ struct Env {
     sock: PathBuf,
     made: Arc<AtomicUsize>,
     daemon: Arc<Daemon>,
+    /// The transport every unlock gets; no routes unless a test adds one.
+    transport: Arc<LoopbackTransport>,
 }
 
 fn start(uid: u32) -> Env {
@@ -27,14 +29,15 @@ fn start(uid: u32) -> Env {
     let sock = dir.path().join("core.sock");
     let made = Arc::new(AtomicUsize::new(0));
     let counter = made.clone();
+    let transport = Arc::new(LoopbackTransport::new());
+    let shared = transport.clone();
     let daemon = Daemon::new(Options {
         data_dir: dir.path().join("data"),
         own_uid: uid,
         kdf: || Ok(ungov_core::vault::FLOOR),
         make_transport: Box::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
-            // No routes: every relay is unreachable, as with the network down.
-            Ok(Arc::new(LoopbackTransport::new()) as Arc<dyn Transport>)
+            Ok(shared.clone() as Arc<dyn Transport>)
         }),
         engine: EngineConfig::default(),
         policy: ungov_core::Policy {
@@ -50,6 +53,7 @@ fn start(uid: u32) -> Env {
         sock,
         made,
         daemon,
+        transport,
     }
 }
 
@@ -473,4 +477,67 @@ async fn social_methods_over_ipc() {
         assert!(!line.contains("nsec1"), "{line}");
     }
     env.daemon.shutdown().await;
+}
+
+/// `vault.lock` must not wait for a relay read in progress: a relay that accepts the connection
+/// and never answers holds `thread.get` until its timeout, yet lock returns at once and the read
+/// is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_does_not_wait_for_a_hanging_relay() {
+    let env = start(me());
+    let hang = env.dir.path().join("hang.sock");
+    let listener = tokio::net::UnixListener::bind(&hang).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let seen = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            held.push(stream); // never answer, never close
+        }
+    });
+    let addr = ungov_proto::OnionV3Addr::from_public_key([5; 32]);
+    let url: ungov_proto::OnionUrl = format!("ws://{addr}").parse().unwrap();
+    env.transport
+        .route(ungov_transport::PeerAddr::OnionV3(addr), url.port(), &hang);
+
+    ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
+    let id = ok(&env.sock, "identity.create", json!({})).await["id"].clone();
+    let relay = json!({"identity": id, "url": url.to_string(), "read": true, "write": false});
+    ok(&env.sock, "relay.add", relay).await;
+
+    // An unknown event: thread.get goes to the hanging relay for it.
+    let sock = env.sock.clone();
+    let missing = "09".repeat(32);
+    let read = tokio::spawn(async move {
+        call(&sock, "thread.get", json!({"identity": id, "id": missing}))
+            .await
+            .1
+    });
+    ungov_core_wait(|| accepted.load(Ordering::SeqCst) > 0).await;
+
+    let started = std::time::Instant::now();
+    ok(&env.sock, "vault.lock", json!({})).await;
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "lock waited {took:?}"
+    );
+
+    // The read was stopped by the lock and fails cleanly instead of running on.
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("read stopped with the lock")
+        .unwrap();
+    assert_eq!(r, Err(code::LOCKED));
+}
+
+async fn ungov_core_wait(mut cond: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the read never reached the relay");
 }
