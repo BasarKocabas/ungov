@@ -1,1 +1,425 @@
 //! IPC message types and a client. No network dependencies.
+//!
+//! JSON-RPC 2.0 over a Unix socket, one JSON object per line, at most [`MAX_LINE`] bytes
+//! (guide 10.6). No result type carries a secret key (INV-3); a passphrase only ever travels
+//! from client to daemon, as [`Passphrase`].
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use zeroize::Zeroizing;
+
+/// Longest line either side accepts, newline excluded.
+pub const MAX_LINE: usize = 1 << 20;
+
+/// Error codes: JSON-RPC's own, then the daemon's (-32000 and below).
+pub mod code {
+    pub const PARSE: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL: i64 = -32603;
+    pub const LOCKED: i64 = -32001;
+    pub const WRONG_PASSPHRASE: i64 = -32002;
+    pub const NO_VAULT: i64 = -32003;
+    pub const VAULT_EXISTS: i64 = -32004;
+    /// Input the daemon refuses (bad URL, unknown identity, ...).
+    pub const INVALID: i64 = -32005;
+}
+
+/// A request as the daemon reads it. Fields borrow from the line, so `params` (which may hold
+/// a passphrase) is parsed once, straight into its typed struct, never into a `Value`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request<'a> {
+    pub jsonrpc: &'a str,
+    pub id: u64,
+    pub method: &'a str,
+    #[serde(borrow, default)]
+    pub params: Option<&'a RawValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message} (code {code})")]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// One response line (without the newline). `id` is `None` when the request had none we
+/// could read.
+pub fn response_line<R: Serialize>(id: Option<u64>, result: Result<R, RpcError>) -> String {
+    #[derive(Serialize)]
+    struct Out<R> {
+        jsonrpc: &'static str,
+        id: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<R>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<RpcError>,
+    }
+    let (result, error) = match result {
+        Ok(r) => (Some(r), None),
+        Err(e) => (None, Some(e)),
+    };
+    let out = Out {
+        jsonrpc: "2.0",
+        id,
+        result,
+        error,
+    };
+    serde_json::to_string(&out).unwrap_or_else(|_| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":{},"message":"internal error"}}}}"#,
+            code::INTERNAL
+        )
+    })
+}
+
+/// A passphrase in transit. Serialises as a plain string; never printed by `Debug`.
+#[derive(Debug)]
+pub struct Passphrase(pub SecretString);
+
+impl Serialize for Passphrase {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0.expose_secret())
+    }
+}
+
+impl<'de> Deserialize<'de> for Passphrase {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        SecretString::deserialize(d).map(Self)
+    }
+}
+
+// ---- params ----
+
+/// For methods without parameters.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoParams {}
+
+/// `vault.create`, `vault.unlock`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassParams {
+    pub passphrase: Passphrase,
+}
+
+/// `vault.change_passphrase`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangePassphrase {
+    pub old: Passphrase,
+    pub new: Passphrase,
+}
+
+/// `identity.create`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityCreate {
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// `identity.export`: NIP-49, encrypted with the vault passphrase, which is checked again.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityExport {
+    pub id: i64,
+    pub passphrase: Passphrase,
+}
+
+/// `relay.list`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityRef {
+    pub identity: i64,
+}
+
+/// `relay.add`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayAdd {
+    pub identity: i64,
+    pub url: String,
+    pub read: bool,
+    pub write: bool,
+}
+
+// ---- results ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultState {
+    None,
+    Locked,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Network {
+    /// No Tor client exists (the daemon is locked).
+    Off,
+    Bootstrapping {
+        percent: u8,
+    },
+    Ready,
+    Offline {
+        reason: String,
+    },
+}
+
+/// `status.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub vault: VaultState,
+    pub network: Network,
+}
+
+/// `identity.list`, `identity.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    pub id: i64,
+    pub label: Option<String>,
+    pub npub: String,
+}
+
+/// `relay.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayInfo {
+    pub url: String,
+    pub read: bool,
+    pub write: bool,
+}
+
+/// `identity.export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exported {
+    pub ncryptsec: String,
+}
+
+// ---- client ----
+
+/// `$XDG_RUNTIME_DIR/ungov/core.sock`; `None` without `XDG_RUNTIME_DIR` (no `/tmp` fallback,
+/// where another user could squat the path).
+pub fn default_socket() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
+    Some(PathBuf::from(dir).join("ungov/core.sock"))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("cannot reach the daemon: {0}")]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Rpc(#[from] RpcError),
+    #[error("bad response from the daemon: {0}")]
+    Protocol(String),
+}
+
+/// Blocking client; one request at a time.
+pub struct Client {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next_id: u64,
+}
+
+impl Client {
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        let writer = UnixStream::connect(path)?;
+        Ok(Self {
+            reader: BufReader::new(writer.try_clone()?),
+            writer,
+            next_id: 0,
+        })
+    }
+
+    pub fn call<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        #[derive(Serialize)]
+        struct Out<'a, P> {
+            jsonrpc: &'static str,
+            id: u64,
+            method: &'a str,
+            params: &'a P,
+        }
+        #[derive(Deserialize)]
+        struct In {
+            id: Option<u64>,
+            result: Option<Box<RawValue>>,
+            error: Option<RpcError>,
+        }
+        self.next_id += 1;
+        // Sized up front so a passphrase is not left behind in a freed smaller buffer.
+        let mut buf = Zeroizing::new(Vec::with_capacity(4096));
+        let out = Out {
+            jsonrpc: "2.0",
+            id: self.next_id,
+            method,
+            params,
+        };
+        serde_json::to_writer(&mut *buf, &out).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        buf.push(b'\n');
+        self.writer.write_all(&buf)?;
+
+        let mut line = Vec::new();
+        (&mut self.reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Err(ClientError::Protocol(if line.is_empty() {
+                "connection closed".into()
+            } else {
+                "response too long or cut off".into()
+            }));
+        }
+        let resp: In =
+            serde_json::from_slice(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if let Some(e) = resp.error {
+            return Err(e.into());
+        }
+        if resp.id != Some(self.next_id) {
+            return Err(ClientError::Protocol("response id does not match".into()));
+        }
+        let raw = resp.result.as_deref().map_or("null", RawValue::get);
+        serde_json::from_str(raw).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Phase 3 acceptance: no response type contains a secret-key field.
+    #[test]
+    fn no_result_type_has_a_secret_field() {
+        let samples = [
+            json!(Status {
+                vault: VaultState::Unlocked,
+                network: Network::Off
+            }),
+            json!(Network::Bootstrapping { percent: 5 }),
+            json!(Network::Ready),
+            json!(Network::Offline { reason: "x".into() }),
+            json!(IdentityInfo {
+                id: 1,
+                label: Some("a".into()),
+                npub: "npub1".into()
+            }),
+            json!(RelayInfo {
+                url: "ws://x.onion".into(),
+                read: true,
+                write: true
+            }),
+            json!(Exported {
+                ncryptsec: "ncryptsec1".into()
+            }),
+            json!(RpcError::new(1, "m")),
+        ];
+        fn keys(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => {
+                    for (k, v) in m {
+                        out.push(k.to_lowercase());
+                        keys(v, out);
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        samples.iter().for_each(|s| keys(s, &mut all));
+        assert!(all.contains(&"npub".to_string()), "walker sees fields");
+        for k in all {
+            for bad in ["secret", "seckey", "nsec", "private", "passphrase"] {
+                assert!(!k.contains(bad), "result field {k:?}");
+            }
+            assert_ne!(k, "sk");
+        }
+    }
+
+    #[test]
+    fn passphrase_is_redacted_and_round_trips() {
+        let p = PassParams {
+            passphrase: Passphrase(SecretString::from("hunter2")),
+        };
+        assert!(!format!("{p:?}").contains("hunter2"));
+        let line = serde_json::to_string(&p).unwrap();
+        let back: PassParams = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.passphrase.0.expose_secret(), "hunter2");
+    }
+
+    #[test]
+    fn request_borrows_params_and_refuses_extra_fields() {
+        let line =
+            r#"{"jsonrpc":"2.0","id":7,"method":"vault.unlock","params":{"passphrase":"p"}}"#;
+        let r: Request = serde_json::from_str(line).unwrap();
+        assert_eq!((r.id, r.method), (7, "vault.unlock"));
+        let p: PassParams = serde_json::from_str(r.params.unwrap().get()).unwrap();
+        assert_eq!(p.passphrase.0.expose_secret(), "p");
+        assert!(
+            serde_json::from_str::<Request>(r#"{"jsonrpc":"2.0","id":1,"method":"a","x":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<IdentityCreate>(r#"{"lable":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn client_reads_result_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            for reply in [
+                response_line(
+                    Some(1),
+                    Ok(Exported {
+                        ncryptsec: "n".into(),
+                    }),
+                ),
+                response_line::<()>(Some(2), Err(RpcError::new(code::LOCKED, "locked"))),
+            ] {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                w.write_all(reply.as_bytes()).unwrap();
+                w.write_all(b"\n").unwrap();
+            }
+        });
+        let mut c = Client::connect(&path).unwrap();
+        let e: Exported = c.call("identity.export", &NoParams {}).unwrap();
+        assert_eq!(e.ncryptsec, "n");
+        let err = c.call::<_, ()>("identity.list", &NoParams {}).unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Rpc(RpcError {
+                code: code::LOCKED,
+                ..
+            })
+        ));
+        server.join().unwrap();
+    }
+}

@@ -146,6 +146,7 @@ media specs are vendored at the start of the phase that needs them.
 | `argon2` 0.6.0, `chacha20poly1305` 0.11.0, `hkdf` 0.13.0, `sha2` 0.11.1 | Vault (guide 10.2): Argon2id passphrase KDF, XChaCha20-Poly1305 key wrap, HKDF-SHA256 sub-keys. RustCrypto, as section 5 names; R-3 forbids our own. | No |
 | `zeroize` 1.9.2, `secrecy` 0.10.3 | Wipe the data key, wrapping key, SQLCipher key string and passphrases from memory (guide 10.2). | No |
 
+| `ungov-ipc` deps: `serde`, `serde_json` (`raw_value`), `secrecy` (`serde`), `zeroize`, `thiserror` | IPC types and blocking client (guide 10.6). Requests are parsed with borrowed `RawValue` params so a passphrase goes straight into a `SecretString`. All already pinned. | No (Unix socket only) |
 | `negentropy` 0.5.3 | NIP-77 set reconciliation, relay side (`ungov-relay`) and client sync (`ungov-core`). Section 5 names it. | No |
 Each crate gets its row when first used.
 

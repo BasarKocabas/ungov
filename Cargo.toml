@@ -17,6 +17,8 @@ unsafe_code = "deny"
 ungov-proto = { path = "crates/ungov-proto" }
 ungov-relay = { path = "crates/ungov-relay" }
 ungov-transport = { path = "crates/ungov-transport" }
+ungov-core = { path = "crates/ungov-core" }
+ungov-ipc = { path = "crates/ungov-ipc" }
 
 
 # Never "all-nips".
@@ -50,6 +52,7 @@ gpui = "=0.2.2"
 proptest = "=1.12.0"
 criterion = { version = "=0.8.2", default-features = false }
 tempfile = "=3.27.0"
+rustix = { version = "=1.1.6", default-features = false, features = ["std"] }
 
 # Pins above are recorded ahead of first use (phase 0, task 2); the allow stays (owner, 2026-11-21).
 [workspace.lints.cargo]
