@@ -136,6 +136,8 @@ pub struct Stats {
     pub events_rejected: AtomicU64,
     pub reqs: AtomicU64,
     pub connections: AtomicUsize,
+    /// Negentropy items held by open NIP-77 sessions, across all connections.
+    pub negentropy_items: AtomicUsize,
 }
 
 enum Job {

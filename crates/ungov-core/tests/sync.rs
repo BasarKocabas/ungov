@@ -1,0 +1,233 @@
+//! Phase 3 acceptance for the sync engine, against instrumented relays (guide 14.4).
+
+mod harness;
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use harness::{Net, wait_until};
+use nostr::event::{Event, Kind, Tag};
+use secrecy::SecretString;
+use ungov_core::sync::outbox::os_rng;
+use ungov_core::sync::{Draft, EngineConfig, publish};
+use ungov_core::{Core, Identity, vault};
+use ungov_proto::policy::Preset;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn cfg() -> EngineConfig {
+    EngineConfig {
+        preset: Preset::Fast,
+        resync: Duration::from_secs(1),
+        poll: Duration::from_millis(100),
+    }
+}
+
+fn pass() -> SecretString {
+    SecretString::from("pw")
+}
+
+fn vault_at(dir: &std::path::Path) -> Core {
+    let mut core = Core::new(dir).unwrap();
+    core.create(&pass(), vault::FLOOR).unwrap();
+    core
+}
+
+fn identity_on_all(core: &Core, net: &Net, label: &str) -> Identity {
+    let mut s = core.store().unwrap();
+    let id = s.identity_create(Some(label), now_ms() / 1000).unwrap();
+    for r in &net.relays {
+        s.relay_add(id.id, &r.url, true, true).unwrap();
+    }
+    id
+}
+
+fn post(core: &Core, id: &Identity, kind: Kind, content: &str, tags: Vec<Tag>) -> Event {
+    let draft = Draft {
+        kind,
+        content: content.into(),
+        tags,
+    };
+    publish(
+        &mut core.store().unwrap(),
+        id.id,
+        draft,
+        Preset::Fast,
+        0,
+        now_ms(),
+        &mut os_rng,
+    )
+    .unwrap()
+}
+
+fn sent_everywhere(core: &Core, id: &Identity) -> bool {
+    let s = core.store().unwrap();
+    s.relays(id.id).unwrap().iter().all(|r| {
+        s.outbox_pending(id.id, "identity", r.id)
+            .unwrap()
+            .is_empty()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn withheld_note_still_arrives_and_is_repaired() {
+    let net = Net::new(3).await;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    net.relays[2].withhold(true);
+
+    let mut a = vault_at(dirs.0.path());
+    let alice = identity_on_all(&a, &net, "alice");
+    let r_tags = net
+        .relays
+        .iter()
+        .map(|r| Tag::parse(["r", &r.url.to_string()]).unwrap())
+        .collect();
+    post(&a, &alice, Kind::RelayList, "", r_tags);
+    let note = post(&a, &alice, Kind::TextNote, "hello from alice", vec![]);
+    a.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("alice's outbox to drain", || sent_everywhere(&a, &alice)).await;
+    assert!(
+        !net.relays[2].offers(&note.id).is_empty(),
+        "relay 3 got the note and dropped it"
+    );
+
+    let mut b = vault_at(dirs.1.path());
+    let bob = identity_on_all(&b, &net, "bob");
+    b.store()
+        .unwrap()
+        .follow_add(bob.id, &alice.pubkey)
+        .unwrap();
+    b.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("bob to receive the note", || {
+        b.store().unwrap().event(&note.id).unwrap().is_some()
+    })
+    .await;
+
+    // Bob repairs relay 3 with alice's note on a Oneshot connection: nothing else on it.
+    wait_until("bob's oneshot repair", || {
+        net.relays[2]
+            .offers(&note.id)
+            .iter()
+            .any(|c| c.events.len() == 1 && c.filters.is_empty() && !c.open)
+    })
+    .await;
+    // Alice repairs her own note on her Identity connection (a second offer on it).
+    wait_until("alice's own repair", || {
+        net.relays[2]
+            .offers(&note.id)
+            .iter()
+            .any(|c| c.events.iter().filter(|e| e.2 == note.id).count() >= 2)
+    })
+    .await;
+
+    net.assert_feed_class();
+    net.assert_inv6(&[alice.pubkey]);
+    net.assert_inv6(&[bob.pubkey]);
+
+    a.lock().await;
+    b.lock().await;
+    wait_until("every connection to close", || net.open_connections() == 0).await;
+    let total = net.total_connections();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        net.total_connections(),
+        total,
+        "a locked core opened a connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identities_in_one_vault_never_share_a_connection() {
+    let net = Net::new(3).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = vault_at(dir.path());
+    let x = identity_on_all(&core, &net, "x");
+    let y = identity_on_all(&core, &net, "y");
+    let nx = post(&core, &x, Kind::TextNote, "from x", vec![]);
+    let ny = post(&core, &y, Kind::TextNote, "from y", vec![]);
+    // A reply by y to x would name both in one event; INV-6 forbids that, so none is made here.
+    core.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("both outboxes to drain", || {
+        sent_everywhere(&core, &x) && sent_everywhere(&core, &y)
+    })
+    .await;
+    wait_until("feeds of both identities on every relay", || {
+        net.relays.iter().all(|r| {
+            let read = |k| {
+                r.conns().iter().any(|c| {
+                    c.filters
+                        .iter()
+                        .any(|f| f.authors.iter().flatten().any(|a| *a == k))
+                })
+            };
+            read(x.pubkey) && read(y.pubkey)
+        })
+    })
+    .await;
+    net.assert_inv6(&[x.pubkey, y.pubkey]);
+    net.assert_feed_class();
+    // Each identity's notes reached every relay on its own connections.
+    for r in &net.relays {
+        assert!(!r.offers(&nx.id).is_empty() && !r.offers(&ny.id).is_empty());
+    }
+
+    core.lock().await;
+    wait_until("every connection to close", || net.open_connections() == 0).await;
+
+    // Restarted with no transport at all: the feed is served from local data.
+    let total = net.total_connections();
+    let mut again = Core::new(dir.path()).unwrap();
+    again.unlock(&pass()).unwrap();
+    {
+        let s = again.store().unwrap();
+        assert_eq!(s.event(&nx.id).unwrap().unwrap().content, "from x");
+        assert_eq!(s.event(&ny.id).unwrap().unwrap().content, "from y");
+    }
+    again.lock().await;
+    assert_eq!(net.total_connections(), total);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pow_refusal_is_remined_once() {
+    let net = Net::with(1, |cfg| cfg.pow.default_min_bits = 8).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = vault_at(dir.path());
+    let alice = identity_on_all(&core, &net, "alice");
+    let note = post(&core, &alice, Kind::TextNote, "cheap", vec![]); // mined at 0 bits
+    core.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("the re-mined note to be accepted", || {
+        sent_everywhere(&core, &alice)
+    })
+    .await;
+
+    let offered: Vec<_> = net.relays[0]
+        .conns()
+        .into_iter()
+        .flat_map(|c| c.events)
+        .collect();
+    assert_eq!(offered[0].2, note.id, "the original went first");
+    let remined = offered
+        .iter()
+        .map(|e| e.2)
+        .find(|id| *id != note.id)
+        .expect("a re-mined copy");
+    let stored = core.store().unwrap().event(&remined).unwrap().unwrap();
+    assert!(ungov_proto::pow::meets(&stored, 8));
+    assert_eq!(
+        (stored.content.as_str(), stored.created_at),
+        ("cheap", note.created_at)
+    );
+    // Resyncs must not offer either version again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let again: Vec<_> = net.relays[0]
+        .conns()
+        .into_iter()
+        .flat_map(|c| c.events)
+        .collect();
+    assert_eq!(again.len(), offered.len(), "no re-offer loop: {again:?}");
+    core.lock().await;
+}

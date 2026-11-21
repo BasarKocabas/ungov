@@ -1,0 +1,195 @@
+//! Publishing: sign, store locally, queue per write relay with a random delay (guide 10.5,
+//! P-5, P-6). Clock and randomness are passed in so the bounds can be tested.
+
+use std::ops::RangeInclusive;
+use std::time::Duration;
+
+use nostr::event::{Event, EventBuilder, FinalizeUnsignedEvent, Kind, SignEvent, Tag};
+use nostr::key::Keys;
+use nostr::types::Timestamp;
+use ungov_proto::policy::Preset;
+use ungov_proto::pow;
+
+use crate::Error;
+use crate::ingest::{self, Ingested};
+use crate::store::Store;
+use crate::sync::isolation::Class;
+
+/// What the user wants to publish; the core adds timestamp, PoW and signature.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub kind: Kind,
+    pub content: String,
+    pub tags: Vec<Tag>,
+}
+
+/// Sign `draft` as `identity`, store it, and queue it for each of the identity's write relays
+/// on the Identity class. `now_ms` is Unix milliseconds; `rng` yields uniform `u64`s.
+pub fn publish(
+    store: &mut Store,
+    identity: i64,
+    draft: Draft,
+    preset: Preset,
+    pow_bits: u8,
+    now_ms: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<Event, Error> {
+    let keys = Keys::new(store.identity_secret(identity)?);
+    let created_at = preset.round_created_at(now_ms / 1000);
+    // shortcut: mines while the caller holds the store; move mining out of the lock if PoW goes up.
+    let event = sign(&keys, draft, created_at, pow_bits)?;
+    match ingest::ingest(store, &event.as_json(), None, now_ms / 1000)? {
+        Ingested::Stored(_) | Ingested::Duplicate => {}
+        other => return Err(Error::NotStored(format!("{other:?}"))),
+    }
+    for relay in store.relays(identity)?.into_iter().filter(|r| r.write) {
+        let delay = uniform_ms(preset.public_delay(), rng);
+        store.outbox_add(
+            identity,
+            Class::Identity.as_str(),
+            relay.id,
+            &event,
+            now_ms + delay,
+        )?;
+    }
+    Ok(event)
+}
+
+/// Build, mine and sign. Never emits a `client` tag (P-3), whatever the draft holds.
+pub(crate) fn sign(
+    keys: &Keys,
+    draft: Draft,
+    created_at: u64,
+    pow_bits: u8,
+) -> Result<Event, Error> {
+    let tags = draft.tags.into_iter().filter(|t| t.kind() != "client");
+    let unsigned = EventBuilder::new(draft.kind, draft.content)
+        .tags(tags)
+        .custom_created_at(Timestamp::from_secs(created_at))
+        .finalize_unsigned(keys.public_key());
+    keys.sign_event(pow::mine(unsigned, pow_bits))
+        .map_err(|_| Error::Sign)
+}
+
+/// The same event mined to `pow_bits`, for a relay that asked for more work (`pow:`).
+pub(crate) fn remine(keys: &Keys, event: &Event, pow_bits: u8) -> Result<Event, Error> {
+    let draft = Draft {
+        kind: event.kind,
+        content: event.content.clone(),
+        tags: event
+            .tags
+            .iter()
+            .filter(|t| t.kind() != "nonce")
+            .cloned()
+            .collect(),
+    };
+    sign(keys, draft, event.created_at.as_secs(), pow_bits)
+}
+
+/// A delay drawn uniformly from `range`, in milliseconds.
+pub(crate) fn uniform_ms(range: RangeInclusive<Duration>, rng: &mut dyn FnMut() -> u64) -> u64 {
+    let lo = range.start().as_millis() as u64;
+    let hi = range.end().as_millis() as u64;
+    // Modulo bias is below 2^-40 for these spans.
+    lo + rng() % (hi - lo + 1)
+}
+
+/// Production randomness for [`publish`].
+pub fn os_rng() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("system randomness");
+    u64::from_le_bytes(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretBox;
+
+    use super::*;
+
+    const NOW_MS: u64 = 1_700_000_123_456;
+
+    fn store() -> (tempfile::TempDir, Store, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(
+            &dir.path().join("main.db"),
+            &SecretBox::new(Box::new([3; 32])),
+        )
+        .unwrap();
+        let id = s.identity_create(None, 1).unwrap().id;
+        for (n, write) in [(1u8, true), (2, true), (3, false)] {
+            let url = format!(
+                "ws://{}/",
+                ungov_proto::OnionV3Addr::from_public_key([n; 32])
+            );
+            s.relay_add(id, &url.parse().unwrap(), true, write).unwrap();
+        }
+        (dir, s, id)
+    }
+
+    fn draft() -> Draft {
+        Draft {
+            kind: Kind::TextNote,
+            content: "hello".into(),
+            tags: vec![
+                Tag::parse(["client", "leaky app"]).unwrap(),
+                Tag::hashtag("ok"),
+            ],
+        }
+    }
+
+    #[test]
+    fn delays_stay_within_the_preset() {
+        for preset in [Preset::Fast, Preset::Balanced, Preset::Paranoid] {
+            let range = preset.public_delay();
+            for fixed in [0, 1, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+                let (_d, mut s, id) = store();
+                let e = publish(&mut s, id, draft(), preset, 0, NOW_MS, &mut || fixed).unwrap();
+                let rows: Vec<_> = s
+                    .relays(id)
+                    .unwrap()
+                    .iter()
+                    .flat_map(|r| s.outbox_pending(id, "identity", r.id).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 2, "only write relays get a row");
+                for r in rows {
+                    let delay = Duration::from_millis(r.not_before - NOW_MS);
+                    assert!(range.contains(&delay), "{preset:?} {delay:?}");
+                    assert_eq!(r.event_raw, e.as_json());
+                }
+            }
+        }
+        // The draw covers both ends of the range.
+        let r = Preset::Balanced.public_delay();
+        assert_eq!(uniform_ms(r.clone(), &mut || 0), 2_000);
+        assert_eq!(uniform_ms(r, &mut || 18_000), 20_000);
+    }
+
+    #[test]
+    fn published_events_are_rounded_tagless_and_mined() {
+        let (_d, mut s, id) = store();
+        for preset in [Preset::Fast, Preset::Paranoid] {
+            let e = publish(&mut s, id, draft(), preset, 8, NOW_MS, &mut os_rng).unwrap();
+            let g = preset.created_at_granularity();
+            assert_eq!(e.created_at.as_secs() % g, 0);
+            assert!(NOW_MS / 1000 - e.created_at.as_secs() < g);
+            assert!(e.tags.iter().all(|t| t.kind() != "client"));
+            assert!(e.tags.iter().any(|t| t.kind() == "t"));
+            assert!(pow::meets(&e, 8));
+            assert!(e.verify().is_ok());
+            assert!(s.event(&e.id).unwrap().is_some(), "stored locally");
+
+            let keys = Keys::new(s.identity_secret(id).unwrap());
+            let harder = remine(&keys, &e, 10).unwrap();
+            assert!(pow::meets(&harder, 10));
+            assert_eq!(
+                (harder.created_at, &harder.content),
+                (e.created_at, &e.content)
+            );
+            assert_eq!(
+                harder.tags.iter().filter(|t| t.kind() == "nonce").count(),
+                1
+            );
+        }
+    }
+}

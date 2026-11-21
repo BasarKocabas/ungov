@@ -5796,8 +5796,10 @@ version = "0.0.0"
 dependencies = [
  "argon2",
  "chacha20poly1305 0.11.0",
+ "futures-util",
  "getrandom 0.4.3",
  "hkdf",
+ "negentropy",
  "nostr",
  "rusqlite",
  "secrecy",
@@ -5806,7 +5808,11 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
  "ungov-proto",
+ "ungov-relay",
+ "ungov-transport",
  "zeroize",
 ]
 

@@ -727,3 +727,34 @@ async fn negentropy_limits_and_errors() {
     let m = c.recv().await;
     assert_eq!(m[0], "NEG-ERR", "{m}");
 }
+
+#[tokio::test]
+async fn negentropy_sessions_and_memory_are_bounded() {
+    let h = Harness::new(|cfg| {
+        cfg.limits.max_negentropy_sessions = 1;
+        cfg.limits.max_negentropy_items_total = 3;
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    for i in 0..2 {
+        assert!(c.publish(&note(&k, 1, &format!("n{i}"), vec![])).await.0);
+    }
+    let open = |sub: &str| json!(["NEG-OPEN", sub, {"kinds": [1]}, "6100"]);
+    c.send(open("a")).await;
+    assert_eq!(c.recv().await[0], "NEG-MSG");
+    // A second session on this connection is refused.
+    c.send(open("b")).await;
+    let m = c.recv().await;
+    assert_eq!(m[0], "NEG-ERR");
+    assert!(m[2].as_str().unwrap().starts_with("rate-limited:"), "{m}");
+    // Another connection would exceed the relay-wide budget (2 held + 2 > 3).
+    let mut d = h.client().await;
+    d.send(open("x")).await;
+    let m = d.recv().await;
+    assert!(m[2].as_str().unwrap().contains("busy"), "{m}");
+    // Closing gives the budget back.
+    c.send(json!(["NEG-CLOSE", "a"])).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.send(open("x")).await;
+    assert_eq!(d.recv().await[0], "NEG-MSG");
+}

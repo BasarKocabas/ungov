@@ -9,9 +9,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use nostr::event::{Event, EventId, Kind};
+use nostr::filter::{Filter, MatchEventOptions};
 use nostr::key::{Keys, PublicKey, SecretKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use secrecy::{ExposeSecret, SecretBox};
+use ungov_proto::OnionUrl;
 use zeroize::Zeroizing;
 
 use crate::Error;
@@ -68,9 +70,15 @@ CREATE TABLE IF NOT EXISTS mute (
 );
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY, identity_id INTEGER NOT NULL, class TEXT NOT NULL,
-  relay_id INTEGER NOT NULL, event_raw TEXT NOT NULL, not_before INTEGER NOT NULL,
+  relay_id INTEGER NOT NULL, event_id BLOB NOT NULL, event_raw TEXT NOT NULL,
+  not_before INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, last_error TEXT
 );
+-- Events re-mined after a `pow:` refusal: repair never offers either version (guide 10.5).
+CREATE TABLE IF NOT EXISTS remined (
+  old_id BLOB NOT NULL, new_id BLOB NOT NULL, PRIMARY KEY (old_id, new_id)
+);
+CREATE INDEX IF NOT EXISTS remined_new ON remined (new_id);
 CREATE TABLE IF NOT EXISTS sync_state (
   identity_id INTEGER NOT NULL, relay_id INTEGER NOT NULL, class TEXT NOT NULL,
   filter_hash BLOB NOT NULL, last_synced_at INTEGER NOT NULL,
@@ -220,6 +228,347 @@ impl Store {
             .optional()?;
         let bytes = bytes.ok_or(Error::NoSuchIdentity)?;
         SecretKey::from_slice(&bytes).map_err(|_| Error::BadDatabase)
+    }
+}
+
+/// A relay attached to an identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRow {
+    pub id: i64,
+    pub url: OnionUrl,
+    pub read: bool,
+    pub write: bool,
+}
+
+/// A queued publication (guide 10.5 "Outbox").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub identity_id: i64,
+    pub class: String,
+    pub relay_id: i64,
+    pub event_raw: String,
+    /// Unix milliseconds.
+    pub not_before: u64,
+    pub attempts: u32,
+}
+
+impl Store {
+    /// Attach `url` to an identity (or update its read/write flags). Returns the relay ID.
+    pub fn relay_add(
+        &mut self,
+        identity: i64,
+        url: &OnionUrl,
+        read: bool,
+        write: bool,
+    ) -> Result<i64, Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO relay (url) VALUES (?)",
+            [url.to_string()],
+        )?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM relay WHERE url = ?",
+            [url.to_string()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO identity_relay (identity_id, relay_id, can_read, can_write, is_inbox)
+             VALUES (?, ?, ?, ?, 0)
+             ON CONFLICT (identity_id, relay_id) DO UPDATE
+               SET can_read = excluded.can_read, can_write = excluded.can_write",
+            params![identity, id, read, write],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn relays(&self, identity: i64) -> Result<Vec<RelayRow>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT r.id, r.url, ir.can_read, ir.can_write FROM identity_relay ir
+             JOIN relay r ON r.id = ir.relay_id WHERE ir.identity_id = ? ORDER BY r.id",
+        )?;
+        let rows = stmt.query_map([identity], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get(2)?,
+                r.get(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, url, read, write) = row?;
+            let url = url.parse().map_err(|_| Error::BadDatabase)?;
+            Ok(RelayRow {
+                id,
+                url,
+                read,
+                write,
+            })
+        })
+        .collect()
+    }
+
+    /// Follow `pubkey`. Refuses the vault's own identities: the follow would put both keys in
+    /// one Feed filter (INV-6).
+    pub fn follow_add(&mut self, identity: i64, pubkey: &PublicKey) -> Result<(), Error> {
+        if self.identity_by_pubkey(pubkey)?.is_some() {
+            return Err(Error::LinksIdentities);
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO follow (identity_id, pubkey) VALUES (?, ?)",
+            params![identity, pubkey.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn follows(&self, identity: i64) -> Result<Vec<PublicKey>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT pubkey FROM follow WHERE identity_id = ? ORDER BY pubkey")?;
+        let rows = stmt.query_map([identity], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|pk| PublicKey::from_slice(&pk?).map_err(|_| Error::BadDatabase))
+            .collect()
+    }
+
+    /// `(created_at, id)` of stored events matching `filter`, for NIP-77.
+    // shortcut: narrows by kinds and authors in SQL, the rest in Rust; add tag SQL if feeds grow large.
+    pub fn events_matching(&self, filter: &Filter) -> Result<Vec<(u64, [u8; 32])>, Error> {
+        let mut sql = String::from("SELECT raw FROM event WHERE 1");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(kinds) = filter.kinds.as_ref().filter(|k| !k.is_empty()) {
+            sql.push_str(&format!(
+                " AND kind IN ({})",
+                vec!["?"; kinds.len()].join(",")
+            ));
+            args.extend(kinds.iter().map(|k| i64::from(k.as_u16()).into()));
+        }
+        if let Some(authors) = filter.authors.as_ref().filter(|a| !a.is_empty()) {
+            sql.push_str(&format!(
+                " AND pubkey IN ({})",
+                vec!["?"; authors.len()].join(",")
+            ));
+            args.extend(authors.iter().map(|a| a.as_bytes().to_vec().into()));
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let event = Event::from_json(raw?).map_err(|_| Error::BadDatabase)?;
+            if filter.match_event(&event, MatchEventOptions::new()) {
+                out.push((event.created_at.as_secs(), event.id.to_bytes()));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn event(&self, id: &EventId) -> Result<Option<Event>, Error> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached("SELECT raw FROM event WHERE id = ?")?
+            .query_row([id.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?;
+        raw.map(|r| Event::from_json(r).map_err(|_| Error::BadDatabase))
+            .transpose()
+    }
+
+    /// Write relays an author announced in their stored kind 10002 (NIP-65): `r` tags with
+    /// no marker or with `write`.
+    pub fn author_write_relays(&self, author: &PublicKey) -> Result<Vec<String>, Error> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached("SELECT raw FROM event WHERE pubkey = ? AND kind = 10002")?
+            .query_row([author.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?;
+        let Some(raw) = raw else { return Ok(vec![]) };
+        let event = Event::from_json(raw).map_err(|_| Error::BadDatabase)?;
+        Ok(event
+            .tags
+            .iter()
+            .filter_map(|t| match t.as_slice() {
+                [r, url] if r == "r" => Some(url.clone()),
+                [r, url, m] if r == "r" && m == "write" => Some(url.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Whether `pubkey` belongs to one of this vault's identities.
+    pub fn identity_by_pubkey(&self, pubkey: &PublicKey) -> Result<Option<i64>, Error> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT id FROM identity WHERE pubkey = ?")?
+            .query_row([pubkey.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn outbox_add(
+        &mut self,
+        identity: i64,
+        class: &str,
+        relay: i64,
+        event: &Event,
+        not_before: u64,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT INTO outbox (identity_id, class, relay_id, event_id, event_raw, not_before, state)
+             VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+            params![
+                identity,
+                class,
+                relay,
+                event.id.as_bytes().as_slice(),
+                event.as_json(),
+                not_before as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Pending rows of one class for one relay, earliest `not_before` first.
+    pub fn outbox_pending(
+        &self,
+        identity: i64,
+        class: &str,
+        relay: i64,
+    ) -> Result<Vec<OutboxRow>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, identity_id, class, relay_id, event_raw, not_before, attempts FROM outbox
+             WHERE identity_id = ? AND class = ? AND relay_id = ? AND state = 'pending'
+             ORDER BY not_before, id",
+        )?;
+        let rows = stmt.query_map(params![identity, class, relay], |r| {
+            Ok(OutboxRow {
+                id: r.get(0)?,
+                identity_id: r.get(1)?,
+                class: r.get(2)?,
+                relay_id: r.get(3)?,
+                event_raw: r.get(4)?,
+                not_before: r.get::<_, i64>(5)? as u64,
+                attempts: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether repair may queue this event for this relay again: never while a row is pending
+    /// or after one failed (the relay refused it), and at most `max` times in all (a relay may
+    /// accept and drop, so a sent row alone does not prove it holds the event).
+    pub fn outbox_may_offer(&self, relay: i64, id: &EventId, max: u32) -> Result<bool, Error> {
+        let (total, blocking): (u32, u32) = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*), coalesce(sum(state != 'sent'), 0) FROM outbox
+                 WHERE relay_id = ? AND event_id = ?",
+            )?
+            .query_row(params![relay, id.as_bytes().as_slice()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        Ok(blocking == 0 && total < max)
+    }
+
+    /// Swap a re-mined event into every pending row of the original, and remember the pair.
+    pub fn remined(&mut self, old: &EventId, new: &Event) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE outbox SET event_raw = ?, event_id = ? WHERE event_id = ? AND state = 'pending'",
+            params![new.as_json(), new.id.as_bytes().as_slice(), old.as_bytes().as_slice()],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO remined (old_id, new_id) VALUES (?, ?)",
+            params![old.as_bytes().as_slice(), new.id.as_bytes().as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_remined(&self, id: &EventId) -> Result<bool, Error> {
+        let id = id.as_bytes().as_slice();
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM remined WHERE old_id = ? OR new_id = ?")?
+            .query_row([id, id], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// `state`: `sent`, `failed` (with `error`) or `pending` again at `not_before` (ms);
+    /// `replace` swaps in a re-mined event.
+    pub fn outbox_update(
+        &mut self,
+        id: i64,
+        state: &str,
+        not_before: Option<u64>,
+        replace: Option<&Event>,
+        error: Option<&str>,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE outbox SET state = ?, attempts = attempts + 1, last_error = ?,
+               not_before = coalesce(?, not_before), event_raw = coalesce(?, event_raw),
+               event_id = coalesce(?, event_id)
+             WHERE id = ?",
+            params![
+                state,
+                error,
+                not_before.map(|t| t as i64),
+                replace.map(|e| e.as_json()),
+                replace.map(|e| e.id.as_bytes().to_vec()),
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Relay health (guide 10.5): a success resets the failure count.
+    pub fn relay_health(&mut self, relay: i64, ok: bool, now: u64) -> Result<(), Error> {
+        if ok {
+            self.conn.execute(
+                "UPDATE relay SET last_ok_at = ?, fail_count = 0 WHERE id = ?",
+                params![now as i64, relay],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE relay SET fail_count = fail_count + 1 WHERE id = ?",
+                [relay],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_state(
+        &self,
+        identity: i64,
+        relay: i64,
+        class: &str,
+        filter_hash: &[u8],
+    ) -> Result<Option<u64>, Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT last_synced_at FROM sync_state
+                 WHERE identity_id = ? AND relay_id = ? AND class = ? AND filter_hash = ?",
+            )?
+            .query_row(params![identity, relay, class, filter_hash], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+            .map(|t| t as u64))
+    }
+
+    pub fn set_sync_state(
+        &mut self,
+        identity: i64,
+        relay: i64,
+        class: &str,
+        filter_hash: &[u8],
+        at: u64,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_state (identity_id, relay_id, class, filter_hash, last_synced_at)
+             VALUES (?, ?, ?, ?, ?)",
+            params![identity, relay, class, filter_hash, at as i64],
+        )?;
+        Ok(())
     }
 }
 
@@ -428,5 +777,45 @@ mod tests {
         drop(store);
         let store = Store::open(&path, &key(1)).unwrap();
         assert_eq!(store.identity_list().unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn follows_and_repair_offers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 1).unwrap();
+        let b = s.identity_create(None, 1).unwrap();
+        assert!(matches!(
+            s.follow_add(a.id, &b.pubkey),
+            Err(Error::LinksIdentities)
+        ));
+        let other = Keys::generate().public_key();
+        s.follow_add(a.id, &other).unwrap();
+        assert_eq!(s.follows(a.id).unwrap(), vec![other]);
+
+        let url = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([9; 32])
+        );
+        let relay = s
+            .relay_add(a.id, &url.parse().unwrap(), true, true)
+            .unwrap();
+        let e = {
+            use nostr::event::FinalizeEvent;
+            nostr::event::EventBuilder::new(Kind::TextNote, "x")
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let may = |s: &Store| s.outbox_may_offer(relay, &e.id, 2).unwrap();
+        assert!(may(&s));
+        s.outbox_add(a.id, "oneshot", relay, &e, 0).unwrap();
+        assert!(!may(&s), "pending");
+        let row = s.outbox_pending(a.id, "oneshot", relay).unwrap()[0].id;
+        s.outbox_update(row, "sent", None, None, None).unwrap();
+        assert!(may(&s), "sent once: may offer again");
+        s.outbox_add(a.id, "oneshot", relay, &e, 0).unwrap();
+        let row = s.outbox_pending(a.id, "oneshot", relay).unwrap()[0].id;
+        s.outbox_update(row, "sent", None, None, None).unwrap();
+        assert!(!may(&s), "cap reached");
     }
 }

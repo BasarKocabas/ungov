@@ -173,6 +173,41 @@ fn closed(sub: &str, reason: &str) -> Message {
     text(json!(["CLOSED", sub, reason]))
 }
 
+struct NegSession {
+    neg: Negentropy<'static, NegentropyStorageVector>,
+    _held: NegBudget,
+}
+
+/// Items counted in `Stats::negentropy_items` until dropped.
+struct NegBudget {
+    relay: Arc<Relay>,
+    items: usize,
+}
+
+impl NegBudget {
+    fn take(relay: &Arc<Relay>, items: usize, total: usize) -> Option<Self> {
+        let counter = &relay.stats.negentropy_items;
+        let before = counter.fetch_add(items, Ordering::AcqRel);
+        if before + items > total {
+            counter.fetch_sub(items, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self {
+            relay: relay.clone(),
+            items,
+        })
+    }
+}
+
+impl Drop for NegBudget {
+    fn drop(&mut self) {
+        self.relay
+            .stats
+            .negentropy_items
+            .fetch_sub(self.items, Ordering::AcqRel);
+    }
+}
+
 fn neg_err(sub: &str, reason: &str) -> Message {
     text(json!(["NEG-ERR", sub, reason]))
 }
@@ -189,8 +224,8 @@ struct Session {
     relay: Arc<Relay>,
     out: mpsc::Sender<Message>,
     subs: HashMap<String, Vec<Filter>>,
-    /// Open NIP-77 sessions; they count against `max_subscriptions` with `subs`.
-    negs: HashMap<String, Negentropy<'static, NegentropyStorageVector>>,
+    /// Open NIP-77 sessions (at most `max_negentropy_sessions`).
+    negs: HashMap<String, NegSession>,
     limits: ConnLimits,
     /// Times the outbound queue overflowed; the second one closes the connection.
     overflows: u8,
@@ -277,9 +312,16 @@ impl Session {
                 self.neg_open(&cfg, sub, *filter, &msg).await
             }
             Ok(ClientMessage::NegMsg { sub, msg }) => {
-                let reply = match self.negs.get_mut(&sub) {
-                    None => Err("closed: no such negentropy session".to_string()),
-                    Some(neg) => neg.reconcile(&msg).map_err(|e| format!("invalid: {e}")),
+                let reply = if !self.limits.reqs.take(
+                    f64::from(cfg.rate.reqs_per_minute_per_connection) / 60.0,
+                    cfg.rate.reqs_per_minute_per_connection,
+                ) {
+                    Err("rate-limited: too many requests".to_string())
+                } else {
+                    match self.negs.get_mut(&sub) {
+                        None => Err("closed: no such negentropy session".to_string()),
+                        Some(s) => s.neg.reconcile(&msg).map_err(|e| format!("invalid: {e}")),
+                    }
                 };
                 self.neg_reply(&sub, reply).await
             }
@@ -308,10 +350,7 @@ impl Session {
                 "invalid: at most {} filters",
                 cfg.limits.max_filters
             ))
-        } else if !self.subs.contains_key(sub)
-            && !self.negs.contains_key(sub)
-            && self.subs.len() + self.negs.len() >= cfg.limits.max_subscriptions
-        {
+        } else if !self.subs.contains_key(sub) && self.subs.len() >= cfg.limits.max_subscriptions {
             Some(format!(
                 "rate-limited: at most {} subscriptions",
                 cfg.limits.max_subscriptions
@@ -357,6 +396,13 @@ impl Session {
     async fn neg_open(&mut self, cfg: &Config, sub: String, filter: Filter, msg: &[u8]) -> bool {
         self.relay.stats.reqs.fetch_add(1, Ordering::Relaxed);
         self.negs.remove(&sub); // a NEG-OPEN on an open sub replaces it (NIP-77)
+        if self.negs.len() >= cfg.limits.max_negentropy_sessions {
+            let reason = format!(
+                "rate-limited: at most {} negentropy sessions",
+                cfg.limits.max_negentropy_sessions
+            );
+            return self.send(neg_err(&sub, &reason)).await;
+        }
         if let Some(reason) = self.refuse(cfg, &sub, std::slice::from_ref(&filter)) {
             return self.send(neg_err(&sub, &reason)).await;
         }
@@ -374,6 +420,17 @@ impl Session {
                 return self.send(neg_err(&sub, "error: query failed")).await;
             }
         };
+        // Reserve the items in the relay-wide budget; the session gives them back on drop.
+        let held = NegBudget::take(
+            &self.relay,
+            items.len(),
+            cfg.limits.max_negentropy_items_total,
+        );
+        let Some(held) = held else {
+            return self
+                .send(neg_err(&sub, "rate-limited: relay is busy, try later"))
+                .await;
+        };
         let mut storage = NegentropyStorageVector::with_capacity(items.len());
         for (at, id) in items {
             storage
@@ -388,7 +445,8 @@ impl Session {
         let mut neg = Negentropy::owned(storage, frame).expect("frame limit is at least 4096");
         let reply = neg.reconcile(msg).map_err(|e| format!("invalid: {e}"));
         if reply.is_ok() {
-            self.negs.insert(sub.clone(), neg);
+            self.negs
+                .insert(sub.clone(), NegSession { neg, _held: held });
         }
         self.neg_reply(&sub, reply).await
     }

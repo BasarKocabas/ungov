@@ -55,6 +55,10 @@ pub struct Limits {
     pub idle_timeout_secs: u64,
     /// NIP-77: most events one negentropy session may cover.
     pub max_negentropy_records: usize,
+    /// NIP-77: open sessions per connection (separate from `max_subscriptions`).
+    pub max_negentropy_sessions: usize,
+    /// NIP-77: items held by all sessions of the relay together (about 40 bytes each).
+    pub max_negentropy_items_total: usize,
     /// Per-kind overrides. Keys are kind numbers.
     pub kind: BTreeMap<u16, KindLimits>,
 }
@@ -148,6 +152,8 @@ impl Default for Limits {
             max_connections: 2000,
             idle_timeout_secs: 600,
             max_negentropy_records: 100_000,
+            max_negentropy_sessions: 2,
+            max_negentropy_items_total: 2_000_000,
             kind: BTreeMap::from([
                 (0, content(8192)),
                 (1, content(16_384)),

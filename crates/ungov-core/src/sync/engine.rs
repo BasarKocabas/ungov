@@ -1,0 +1,462 @@
+//! The sync engine: per (identity, relay) an Identity task (publishes the outbox), a Oneshot
+//! task (repair of other people's events) and a Feed task (reads; never publishes), each on
+//! its own connection and isolation key (guide 10.5, section 7).
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nostr::event::{Event, EventId, Kind};
+use nostr::filter::Filter;
+use nostr::key::{Keys, PublicKey};
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+use ungov_proto::OnionUrl;
+use ungov_proto::policy::Preset;
+use ungov_transport::Transport;
+
+use crate::Error;
+use crate::ingest;
+use crate::store::{OutboxRow, RelayRow, Store};
+use crate::sync::conn::{ConnError, RelayConn};
+use crate::sync::isolation::{Class, Isolation};
+use crate::sync::outbox::{os_rng, remine, uniform_ms};
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub preset: Preset,
+    /// How often a Feed connection reconciles again while it stays open.
+    pub resync: Duration,
+    /// How often the outbox workers look for due rows.
+    pub poll: Duration,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            preset: Preset::default(),
+            resync: Duration::from_secs(600),
+            poll: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Most PoW bits a relay may ask for in a `pow:` refusal before we give up on it
+/// (2^24 hashes: seconds, not minutes).
+const MAX_REMINE_BITS: u8 = 24;
+/// Re-mining attempts per outbox row.
+const MAX_REMINES: u32 = 2;
+/// Times repair offers one event to one relay that keeps accepting and dropping it.
+const MAX_OFFERS: u32 = 3;
+/// IDs per `REQ` when fetching what negentropy says we lack (the relay's `max_limit`).
+const FETCH_BATCH: usize = 500;
+/// Newest own notes whose replies and reactions are followed.
+const OWN_NOTES: usize = 1_000;
+
+pub type SharedStore = Arc<Mutex<Store>>;
+
+pub fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    // A panic inside a transaction rolled it back; the store itself is still consistent.
+    store.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// 2 s doubling to 5 min.
+fn backoff(failures: u32) -> Duration {
+    Duration::from_secs((2u64 << failures.min(8)).min(300))
+}
+
+pub struct Engine {
+    tasks: JoinSet<()>,
+}
+
+struct Ctx {
+    store: SharedStore,
+    transport: Arc<dyn Transport>,
+    iso: Isolation,
+    cfg: EngineConfig,
+}
+
+impl Engine {
+    /// Start tasks for every identity and relay in the store.
+    // shortcut: identities and relays added later need a restart; add a refresh when task 4 needs it.
+    pub fn start(
+        store: SharedStore,
+        transport: Arc<dyn Transport>,
+        cfg: EngineConfig,
+    ) -> Result<Self, Error> {
+        let ctx = Arc::new(Ctx {
+            store,
+            transport,
+            iso: Isolation::new()?,
+            cfg,
+        });
+        let mut tasks = JoinSet::new();
+        let identities = lock(&ctx.store).identity_list()?;
+        for identity in identities {
+            for relay in lock(&ctx.store).relays(identity.id)? {
+                if relay.write {
+                    tasks.spawn(send_task(
+                        ctx.clone(),
+                        identity.id,
+                        identity.pubkey,
+                        relay.clone(),
+                        Class::Identity,
+                    ));
+                }
+                tasks.spawn(send_task(
+                    ctx.clone(),
+                    identity.id,
+                    identity.pubkey,
+                    relay.clone(),
+                    Class::Oneshot,
+                ));
+                if relay.read {
+                    tasks.spawn(feed_task(ctx.clone(), identity.id, identity.pubkey, relay));
+                }
+            }
+        }
+        Ok(Self { tasks })
+    }
+
+    /// Stop every task and wait until they are gone, so no connection and no store handle
+    /// survives (guide 10.2: locked means no network I/O).
+    pub async fn shutdown(mut self) {
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+/// Publish due outbox rows of `class` to one relay. Identity rows share one long-lived
+/// connection; each Oneshot row gets a fresh key, its own connection, and is retired after.
+async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow, class: Class) {
+    let key = ctx
+        .iso
+        .key(identity, Class::Identity, &relay.url.to_string());
+    let mut conn: Option<RelayConn> = None;
+    let mut failures = 0;
+    loop {
+        let row = lock(&ctx.store)
+            .outbox_pending(identity, class.as_str(), relay.id)
+            .ok()
+            .and_then(|rows| rows.into_iter().next());
+        let Some(row) = row.filter(|r| r.not_before <= now_ms()) else {
+            sleep(ctx.cfg.poll).await;
+            continue;
+        };
+        let Ok(event) = Event::from_json(&row.event_raw) else {
+            let _ = lock(&ctx.store).outbox_update(row.id, "failed", None, None, Some("bad event"));
+            continue;
+        };
+        // INV-7 / section 7: the Identity class only ever carries this identity's own events.
+        if class == Class::Identity && event.pubkey != pubkey {
+            let _ = lock(&ctx.store).outbox_update(
+                row.id,
+                "failed",
+                None,
+                None,
+                Some("not this identity's event"),
+            );
+            continue;
+        }
+        let sent = if class == Class::Identity {
+            if conn.is_none() {
+                conn = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key)
+                    .await
+                    .ok();
+            }
+            match conn.as_mut() {
+                Some(c) => c.publish(&row.event_raw, &event.id).await,
+                None => Err(ConnError::Closed),
+            }
+        } else {
+            let Ok(oneshot) = Isolation::oneshot() else {
+                return;
+            };
+            let r = match RelayConn::open(ctx.transport.as_ref(), &relay.url, &oneshot).await {
+                Ok(mut c) => {
+                    let r = c.publish(&row.event_raw, &event.id).await;
+                    c.close().await;
+                    r
+                }
+                Err(e) => Err(e),
+            };
+            ctx.transport.retire(&oneshot).await;
+            r
+        };
+        let now = now_ms();
+        match sent {
+            Ok(Ok(())) => {
+                failures = 0;
+                let mut s = lock(&ctx.store);
+                let _ = s.outbox_update(row.id, "sent", None, None, None);
+                let _ = s.relay_health(relay.id, true, now / 1000);
+            }
+            Ok(Err(reason)) => {
+                if let Some(bits) = refused(&ctx, &row, &event, &reason, now) {
+                    remine_row(&ctx, identity, &row, event, bits, &reason).await;
+                }
+            }
+            Err(_) => {
+                conn = None;
+                let _ = lock(&ctx.store).relay_health(relay.id, false, now / 1000);
+                sleep(backoff(failures)).await;
+                failures += 1;
+            }
+        }
+    }
+}
+
+/// Handle an `OK false` (guide 10.5 "Outbox"). Returns the PoW to re-mine at when a relay
+/// asks for more work than the event has.
+fn refused(ctx: &Ctx, row: &OutboxRow, event: &Event, reason: &str, now: u64) -> Option<u8> {
+    let mut s = lock(&ctx.store);
+    // The relay names the minimum last ("difficulty 8 is less than 16").
+    let asked = reason.strip_prefix("pow:").and_then(|r| {
+        r.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u8>().ok())
+            .next_back()
+    });
+    if reason.starts_with("duplicate:") {
+        let _ = s.outbox_update(row.id, "sent", None, None, None);
+    } else if reason.starts_with("rate-limited:") {
+        let _ = s.outbox_update(row.id, "pending", Some(now + 60_000), None, Some(reason));
+    } else if let Some(bits) = asked.filter(|&b| {
+        // Only our own events, only real extra work, bounded in size and attempts.
+        row.class == Class::Identity.as_str()
+            && b <= MAX_REMINE_BITS
+            && !ungov_proto::pow::meets(event, b)
+            && row.attempts < MAX_REMINES
+    }) {
+        return Some(bits);
+    } else {
+        // Shown to the user by the UI (outbox state).
+        let _ = s.outbox_update(row.id, "failed", None, None, Some(reason));
+    }
+    None
+}
+
+/// Mine the event again at `bits`, off the store lock, and send it in place of the original.
+async fn remine_row(
+    ctx: &Ctx,
+    identity: i64,
+    row: &OutboxRow,
+    event: Event,
+    bits: u8,
+    reason: &str,
+) {
+    let Ok(secret) = lock(&ctx.store).identity_secret(identity) else {
+        return;
+    };
+    let old = event.id;
+    // shortcut: mining is not cancelled by lock(); it holds only this key and ends within seconds at 24 bits.
+    let mined = tokio::task::spawn_blocking(move || remine(&Keys::new(secret), &event, bits)).await;
+    let mut s = lock(&ctx.store);
+    match mined {
+        Ok(Ok(new)) => {
+            let _ = ingest::ingest(&mut s, &new.as_json(), None, now_ms() / 1000);
+            let _ = s.remined(&old, &new);
+            let _ = s.outbox_update(row.id, "pending", Some(now_ms()), Some(&new), Some(reason));
+        }
+        _ => {
+            let _ = s.outbox_update(row.id, "failed", None, None, Some(reason));
+        }
+    }
+}
+
+/// Read public data from one relay: reconcile, fetch what is missing, repair what the relay
+/// lacks, then follow live events. Never sends an `EVENT` (section 7).
+async fn feed_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
+    let key = ctx.iso.key(identity, Class::Feed, &relay.url.to_string());
+    let mut failures = 0;
+    loop {
+        if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
+            // A relay that accepts the connection and then refuses must not be retried every 2 s.
+            let _ = feed_session(&ctx, &mut conn, identity, pubkey, &relay, &mut failures).await;
+        }
+        let _ = lock(&ctx.store).relay_health(relay.id, false, now_ms() / 1000);
+        sleep(backoff(failures)).await;
+        failures += 1;
+    }
+}
+
+async fn feed_session(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    identity: i64,
+    pubkey: PublicKey,
+    relay: &RelayRow,
+    failures: &mut u32,
+) -> Result<(), ConnError> {
+    loop {
+        let filters = standing_filters(&lock(&ctx.store), identity, pubkey)
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        for filter in &filters {
+            catch_up(ctx, conn, identity, relay, filter).await?;
+        }
+        *failures = 0;
+        let _ = lock(&ctx.store).relay_health(relay.id, true, now_ms() / 1000);
+        let since = nostr::types::Timestamp::from_secs(now_ms() / 1000);
+        let live: Vec<Filter> = filters.into_iter().map(|f| f.since(since)).collect();
+        let sub = conn.subscribe(&live).await?;
+        let resync = sleep(ctx.cfg.resync);
+        tokio::pin!(resync);
+        loop {
+            tokio::select! {
+                raw = conn.next_event() => {
+                    let raw = raw?;
+                    let _ = ingest::ingest(&mut lock(&ctx.store), &raw, Some(relay.id), now_ms() / 1000);
+                }
+                _ = &mut resync => break,
+            }
+        }
+        conn.unsubscribe(&sub).await?;
+    }
+}
+
+/// What this identity reads (guide 10.5 "Catch-up"): its own events; profiles, notes and
+/// relay lists of the people it follows; replies and reactions to its own notes.
+fn standing_filters(store: &Store, identity: i64, pubkey: PublicKey) -> Result<Vec<Filter>, Error> {
+    let mut filters = vec![Filter::new().author(pubkey)];
+    // The vault's own identities never appear in another identity's filters (INV-6).
+    let mut follows = store.follows(identity)?;
+    follows.retain(|k| store.identity_by_pubkey(k).ok().flatten().is_none());
+    if !follows.is_empty() {
+        filters.push(Filter::new().authors(follows).kinds([
+            Kind::Metadata,
+            Kind::TextNote,
+            Kind::EventDeletion,
+            Kind::RelayList,
+        ]));
+    }
+    let mut own = store.events_matching(&Filter::new().author(pubkey).kind(Kind::TextNote))?;
+    own.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
+    let own: Vec<EventId> = own
+        .into_iter()
+        .take(OWN_NOTES)
+        .map(|(_, id)| EventId::from_byte_array(id))
+        .collect();
+    if !own.is_empty() {
+        filters.push(
+            Filter::new()
+                .events(own)
+                .kinds([Kind::TextNote, Kind::Reaction]),
+        );
+    }
+    Ok(filters)
+}
+
+async fn catch_up(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    identity: i64,
+    relay: &RelayRow,
+    filter: &Filter,
+) -> Result<(), ConnError> {
+    let hash = filter_hash(filter);
+    let items = lock(&ctx.store)
+        .events_matching(filter)
+        .map_err(|e| ConnError::Protocol(e.to_string()))?;
+    let started = now_ms() / 1000;
+    match conn.reconcile(filter, items).await? {
+        Some((have, need)) => {
+            for batch in need.chunks(FETCH_BATCH) {
+                let ids = Filter::new().ids(batch.iter().copied()).limit(batch.len());
+                ingest_all(ctx, relay, conn.fetch(&[ids]).await?);
+            }
+            repair(ctx, identity, relay, &have);
+        }
+        None => {
+            // No NIP-77 here: REQ from the last sync, with an hour of overlap.
+            let last = lock(&ctx.store)
+                .sync_state(identity, relay.id, Class::Feed.as_str(), &hash)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let since = nostr::types::Timestamp::from_secs(last.saturating_sub(3_600));
+            // shortcut: one page (the relay's limit); page backwards with `until` if feeds outgrow it.
+            ingest_all(
+                ctx,
+                relay,
+                conn.fetch(&[filter.clone().since(since)]).await?,
+            );
+        }
+    }
+    let _ =
+        lock(&ctx.store).set_sync_state(identity, relay.id, Class::Feed.as_str(), &hash, started);
+    Ok(())
+}
+
+fn ingest_all(ctx: &Ctx, relay: &RelayRow, raws: Vec<String>) {
+    let mut s = lock(&ctx.store);
+    let now = now_ms() / 1000;
+    for raw in raws {
+        let _ = ingest::ingest(&mut s, &raw, Some(relay.id), now);
+    }
+}
+
+/// Queue events we hold and this relay lacks, if their author publishes there (guide 10.5
+/// "Repair"). Own events go out on the owner's Identity class; other people's on Oneshot.
+fn repair(ctx: &Ctx, identity: i64, relay: &RelayRow, have: &[EventId]) {
+    let mut s = lock(&ctx.store);
+    let now = now_ms();
+    for id in have {
+        let Ok(Some(event)) = s.event(id) else {
+            continue;
+        };
+        if s.is_remined(id).unwrap_or(true) {
+            continue; // one of two versions after a `pow:` re-mine; offering either duplicates it
+        }
+        let target = match s.identity_by_pubkey(&event.pubkey) {
+            // Another identity of this vault repairs its own events from its own Feed; doing it
+            // from here would tie this reader to that identity by timing (INV-6).
+            Ok(Some(owner)) if owner != identity => None,
+            Ok(Some(owner)) => s
+                .relays(owner)
+                .ok()
+                .and_then(|rs| rs.into_iter().find(|r| r.write && r.url == relay.url))
+                .map(|r| (owner, Class::Identity, r.id)),
+            Ok(None) => s
+                .author_write_relays(&event.pubkey)
+                .ok()
+                .filter(|urls| {
+                    urls.iter()
+                        .any(|u| u.parse::<OnionUrl>().ok().as_ref() == Some(&relay.url))
+                })
+                .map(|_| (identity, Class::Oneshot, relay.id)),
+            Err(_) => None,
+        };
+        let Some((owner, class, relay_id)) = target else {
+            continue;
+        };
+        if !s
+            .outbox_may_offer(relay_id, id, MAX_OFFERS)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let delay = uniform_ms(ctx.cfg.preset.public_delay(), &mut os_rng);
+        let _ = s.outbox_add(owner, class.as_str(), relay_id, &event, now + delay);
+    }
+}
+
+fn filter_hash(filter: &Filter) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(filter.as_json().as_bytes()).to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_to_five_minutes() {
+        assert_eq!(backoff(0), Duration::from_secs(2));
+        assert_eq!(backoff(3), Duration::from_secs(16));
+        assert_eq!(backoff(20), Duration::from_secs(300));
+    }
+}

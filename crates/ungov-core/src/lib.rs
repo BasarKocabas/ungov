@@ -5,11 +5,13 @@
 
 pub mod ingest;
 pub mod store;
+pub mod sync;
 pub mod vault;
 
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use nostr::nips::nip19::ToBech32;
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
@@ -17,6 +19,8 @@ use secrecy::{ExposeSecret, SecretString};
 
 pub use ingest::Rejected;
 pub use store::{Identity, Store};
+pub use sync::engine::SharedStore;
+use ungov_transport::Transport;
 
 /// scrypt cost for NIP-49 exports: 2^18 (256 MiB), above NIP-49's suggested minimum of 16.
 const EXPORT_LOG_N: u8 = 18;
@@ -51,13 +55,25 @@ pub enum Error {
     NoSuchIdentity,
     #[error("key export failed")]
     Export,
+    #[error("signing failed")]
+    Sign,
+    #[error("that would link two of this vault's identities")]
+    LinksIdentities,
+    #[error("event not stored: {0}")]
+    NotStored(String),
     #[error("rejected: {0}")]
     Rejected(#[from] Rejected),
 }
 
 pub struct Core {
     dir: PathBuf,
-    store: Option<Store>,
+    session: Option<Session>,
+}
+
+/// Exists only while unlocked: the open database and, once started, the sync engine.
+struct Session {
+    store: SharedStore,
+    engine: Option<sync::Engine>,
 }
 
 impl Core {
@@ -66,7 +82,7 @@ impl Core {
         let dir = dir.into();
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self { dir, store: None })
+        Ok(Self { dir, session: None })
     }
 
     fn vault_path(&self) -> PathBuf {
@@ -78,7 +94,7 @@ impl Core {
     }
 
     pub fn is_locked(&self) -> bool {
-        self.store.is_none()
+        self.session.is_none()
     }
 
     /// First run: create the vault with `params` (see [`vault::tuned`]) and unlock.
@@ -101,29 +117,57 @@ impl Core {
 
     fn open(&mut self, key: &vault::DataKey) -> Result<(), Error> {
         let store = Store::open(&self.dir.join("main.db"), &key.subkey(vault::MAIN_DB_LABEL))?;
-        self.store = Some(store);
+        self.session = Some(Session {
+            store: Arc::new(Mutex::new(store)),
+            engine: None,
+        });
         Ok(())
     }
 
-    /// Close the database. Keys are zeroised as their owners drop.
-    pub fn lock(&mut self) {
-        self.store = None;
+    /// Start relay sync over `transport`. Only possible while unlocked, so a locked core never
+    /// touches the network. Must run inside a Tokio runtime.
+    pub fn start_sync(
+        &mut self,
+        transport: Arc<dyn Transport>,
+        cfg: sync::EngineConfig,
+    ) -> Result<(), Error> {
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        if session.engine.is_none() {
+            session.engine = Some(sync::Engine::start(session.store.clone(), transport, cfg)?);
+        }
+        Ok(())
+    }
+
+    /// Stop sync, then close the database. When this returns no connection is open and no
+    /// handle to the store is left; keys are zeroised as their owners drop.
+    pub async fn lock(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        if let Some(engine) = session.engine {
+            engine.shutdown().await;
+        }
+        debug_assert_eq!(
+            Arc::strong_count(&session.store),
+            1,
+            "a task still holds the store"
+        );
     }
 
     pub fn change_passphrase(&self, old: &SecretString, new: &SecretString) -> Result<(), Error> {
         vault::change_passphrase(&self.vault_path(), old, new)
     }
 
-    pub fn store(&mut self) -> Result<&mut Store, Error> {
-        self.store.as_mut().ok_or(Error::Locked)
+    pub fn store(&self) -> Result<MutexGuard<'_, Store>, Error> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        Ok(sync::engine::lock(&session.store))
     }
 
     /// NIP-49 `ncryptsec` of an identity, encrypted with the vault passphrase, which is
     /// checked again first (guide 10.2).
     pub fn export_identity(&self, id: i64, pass: &SecretString) -> Result<String, Error> {
-        let store = self.store.as_ref().ok_or(Error::Locked)?;
+        let secret = self.store()?.identity_secret(id)?;
         vault::unlock(&self.vault_path(), pass)?;
-        let secret = store.identity_secret(id)?;
         let encrypted = EncryptedSecretKey::new(
             &secret,
             pass.expose_secret(),
@@ -139,8 +183,8 @@ impl Core {
 mod tests {
     use super::*;
 
-    #[test]
-    fn locked_until_unlocked() {
+    #[tokio::test]
+    async fn locked_until_unlocked() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = Core::new(dir.path().join("ungov")).unwrap();
         let pass = SecretString::from("pw");
@@ -157,7 +201,7 @@ mod tests {
 
         core.create(&pass, vault::FLOOR).unwrap();
         let id = core.store().unwrap().identity_create(None, 1).unwrap();
-        core.lock();
+        core.lock().await;
         assert!(matches!(core.store(), Err(Error::Locked)));
         assert!(matches!(
             core.export_identity(id.id, &pass),
@@ -208,7 +252,7 @@ mod tests {
         let mut core = Core::new(dir.path()).unwrap();
         core.create(&SecretString::from("pw"), vault::FLOOR)
             .unwrap();
-        let store = core.store().unwrap();
+        let mut store = core.store().unwrap();
         let id = store.identity_create(Some("label-canary"), 1).unwrap();
         let secret = store.identity_secret(id.id).unwrap();
         let keys = nostr::key::Keys::new(secret.clone());
@@ -218,7 +262,7 @@ mod tests {
             .unwrap();
         let now = note.created_at.as_secs();
         assert!(matches!(
-            ingest::ingest(store, &note.as_json(), None, now),
+            ingest::ingest(&mut store, &note.as_json(), None, now),
             Ok(ingest::Ingested::Stored(_))
         ));
         // Checkpoint half the data into main.db and leave the rest in the WAL.
@@ -229,7 +273,7 @@ mod tests {
         let later = EventBuilder::new(nostr::event::Kind::TextNote, format!("{text} again"))
             .finalize(&keys)
             .unwrap();
-        ingest::ingest(store, &later.as_json(), None, now).unwrap();
+        ingest::ingest(&mut store, &later.as_json(), None, now).unwrap();
 
         let needles: Vec<Vec<u8>> = vec![
             text.as_bytes().to_vec(),
@@ -251,6 +295,7 @@ mod tests {
             }
         }
         assert!(files >= 3, "expected vault.json, main.db and its WAL");
+        drop(store);
         drop(core);
     }
 }
