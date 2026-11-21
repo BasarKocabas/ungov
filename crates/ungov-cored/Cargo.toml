@@ -8,3 +8,24 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+ungov-core.workspace = true
+ungov-ipc.workspace = true
+ungov-proto.workspace = true
+ungov-transport.workspace = true
+nostr.workspace = true
+clap = { workspace = true, features = ["derive"] }
+rustix = { workspace = true, features = ["process"] }
+secrecy.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+ungov-transport = { workspace = true, features = ["dev"] }

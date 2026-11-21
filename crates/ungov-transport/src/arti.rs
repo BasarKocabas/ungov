@@ -19,6 +19,7 @@ use arti_client::status::{BlockageKind, BootstrapStatus};
 use arti_client::{BootstrapBehavior, ErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
 use futures_util::StreamExt;
 use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tor_rtcompat::PreferredRuntime;
 
 use crate::{AnonStream, IsolationKey, PeerAddr, Transport, TransportError, TransportStatus};
@@ -59,6 +60,22 @@ pub struct ArtiTransport {
     tokens: Mutex<HashMap<IsolationKey, IsolationToken>>,
     status: watch::Sender<TransportStatus>,
     bootstrapping: AtomicBool,
+    /// Our own background tasks; they hold the client, so they are stopped on drop. Arti's
+    /// internal tasks hold weak references and end once the last `TorClient` is gone.
+    tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl Drop for ArtiTransport {
+    fn drop(&mut self) {
+        for t in self
+            .tasks
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            t.abort();
+        }
+    }
 }
 
 impl ArtiTransport {
@@ -102,7 +119,7 @@ impl ArtiTransport {
         let status = watch::Sender::new(TransportStatus::Bootstrapping { percent: 0 });
         let mut events = tor.bootstrap_events();
         let tx = status.clone();
-        tokio::spawn(async move {
+        let watcher = tokio::spawn(async move {
             while let Some(s) = events.next().await {
                 tx.send_replace(status_of(&s));
             }
@@ -113,6 +130,7 @@ impl ArtiTransport {
             tokens: Mutex::default(),
             status,
             bootstrapping: AtomicBool::new(false),
+            tasks: Mutex::new(vec![watcher.abort_handle()]),
         }))
     }
 
@@ -124,7 +142,7 @@ impl ArtiTransport {
         }
         let tor = self.tor.clone();
         let status = self.status.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut wait = Duration::from_secs(5);
             while let Err(e) = tor.bootstrap().await {
                 status.send_replace(TransportStatus::Offline {
@@ -134,6 +152,7 @@ impl ArtiTransport {
                 wait = (wait * 2).min(Duration::from_secs(300));
             }
         });
+        self.tasks.lock().unwrap().push(task.abort_handle());
     }
 
     fn token(&self, key: &IsolationKey) -> IsolationToken {

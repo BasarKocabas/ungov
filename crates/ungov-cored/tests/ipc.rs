@@ -1,0 +1,297 @@
+//! Phase 3 acceptance, IPC side: other users refused, oversized lines rejected, no secret in
+//! any response, and a locked daemon has no transport and no open database.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nostr::nips::nip19::FromBech32;
+use nostr::nips::nip49::EncryptedSecretKey;
+use serde_json::{Value, json};
+use ungov_core::sync::EngineConfig;
+use ungov_cored::{Daemon, Options};
+use ungov_ipc::{Client, MAX_LINE, NoParams, Status, code};
+use ungov_transport::{LoopbackTransport, Transport};
+
+struct Env {
+    dir: tempfile::TempDir,
+    sock: PathBuf,
+    made: Arc<AtomicUsize>,
+    daemon: Arc<Daemon>,
+}
+
+fn start(uid: u32) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("core.sock");
+    let made = Arc::new(AtomicUsize::new(0));
+    let counter = made.clone();
+    let daemon = Daemon::new(Options {
+        data_dir: dir.path().join("data"),
+        own_uid: uid,
+        kdf: || Ok(ungov_core::vault::FLOOR),
+        make_transport: Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // No routes: every relay is unreachable, as with the network down.
+            Ok(Arc::new(LoopbackTransport::new()) as Arc<dyn Transport>)
+        }),
+        engine: EngineConfig::default(),
+    })
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(daemon.clone().serve(listener));
+    Env {
+        dir,
+        sock,
+        made,
+        daemon,
+    }
+}
+
+fn me() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// Send raw bytes, return the raw reply line (empty on EOF).
+async fn raw(sock: &Path, bytes: Vec<u8>) -> String {
+    let sock = sock.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut s = UnixStream::connect(sock).unwrap();
+        let _ = s.write_all(&bytes);
+        let mut line = String::new();
+        let _ = BufReader::new(s).read_line(&mut line);
+        line
+    })
+    .await
+    .unwrap()
+}
+
+/// One call; returns the raw line and the parsed result or error.
+async fn call(sock: &Path, method: &str, params: Value) -> (String, Result<Value, i64>) {
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let line = raw(sock, format!("{req}\n").into_bytes()).await;
+    let v: Value = serde_json::from_str(&line).unwrap();
+    let out = match v.get("error") {
+        Some(e) => Err(e["code"].as_i64().unwrap()),
+        None => Ok(v["result"].clone()),
+    };
+    (line, out)
+}
+
+async fn ok(sock: &Path, method: &str, params: Value) -> Value {
+    call(sock, method, params).await.1.unwrap()
+}
+
+async fn code_of(sock: &Path, method: &str, params: Value) -> i64 {
+    call(sock, method, params).await.1.unwrap_err()
+}
+
+/// Does this process hold an open file descriptor on `path`?
+fn is_open(path: &Path) -> bool {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
+        .any(|t| t == path)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_user_is_refused_without_a_byte() {
+    let env = start(me() + 1);
+    let req = br#"{"jsonrpc":"2.0","id":1,"method":"status.get"}"#.to_vec();
+    assert_eq!(raw(&env.sock, [req, b"\n".to_vec()].concat()).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_line_is_rejected_and_closed() {
+    let env = start(me());
+    // Exactly at the limit still works.
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"status.get"}"#;
+    let padded = format!("{req}{}\n", " ".repeat(MAX_LINE - req.len()));
+    let line = raw(&env.sock, padded.into_bytes()).await;
+    assert!(line.contains("\"result\""), "{line}");
+
+    let sock = env.sock.clone();
+    let (reply, rest) = tokio::task::spawn_blocking(move || {
+        let mut s = UnixStream::connect(sock).unwrap();
+        let _ = s.write_all(&vec![b'a'; MAX_LINE + 1]);
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).unwrap();
+        (line, rest)
+    })
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["error"]["code"], code::INVALID_REQUEST);
+    assert!(rest.is_empty(), "connection closed after the error");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn locked_daemon_has_no_transport_and_no_database() {
+    let env = start(me());
+    let db = env.dir.path().join("data/main.db");
+    let status = |v: Value| serde_json::from_value::<Status>(v).unwrap();
+
+    let s = status(ok(&env.sock, "status.get", json!({})).await);
+    assert_eq!(
+        serde_json::to_value(&s).unwrap(),
+        json!({"vault": "none", "network": {"state": "off"}})
+    );
+    assert_eq!(
+        code_of(&env.sock, "identity.list", json!({})).await,
+        code::LOCKED
+    );
+    assert_eq!(env.made.load(Ordering::SeqCst), 0);
+
+    ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
+    assert_eq!(env.made.load(Ordering::SeqCst), 1);
+    assert!(is_open(&db));
+    let s = status(ok(&env.sock, "status.get", json!({})).await);
+    assert_eq!(s.vault, ungov_ipc::VaultState::Unlocked);
+    assert_ne!(s.network, ungov_ipc::Network::Off);
+
+    ok(&env.sock, "vault.lock", json!({})).await;
+    let s = status(ok(&env.sock, "status.get", json!({})).await);
+    assert_eq!(s.vault, ungov_ipc::VaultState::Locked);
+    assert_eq!(s.network, ungov_ipc::Network::Off);
+    assert_eq!(
+        code_of(&env.sock, "identity.list", json!({})).await,
+        code::LOCKED
+    );
+    assert!(!is_open(&db), "main.db still open while locked");
+
+    assert_eq!(
+        code_of(&env.sock, "vault.unlock", json!({"passphrase": "nope"})).await,
+        code::WRONG_PASSPHRASE
+    );
+    assert_eq!(
+        env.made.load(Ordering::SeqCst),
+        1,
+        "no transport for a wrong passphrase"
+    );
+    assert!(!is_open(&db));
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_never_returns_a_secret_key() {
+    let env = start(me());
+    let sock = &env.sock;
+    let mut lines = Vec::new();
+    let mut go = async |m: &str, p: Value| {
+        let (line, r) = call(sock, m, p).await;
+        lines.push(line);
+        r
+    };
+
+    go("vault.create", json!({"passphrase": "pw"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        go("vault.create", json!({"passphrase": "pw"})).await,
+        Err(code::VAULT_EXISTS)
+    );
+    let id = go("identity.create", json!({"label": "alice"}))
+        .await
+        .unwrap();
+    let n = id["id"].as_i64().unwrap();
+    assert!(id["npub"].as_str().unwrap().starts_with("npub1"));
+    assert_eq!(go("identity.list", json!({})).await.unwrap(), json!([id]));
+    assert_eq!(
+        go("identity.create", json!({"label": "x".repeat(65)})).await,
+        Err(code::INVALID)
+    );
+
+    let url = format!(
+        "ws://{}",
+        ungov_proto::OnionV3Addr::from_public_key([7; 32])
+    );
+    let bad = go(
+        "relay.add",
+        json!({"identity": n, "url": "wss://example.com", "read": true, "write": true}),
+    )
+    .await;
+    assert_eq!(bad, Err(code::INVALID));
+    go(
+        "relay.add",
+        json!({"identity": n, "url": url, "read": true, "write": false}),
+    )
+    .await
+    .unwrap();
+    let list = go("relay.list", json!({"identity": n})).await.unwrap();
+    assert_eq!(list, json!([{"url": url, "read": true, "write": false}]));
+    assert_eq!(
+        go("relay.list", json!({"identity": 999})).await,
+        Err(code::INVALID)
+    );
+
+    assert_eq!(
+        go("identity.export", json!({"id": n, "passphrase": "nope"})).await,
+        Err(code::WRONG_PASSPHRASE)
+    );
+    let exported = go("identity.export", json!({"id": n, "passphrase": "pw"}))
+        .await
+        .unwrap();
+    let ncryptsec = exported["ncryptsec"].as_str().unwrap().to_owned();
+    go(
+        "vault.change_passphrase",
+        json!({"old": "pw", "new": "pw2"}),
+    )
+    .await
+    .unwrap();
+    go("vault.lock", json!({})).await.unwrap();
+    assert_eq!(
+        go("vault.unlock", json!({"passphrase": "pw"})).await,
+        Err(code::WRONG_PASSPHRASE)
+    );
+    go("vault.unlock", json!({"passphrase": "pw2"}))
+        .await
+        .unwrap();
+
+    assert_eq!(go("no.such", json!({})).await, Err(code::METHOD_NOT_FOUND));
+    assert_eq!(
+        go("identity.export", json!({"id": "x"})).await,
+        Err(code::INVALID_PARAMS)
+    );
+    // Malformed input never echoes back the passphrase it carried.
+    let echoed = call(
+        sock,
+        "vault.unlock",
+        json!({"passphrase": 5, "extra": "hunter2"}),
+    )
+    .await;
+    assert_eq!(echoed.1, Err(code::INVALID_PARAMS));
+    assert!(!echoed.0.contains("hunter2"));
+    assert!(
+        raw(sock, b"{not json\n".to_vec())
+            .await
+            .contains(&code::PARSE.to_string())
+    );
+
+    // The real client works too.
+    let s = env.sock.clone();
+    let status: Status = tokio::task::spawn_blocking(move || {
+        Client::connect(&s)
+            .unwrap()
+            .call("status.get", &NoParams {})
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status.vault, ungov_ipc::VaultState::Unlocked);
+
+    let secret = EncryptedSecretKey::from_bech32(&ncryptsec)
+        .unwrap()
+        .decrypt("pw")
+        .unwrap();
+    let hex = secret.to_secret_hex();
+    for line in &lines {
+        assert!(!line.contains("nsec1"), "{line}");
+        assert!(!line.contains(&hex), "{line}");
+        assert!(!line.contains("\"pw"), "{line}");
+    }
+    env.daemon.shutdown().await;
+}

@@ -5820,6 +5820,24 @@ dependencies = [
 [[package]]
 name = "ungov-cored"
 version = "0.0.0"
+dependencies = [
+ "clap",
+ "nostr",
+ "rustix",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "ungov-core",
+ "ungov-ipc",
+ "ungov-proto",
+ "ungov-transport",
+ "zeroize",
+]
 
 [[package]]
 name = "ungov-ipc"
