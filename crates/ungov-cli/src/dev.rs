@@ -106,6 +106,7 @@ async fn onion(
     dir: &std::path::Path,
     isolation: &IsolationKey,
 ) -> Result<Box<dyn AnonStream>, Box<dyn std::error::Error>> {
+    let dir = std::path::absolute(dir)?;
     let tor = ArtiTransport::new(&ArtiConfig {
         state_dir: dir.join("state"),
         cache_dir: dir.join("cache"),

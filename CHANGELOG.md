@@ -35,3 +35,4 @@
 - `SocksTransport` (task 2): SOCKS5 to a tor daemon over a Unix socket, random per-key credentials for isolation, tor extended error codes; live test through a private tor.
 - Relay deployment (task 3): `deploy/` (torrc fragment, systemd unit, sysusers/tmpfiles entries, SELinux module, `check-local.sh`) and `docs/OPERATOR.md`; public socket 0660 in a setgid `toranon` directory, admin socket in its own 0700 directory, relay in its own SELinux domain. Verified live on Fedora 44 behind the system tor.
 - CLI over Tor (task 4): `ungov-cli dev post/query --relay ws://….onion` through embedded Arti, retrying with backoff; `scripts/tor-session.sh` posts and reads back over the onion while capturing DNS. Non-dev builds still have no network path.
+- Phase close: `ArtiTransport::new` refuses relative or empty state/cache directories; an unused `cargo deny` advisory ignore removed. All phase 2 acceptance items met (evidence in DECISIONS.md).

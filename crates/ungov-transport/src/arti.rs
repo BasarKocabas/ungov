@@ -68,6 +68,12 @@ impl ArtiTransport {
     pub fn new(cfg: &ArtiConfig) -> Result<Arc<Self>, TransportError> {
         // Generic messages: Arti's errors quote bridge addresses and local paths (R-10).
         let bad = |msg: String| TransportError::Config(msg);
+        // An empty or relative path would put Tor state wherever the process happens to run.
+        if !cfg.state_dir.is_absolute() || !cfg.cache_dir.is_absolute() {
+            return Err(bad(
+                "Tor state and cache directories must be absolute paths".into(),
+            ));
+        }
         let mut b = TorClientConfigBuilder::from_directories(&cfg.state_dir, &cfg.cache_dir);
         for (i, line) in cfg.bridges.iter().enumerate() {
             let bridge: BridgeConfigBuilder = line
@@ -252,6 +258,23 @@ mod tests {
         let key = IsolationKey::from_bytes([0; 32]);
         let err = t.connect(&addr, 80, &key).await.err().unwrap();
         assert!(matches!(err, TransportError::NotReady), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn relative_or_empty_dirs_are_refused() {
+        for c in [
+            ArtiConfig::default(),
+            ArtiConfig {
+                state_dir: "state".into(),
+                cache_dir: "/tmp/c".into(),
+                ..ArtiConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                ArtiTransport::new(&c),
+                Err(TransportError::Config(_))
+            ));
+        }
     }
 
     #[tokio::test]

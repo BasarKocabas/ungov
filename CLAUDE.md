@@ -9,7 +9,8 @@ pins, VERIFY results, deviations, measurements and open owner questions. Read th
 for the current task before writing code; don't re-read the whole file each session.
 
 ## Status
-Phases 0 and 1 are done (relay on loopback). Next: phase 2 (Tor). Check `CHANGELOG.md` and
+Phases 0–2 are done (relay behind the system tor as an onion service; Arti and SOCKS
+transports; dev CLI posts over Tor). Next: phase 3 (client daemon). Check `CHANGELOG.md` and
 `git log` for where things stand.
 
 ## Owner rules (beyond the guide)
