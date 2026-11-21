@@ -3,6 +3,7 @@
 //! [`Core`] starts locked: no database is open and no key is in memory. Unlocking opens
 //! `main.db` with a key derived from the vault; locking drops both (guide 10.2).
 
+pub mod dm;
 pub mod ingest;
 pub mod social;
 pub mod store;

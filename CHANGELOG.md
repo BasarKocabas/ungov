@@ -40,6 +40,7 @@
 ### Phase 4 — Direct messages
 
 - Dependency pins re-checked: all 32 pins and Rust 1.100.0 are the newest stable releases; `rusqlite` stays at 0.40.2 (arti-client 0.48.0, still the newest, needs `<0.41`), so the RUSTSEC-2026-0459 ignore stays.
+- NIP-44 (task 1): `ungov_core::dm` wraps `nostr`'s v2 encryption (base64 and version framing, our own 64 KiB encryption limit); the official `nip44.vectors.json` is vendored and every vector passes, plus the extended-prefix rows.
 
 ### Phase 3 — Client daemon and social basics
 
