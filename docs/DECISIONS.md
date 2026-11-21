@@ -162,5 +162,5 @@ Phase 1 notes: `cargo bench -p ungov-relay --bench store`, release build, synthe
 | Date | Question | Answer |
 |---|---|---|
 | 2026-11-17 | MDK's published release is outdated and pins an old `nostr`; current MDK is git-only. What to do? | Always use the newest version of every dependency. `nostr` moved to 0.45.7; MDK is chosen fresh at phase 6. No older library copies and no isolation of MDK behind a module; an incompatibility is escalated to the owner. Guide sections 5 and Appendix C edited accordingly. |
-| 2026-11-17 | Project licence? Crates are `publish = false` with no licence, and `deny.toml` skips the licence check for them. | |
-| 2026-11-17 | `Cargo.toml` allows the `unused_workspace_dependencies` cargo lint so that pins can be recorded before first use. Acceptable, or should pins live only in this file until used? | |
+| 2026-11-17 | Project licence? Crates are `publish = false` with no licence, and `deny.toml` skips the licence check for them. | Decided when the implementation is finished (owner, 2026-11-21). |
+| 2026-11-17 | `Cargo.toml` allows the `unused_workspace_dependencies` cargo lint so that pins can be recorded before first use. Acceptable, or should pins live only in this file until used? | Keep the allow (owner, 2026-11-21). |
