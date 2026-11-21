@@ -8,3 +8,21 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+ungov-proto.workspace = true
+nostr.workspace = true
+rusqlite = { workspace = true, features = ["bundled-sqlcipher", "cache"] }
+argon2 = { workspace = true, default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { workspace = true, default-features = false, features = ["alloc", "zeroize"] }
+hkdf.workspace = true
+sha2 = { workspace = true, default-features = false }
+zeroize.workspace = true
+secrecy.workspace = true
+getrandom.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

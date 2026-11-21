@@ -54,3 +54,13 @@ tempfile = "=3.27.0"
 # Pins above are recorded ahead of first use (phase 0, task 2); the allow stays (owner, 2026-11-21).
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
+
+# The vault's Argon2 and NIP-49's scrypt are far too slow unoptimised; tests run them.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
