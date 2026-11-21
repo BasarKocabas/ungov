@@ -122,6 +122,8 @@ media specs are vendored at the start of the phase that needs them.
 | 2026-11-21 | 11.1 Reply/Like; P-11. | Replying to, liking or deleting an event of another identity in the same vault is refused (`LinksIdentities`); inherited `p` tags drop every identity of the vault. | P-11 forbids automatic cross-identity actions; a reply or like links the two keys publicly. |
 | 2026-11-21 | 11.1 "Counts". | "Followed" counts include the identity's own like/reply. Totals are the PoW-qualified `note_stat` numbers. | The user's own like should show up immediately in the primary number. |
 | 2026-11-21 | 10.6 notifications (`*.subscribe`). | Deferred to phase 5 (the UI is the first consumer). | No phase 3 acceptance item needs push. |
+| 2026-11-21 | P-5: `created_at` rounded down to the preset granularity. | A replaceable event (profile, relay list) published again within one rounding window gets `created_at` = stored version + 1 s. | Otherwise both versions share a timestamp and NIP-01's tie rule (lowest ID wins) can silently keep the old one. The +1 s only says "edited again shortly after". |
+| 2026-11-21 | INV-6 for on-demand reads. | The relay view's profile request leaves out the vault's own identities (their profiles are local). Another user following two of our identities from one identity is outside our control; the acceptance test gives each follower identity one followee. | A broad request naming two of our keys together would link them, even on a Oneshot circuit. |
 
 ## Conflicts between guide and specs
 

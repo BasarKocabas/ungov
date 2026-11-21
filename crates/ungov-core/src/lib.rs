@@ -363,7 +363,15 @@ impl Core {
                 .limit(social::MAX_PAGE);
             self.fetch(std::slice::from_ref(&relay), &[recent]).await;
             let page = social::relay_view(&*self.store()?, identity, relay.id, None, limit)?;
-            let authors: Vec<PublicKey> = page.notes.iter().map(|n| n.author.pubkey).collect();
+            // Never this vault's own identities: one filter must not name two of them (INV-6).
+            let authors: Vec<PublicKey> = {
+                let store = self.store()?;
+                let mut a: Vec<PublicKey> = page.notes.iter().map(|n| n.author.pubkey).collect();
+                a.sort();
+                a.dedup();
+                a.retain(|pk| store.identity_by_pubkey(pk).ok().flatten().is_none());
+                a
+            };
             if !authors.is_empty() {
                 let profiles = nostr::filter::Filter::new()
                     .authors(authors)
@@ -372,6 +380,15 @@ impl Core {
             }
         }
         social::relay_view(&*self.store()?, identity, relay.id, cursor, limit)
+    }
+
+    /// `nprofile` with the identity's write relays as hints (guide 11.1 "Sharing").
+    pub fn share(&self, identity: i64) -> Result<String, Error> {
+        social::share(&*self.store()?, identity)
+    }
+
+    pub fn profile(&self, pubkey: &PublicKey) -> Result<social::Profile, Error> {
+        social::profile(&*self.store()?, pubkey)
     }
 
     /// A thread, after fetching what the identity's read relays have of it.

@@ -35,7 +35,16 @@ pub fn publish(
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<Event, Error> {
     let keys = Keys::new(store.identity_secret(identity)?);
-    let created_at = preset.round_created_at(now_ms / 1000);
+    let mut created_at = preset.round_created_at(now_ms / 1000);
+    // A replaceable event must be newer than the stored version, or NIP-01 keeps the old one.
+    // Within one rounding window that means one second past it, which says no more than
+    // "edited again shortly after".
+    if draft.kind.is_replaceable()
+        && let Some(prev) = store.latest_replaceable(&keys.public_key(), draft.kind)?
+        && prev >= created_at
+    {
+        created_at = prev + 1;
+    }
     // shortcut: mines while the caller holds the store; move mining out of the lock if PoW goes up.
     let event = sign(&keys, draft, created_at, pow_bits)?;
     match ingest::ingest(store, &event.as_json(), None, now_ms / 1000)? {
@@ -191,5 +200,54 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn replaceable_edits_in_one_window_still_replace() {
+        let (_d, mut s, id) = store();
+        let profile = |name: &str| Draft {
+            kind: Kind::Metadata,
+            content: format!(r#"{{"name":"{name}"}}"#),
+            tags: vec![],
+        };
+        let first = publish(
+            &mut s,
+            id,
+            profile("a"),
+            Preset::Fast,
+            0,
+            NOW_MS,
+            &mut os_rng,
+        )
+        .unwrap();
+        let second = publish(
+            &mut s,
+            id,
+            profile("b"),
+            Preset::Fast,
+            0,
+            NOW_MS + 1,
+            &mut os_rng,
+        )
+        .unwrap();
+        assert_eq!(second.created_at.as_secs(), first.created_at.as_secs() + 1);
+        assert!(
+            s.event(&first.id).unwrap().is_none(),
+            "old version replaced"
+        );
+        assert!(s.event(&second.id).unwrap().is_some());
+        // A later window is plain rounded time again.
+        let later = NOW_MS + 120_000;
+        let third = publish(
+            &mut s,
+            id,
+            profile("c"),
+            Preset::Fast,
+            0,
+            later,
+            &mut os_rng,
+        )
+        .unwrap();
+        assert_eq!(third.created_at.as_secs() % 60, 0);
     }
 }

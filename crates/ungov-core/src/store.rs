@@ -446,6 +446,18 @@ impl Store {
             .collect())
     }
 
+    /// `created_at` of the stored version of a replaceable event.
+    pub fn latest_replaceable(&self, author: &PublicKey, kind: Kind) -> Result<Option<u64>, Error> {
+        let at: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT max(created_at) FROM event WHERE pubkey = ? AND kind = ?")?
+            .query_row(
+                params![author.as_bytes().as_slice(), i64::from(kind.as_u16())],
+                |r| r.get(0),
+            )?;
+        Ok(at.map(|t| t as u64))
+    }
+
     /// Whether `pubkey` belongs to one of this vault's identities.
     pub fn identity_by_pubkey(&self, pubkey: &PublicKey) -> Result<Option<i64>, Error> {
         Ok(self
