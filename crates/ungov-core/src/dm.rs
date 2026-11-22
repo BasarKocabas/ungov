@@ -13,11 +13,16 @@ use nostr::nips::nip44::v2::{self, ConversationKey};
 use nostr::nips::nip59::{GiftWrapSealBuilder, UnwrappedGift};
 use nostr::types::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, params};
+use ungov_proto::OnionUrl;
+use ungov_proto::policy::Preset;
 use ungov_proto::pow;
 use zeroize::Zeroizing;
 
 use crate::Error;
-use crate::ingest::Ingested;
+use crate::ingest::{self, Ingested};
+use crate::store::{DmMessage, Store};
+use crate::sync::isolation::Class;
+use crate::sync::outbox::{os_rng, uniform_ms};
 
 /// The only NIP-44 version (`0x02`).
 const VERSION: u8 = 2;
@@ -97,6 +102,9 @@ pub const MAX_TEXT: usize = 16 * 1024;
 /// Largest rumor JSON: once encrypted into the seal (base64, padding up to 1/8) and the seal
 /// encrypted again, it must stay within [`MAX_PLAINTEXT`]. Escaping can make JSON 6× the text.
 const MAX_RUMOR_JSON: usize = 40_000;
+/// Inbox relays a message is sent to, per recipient. The peer writes the list; a long one
+/// must not make us open hundreds of circuits or clog the shared Oneshot queue.
+pub const MAX_INBOXES: usize = 5;
 /// Wraps and seals are backdated by up to this much (NIP-59).
 pub const BACKDATE: u64 = 2 * 24 * 3600;
 /// A rumor dated further ahead than this is dropped.
@@ -285,6 +293,130 @@ pub(crate) fn ingest_wrap(tx: &Transaction, wrap: &Event, now: u64) -> Result<In
             peer: m.peer,
         }
     })
+}
+
+/// A message ready to wrap: everything that needs the store is done (guide 11.2 steps 1-2).
+pub struct Pending {
+    identity: i64,
+    keys: Keys,
+    peer: PublicKey,
+    rumor: UnsignedEvent,
+    to_peer: Vec<OnionUrl>,
+    to_self: Vec<OnionUrl>,
+    pow_bits: u8,
+}
+
+/// Both wraps, not yet stored or queued.
+pub struct Mined {
+    identity: i64,
+    rumor_id: EventId,
+    to_peer: (Event, Vec<OnionUrl>),
+    to_self: (Event, Vec<OnionUrl>),
+}
+
+/// Check the peer can receive (their kind 10050 must already be stored: [`crate::Core`]
+/// fetches it first) and build the rumor.
+pub(crate) fn prepare(
+    store: &Store,
+    identity: i64,
+    peer: &PublicKey,
+    text: &str,
+    pow_bits: u8,
+    now: u64,
+) -> Result<Pending, Error> {
+    let keys = Keys::new(store.identity_secret(identity)?);
+    // Our own other identity: the message would tie the two together (INV-6).
+    if store.identity_by_pubkey(peer)?.is_some() {
+        return Err(Error::LinksIdentities);
+    }
+    let mut to_peer = store.inbox_relays(peer)?;
+    to_peer.truncate(MAX_INBOXES);
+    if to_peer.is_empty() {
+        return Err(Error::Invalid(
+            "this contact has no inbox relays and cannot receive messages yet",
+        ));
+    }
+    let to_self = store
+        .relays(identity)?
+        .into_iter()
+        .filter(|r| r.inbox)
+        .map(|r| r.url)
+        .take(MAX_INBOXES)
+        .collect();
+    Ok(Pending {
+        identity,
+        rumor: rumor(&keys.public_key(), peer, text, now)?,
+        keys,
+        peer: *peer,
+        to_peer,
+        to_self,
+        pow_bits,
+    })
+}
+
+impl Pending {
+    /// Seal and wrap for the peer and for ourselves (steps 3-5). Blocking: mines two wraps.
+    pub fn mine(self) -> Result<Mined, Error> {
+        let now = self.rumor.created_at.as_secs();
+        let w = |to: &PublicKey| wrap(&self.keys, &self.rumor, to, self.pow_bits, now, &mut os_rng);
+        Ok(Mined {
+            identity: self.identity,
+            rumor_id: self.rumor.compute_id(),
+            to_peer: (w(&self.peer)?, self.to_peer.clone()),
+            to_self: (w(&self.keys.public_key())?, self.to_self.clone()),
+        })
+    }
+}
+
+/// Store our copy (as `sent`, its wrap ID remembered so the inbox sync skips it), then queue
+/// each wrap for each inbox relay on the Oneshot class with its own delay (step 6, P-6).
+/// Without inbox relays of our own, the copy stays local.
+pub(crate) fn finish(
+    store: &mut Store,
+    m: Mined,
+    preset: Preset,
+    now_ms: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<EventId, Error> {
+    match ingest::ingest(store, &m.to_self.0.as_json(), None, now_ms / 1000)? {
+        Ingested::Message { .. } | Ingested::Duplicate => {}
+        other => return Err(Error::NotStored(format!("{other:?}"))),
+    }
+    for (wrap, urls) in [&m.to_peer, &m.to_self] {
+        for url in urls {
+            let relay = store.relay_row(url)?;
+            let at = now_ms + uniform_ms(preset.private_delay(), rng);
+            store.outbox_add(m.identity, Class::Oneshot.as_str(), relay.id, wrap, at)?;
+        }
+    }
+    Ok(m.rumor_id)
+}
+
+/// The newest messages of one conversation, oldest first, within the response budget; each
+/// text cut to [`MAX_TEXT`]. `more`: older messages were left out.
+// shortcut: no cursor for older messages; add one with the phase 5 chat view.
+pub fn conversation(
+    store: &Store,
+    identity: i64,
+    peer: &PublicKey,
+) -> Result<(Vec<DmMessage>, bool), Error> {
+    store.identity_pubkey(identity)?;
+    let mut out = Vec::new();
+    let mut used = 0;
+    for mut m in store.dm_messages(identity, peer)?.into_iter().rev() {
+        if m.content.len() > MAX_TEXT {
+            m.content.truncate(m.content.floor_char_boundary(MAX_TEXT));
+            m.truncated = true;
+        }
+        if !out.is_empty() && used + m.content.len() > crate::social::RESPONSE_TEXT {
+            out.reverse();
+            return Ok((out, true));
+        }
+        used += m.content.len();
+        out.push(m);
+    }
+    out.reverse();
+    Ok((out, false))
 }
 
 #[cfg(test)]
@@ -692,6 +824,136 @@ mod tests {
             .query_row("SELECT count(*) FROM dm_wrap", [], |r| r.get(0))
             .unwrap();
         assert_eq!((seen, messages(&s)), (0, 0));
+    }
+
+    fn onion(n: u8) -> OnionUrl {
+        format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([n; 32])
+        )
+        .parse()
+        .unwrap()
+    }
+
+    fn inbox_list(keys: &Keys, urls: &[OnionUrl]) -> Event {
+        EventBuilder::new(Kind::InboxRelays, "")
+            .tags(
+                urls.iter()
+                    .map(|u| Tag::parse(["relay", &u.to_string()]).unwrap()),
+            )
+            .custom_created_at(Timestamp::from_secs(NOW))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    /// Guide 11.2 steps 1-6: B's wrap goes to B's inbox relays, our copy to ours, both on the
+    /// Oneshot class; our copy is stored at once as `sent`.
+    #[test]
+    fn send_queues_each_wrap_for_its_own_inboxes() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, me) = vault(&a);
+        s.relay_add(me, &onion(1), true, true, true).unwrap();
+        s.relay_add(me, &onion(2), true, true, false).unwrap();
+
+        let refused = prepare(&s, me, &b.public_key(), "hi", 0, NOW);
+        assert!(matches!(refused, Err(Error::Invalid(_))), "no 10050 yet");
+        deliver(&mut s, &inbox_list(&b, &[onion(3), onion(4)])).unwrap();
+
+        let pending = prepare(&s, me, &b.public_key(), "hi B", 0, NOW).unwrap();
+        let id = finish(
+            &mut s,
+            pending.mine().unwrap(),
+            Preset::Fast,
+            NOW * 1000,
+            &mut rng(),
+        )
+        .unwrap();
+        let mine = s.dm_messages(me, &b.public_key()).unwrap();
+        assert_eq!((mine[0].rumor_id, mine[0].state.as_str()), (id, "sent"));
+
+        let mut queued = |url: OnionUrl| {
+            let relay = s.relay_row(&url).unwrap();
+            assert!(
+                s.outbox_pending(me, "identity", relay.id)
+                    .unwrap()
+                    .is_empty()
+            );
+            s.outbox_pending(me, "oneshot", relay.id)
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let w = Event::from_json(&r.event_raw).unwrap();
+                    assert_eq!(w.kind, Kind::GiftWrap);
+                    assert!(r.not_before <= NOW * 1000 + 500, "Fast private delay");
+                    w.tags.public_keys().next().unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(queued(onion(3)), [b.public_key()]);
+        assert_eq!(queued(onion(4)), [b.public_key()]);
+        assert_eq!(
+            queued(onion(1)),
+            [a.public_key()],
+            "our inbox gets our copy"
+        );
+        assert!(queued(onion(2)).is_empty(), "not an inbox");
+    }
+
+    #[test]
+    fn a_long_inbox_list_is_capped() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, me) = vault(&a);
+        let many: Vec<OnionUrl> = (10..30).map(onion).collect();
+        deliver(&mut s, &inbox_list(&b, &many)).unwrap();
+        let pending = prepare(&s, me, &b.public_key(), "hi", 0, NOW).unwrap();
+        finish(
+            &mut s,
+            pending.mine().unwrap(),
+            Preset::Fast,
+            NOW * 1000,
+            &mut rng(),
+        )
+        .unwrap();
+        let rows: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, MAX_INBOXES as i64);
+    }
+
+    #[test]
+    fn no_message_to_our_own_other_identity() {
+        let a = Keys::generate();
+        let (_d, mut s, me) = vault(&a);
+        let other = s.identity_create(None, NOW).unwrap();
+        deliver(&mut s, &inbox_list(&a, &[onion(1)])).unwrap();
+        assert!(matches!(
+            prepare(&s, me, &other.pubkey, "hi", 0, NOW),
+            Err(Error::LinksIdentities)
+        ));
+    }
+
+    #[test]
+    fn conversation_keeps_the_newest_within_budget() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, me) = vault(&b);
+        // Others may send more than we would (up to the NIP-44 limit).
+        let big = "x".repeat(20_000);
+        for i in 0..10 {
+            let r = EventBuilder::new(Kind::PrivateDirectMessage, format!("{i}{big}"))
+                .tag(Tag::public_key(b.public_key()))
+                .custom_created_at(Timestamp::from_secs(NOW + i))
+                .finalize_unsigned(a.public_key());
+            deliver(&mut s, &wrap0(&a, &r, &b.public_key())).unwrap();
+        }
+        let (msgs, more) = conversation(&s, me, &a.public_key()).unwrap();
+        assert!(more);
+        assert_eq!(msgs.len(), 8, "128 KiB of 16 KiB texts");
+        assert!(
+            msgs.iter()
+                .all(|m| m.truncated && m.content.len() == MAX_TEXT)
+        );
+        assert!(msgs.last().unwrap().content.starts_with('9'), "newest last");
     }
 
     #[test]

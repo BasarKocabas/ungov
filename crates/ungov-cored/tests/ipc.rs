@@ -43,6 +43,7 @@ fn start(uid: u32) -> Env {
         policy: ungov_core::Policy {
             preset: ungov_proto::policy::Preset::Fast,
             pow_bits: 16,
+            ..ungov_core::Policy::default()
         },
     })
     .unwrap();
@@ -237,6 +238,21 @@ async fn session_never_returns_a_secret_key() {
     assert_eq!(
         go("relay.list", json!({"identity": 999})).await,
         Err(code::INVALID)
+    );
+
+    // dm.*: never to our own other identity; a contact without an inbox list cannot be
+    // messaged; an empty conversation lists nothing.
+    let other = go("identity.create", json!({})).await.unwrap();
+    let to = |peer: &Value| json!({"identity": n, "peer": peer, "text": "hi"});
+    assert_eq!(go("dm.send", to(&other["npub"])).await, Err(code::INVALID));
+    let stranger = json!(nostr::key::Keys::generate().public_key().to_hex());
+    assert_eq!(go("dm.send", to(&stranger)).await, Err(code::INVALID));
+    let empty = go("dm.list", json!({"identity": n, "peer": stranger}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&empty["messages"], &empty["more"]),
+        (&json!([]), &json!(false))
     );
 
     assert_eq!(

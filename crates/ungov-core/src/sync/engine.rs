@@ -11,6 +11,9 @@ use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
 use std::collections::{HashMap, HashSet};
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::sleep;
@@ -293,34 +296,33 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
 /// own connection with a fresh isolation key, retired after, never authenticating (section 7).
 /// The relay need not be one of the identity's (a peer's inbox relay).
 async fn oneshot_task(ctx: Arc<Ctx>) {
-    // Dropped with this task on shutdown, which aborts the sends in flight.
-    let mut sends = JoinSet::new();
-    let mut busy: HashMap<tokio::task::Id, i64> = HashMap::new();
+    // Polled inside this task, not spawned: aborting it on lock drops every send at once,
+    // so no connection or store handle outlives `Engine::shutdown` (guide 10.2).
+    let mut sends = FuturesUnordered::new();
+    let mut busy: HashSet<i64> = HashSet::new();
     loop {
-        while let Some(done) = sends.try_join_next_with_id() {
-            let id = match done {
-                Ok((id, ())) => id,
-                Err(e) => e.id(),
-            };
-            busy.remove(&id);
-        }
         let due = lock(&ctx.store)
             .outbox_due_oneshot(now_ms(), ONESHOT_PARALLEL * 2)
             .unwrap_or_default();
-        let in_flight: HashSet<i64> = busy.values().copied().collect();
         for (row, url) in due {
             if busy.len() >= ONESHOT_PARALLEL {
                 break;
             }
-            if in_flight.contains(&row.id) {
-                continue;
+            if busy.insert(row.id) {
+                let ctx = &ctx;
+                sends.push(async move {
+                    let id = row.id;
+                    send_oneshot(ctx, row, url).await;
+                    id
+                });
             }
-            let row_id = row.id;
-            let ctx = ctx.clone();
-            let task = sends.spawn(async move { send_oneshot(&ctx, row, url).await });
-            busy.insert(task.id(), row_id);
         }
-        sleep(ctx.cfg.poll).await;
+        tokio::select! {
+            Some(id) = sends.next(), if !sends.is_empty() => {
+                busy.remove(&id);
+            }
+            _ = sleep(ctx.cfg.poll) => {}
+        }
     }
 }
 

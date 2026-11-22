@@ -15,9 +15,9 @@ use clap::{Parser, Subcommand};
 use secrecy::SecretString;
 use serde_json::Value;
 use ungov_ipc::{
-    ChangePassphrase, Client, Contact, EventRef, FeedPage, IdentityCreate, IdentityExport,
-    IdentityRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet,
-    RelayAdd, RelayRef,
+    ChangePassphrase, Client, Contact, DmRef, DmSend, EventRef, FeedPage, IdentityCreate,
+    IdentityExport, IdentityRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet,
+    ReactionSet, RelayAdd, RelayRef,
 };
 use zeroize::Zeroizing;
 
@@ -81,6 +81,10 @@ enum Cmd {
     Mute(Contacts),
     #[command(subcommand)]
     Profile(Profile),
+    /// Direct messages (NIP-17). No forward secrecy: anyone who later gets the identity's key
+    /// can read every message sent to or from it.
+    #[command(subcommand)]
+    Dm(Dm),
     /// Development commands that bypass the client daemon.
     #[cfg(feature = "dev")]
     #[command(subcommand)]
@@ -135,6 +139,19 @@ enum Profile {
         #[arg(long)]
         about: Option<String>,
     },
+}
+
+/// The peer is `npub`, hex or `nprofile`.
+#[derive(Subcommand)]
+enum Dm {
+    /// Send a message (fails if the peer has published no inbox relays).
+    Send {
+        identity: i64,
+        peer: String,
+        text: String,
+    },
+    /// The newest messages of one conversation.
+    Show { identity: i64, peer: String },
 }
 
 #[derive(Subcommand)]
@@ -341,6 +358,19 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
                 about,
             },
         )?,
+        Cmd::Dm(Dm::Send {
+            identity,
+            peer,
+            text,
+        }) => c.call(
+            "dm.send",
+            &DmSend {
+                identity,
+                peer,
+                text,
+            },
+        )?,
+        Cmd::Dm(Dm::Show { identity, peer }) => c.call("dm.list", &DmRef { identity, peer })?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {
             identity,

@@ -288,6 +288,8 @@ pub struct DmMessage {
     pub content: String,
     /// `received`, or `sent` (our own copy).
     pub state: String,
+    /// `content` was cut (views only; see `dm::conversation`).
+    pub truncated: bool,
 }
 
 /// A queued publication (guide 10.5 "Outbox").
@@ -559,6 +561,7 @@ impl Store {
                 created_at: at as u64,
                 content,
                 state,
+                truncated: false,
             })
         })
         .collect()

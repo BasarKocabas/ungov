@@ -191,6 +191,32 @@ pub struct KeyRef {
     pub pubkey: String,
 }
 
+/// `dm.send`: `peer` is `npub`, hex or `nprofile` (its onion hints help find the inbox list).
+/// `Debug` leaves the text out (R-10).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DmSend {
+    pub identity: i64,
+    pub peer: String,
+    pub text: String,
+}
+
+impl std::fmt::Debug for DmSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmSend")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `dm.list`: one conversation.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DmRef {
+    pub identity: i64,
+    pub peer: String,
+}
+
 /// `profile.set`: kind 0 with only these two fields.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -374,6 +400,37 @@ pub struct Published {
     pub id: Option<String>,
 }
 
+/// One direct message. `Debug` leaves the text out (R-10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmInfo {
+    pub id: String,
+    pub from_me: bool,
+    pub created_at: u64,
+    pub text: String,
+    /// `text` was cut (over 16 KiB).
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for DmInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmInfo")
+            .field("id", &self.id)
+            .field("from_me", &self.from_me)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `dm.list`: oldest first. NIP-17 has no forward secrecy: a stolen identity key opens
+/// every stored message (guide 11.2; the UI must say so).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub peer: Author,
+    pub messages: Vec<DmInfo>,
+    /// Older messages were left out to keep the response small.
+    pub more: bool,
+}
+
 // ---- client ----
 
 /// `$XDG_RUNTIME_DIR/ungov/core.sock`; `None` without `XDG_RUNTIME_DIR` (no `/tmp` fallback,
@@ -468,6 +525,23 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dm_debug_never_shows_the_text() {
+        let send = DmSend {
+            identity: 1,
+            peer: "npub1x".into(),
+            text: "secret words".into(),
+        };
+        let info = DmInfo {
+            id: "ab".into(),
+            from_me: true,
+            created_at: 1,
+            text: "secret words".into(),
+            truncated: false,
+        };
+        assert!(!format!("{send:?}{info:?}").contains("secret"));
+    }
     use serde_json::{Value, json};
 
     fn author() -> Author {

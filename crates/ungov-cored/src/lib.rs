@@ -25,10 +25,10 @@ use ungov_core::sync::outbox::Pending;
 use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error};
 use ungov_ipc::{
-    Author, ChangePassphrase, Contact, EventRef, FeedPage, Followed, IdentityCreate,
-    IdentityExport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note, NotePublish, Page,
-    PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd, RelayInfo, RelayRef,
-    Request, RpcError, Shared, Status, ThreadView, VaultState, code,
+    Author, ChangePassphrase, Contact, Conversation, DmInfo, DmRef, DmSend, EventRef, FeedPage,
+    Followed, IdentityCreate, IdentityExport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network,
+    Note, NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd,
+    RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView, VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -92,6 +92,7 @@ impl Config {
         Ok(ungov_core::Policy {
             preset: self.preset.into(),
             pow_bits,
+            wrap_pow_bits: ungov_core::dm::WRAP_POW,
         })
     }
 }
@@ -441,6 +442,26 @@ impl Daemon {
                 .map_err(rpc)?;
                 json(())
             }
+            "dm.list" => {
+                let p: DmRef = params(p)?;
+                let (peer, _) = social::parse_contact(&p.peer).map_err(rpc)?;
+                let (messages, more) = s.core.dm_list(p.identity, &peer).map_err(rpc)?;
+                let peer = s.core.profile(&peer).map_err(rpc)?;
+                json(Conversation {
+                    peer: author(&peer.author),
+                    messages: messages
+                        .into_iter()
+                        .map(|m| DmInfo {
+                            id: m.rumor_id.to_hex(),
+                            from_me: m.state == "sent",
+                            created_at: m.created_at,
+                            text: m.content,
+                            truncated: m.truncated,
+                        })
+                        .collect(),
+                    more,
+                })
+            }
             "feed.page" => {
                 let p: FeedPage = params(p)?;
                 if p.url.is_some() {
@@ -502,11 +523,41 @@ impl Daemon {
                 })
                 .await
             }
+            "dm.send" => self.dm_send(p).await,
             "feed.relay" => self.relay_view(p).await,
             "thread.get" => self.thread(p).await,
             _ => return None,
         };
         Some(r)
+    }
+
+    /// Look up the peer's inbox list (a relay read, without the lock), prepare under the lock,
+    /// mine both wraps without it, store and queue under it again.
+    async fn dm_send(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: DmSend = params(p)?;
+        let (peer, rx) = self
+            .state
+            .lock()
+            .await
+            .core
+            .dm_lookup(p.identity, &p.peer)
+            .map_err(rpc)?;
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        let pending = self
+            .state
+            .lock()
+            .await
+            .core
+            .prepare_dm(p.identity, &peer, &p.text)
+            .map_err(rpc)?;
+        let mined = tokio::task::spawn_blocking(move || pending.mine())
+            .await
+            .map_err(|_| err(code::INTERNAL, "internal error"))?
+            .map_err(rpc)?;
+        let id = self.state.lock().await.core.dm_finish(mined).map_err(rpc)?;
+        json(published(Some(id)))
     }
 
     /// Prepare under the lock, mine without it, store under it again.

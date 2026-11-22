@@ -435,7 +435,7 @@ fn page(
 
 /// Bytes of text one response may carry (content, names, abouts), so a page stays well under
 /// the IPC line limit even with JSON escaping (6 bytes per control character at worst).
-const RESPONSE_TEXT: usize = 128 * 1024;
+pub(crate) const RESPONSE_TEXT: usize = 128 * 1024;
 
 /// Views of `rows` until their text exceeds [`RESPONSE_TEXT`] (always at least one).
 /// Returns whether rows were left out.

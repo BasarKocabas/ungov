@@ -43,7 +43,8 @@
 - `url` 2.5.8 → 2.5.9 in `Cargo.lock` (transitive; fixes RUSTSEC-2026-0592, published during task 1).
 - NIP-44 (task 1): `ungov_core::dm` wraps `nostr`'s v2 encryption (base64 and version framing, our own 64 KiB encryption limit); the official `nip44.vectors.json` is vendored and every vector passes, plus the extended-prefix rows.
 - Gift-wrapped DMs (task 1): `dm::rumor`/`wrap`/`open` (NIP-17/59, wrap with PoW 20 and a one-time key); received wraps open during ingest into `dm_message`, deduplicated by wrap ID (`dm_wrap`) and rumor ID; forged, tampered, group and non-chat wraps are dropped. `relay add --inbox` (IPC `relay.add {inbox}`) and kind 10050 published when the inbox set changes.
-- Oneshot class (task 2): one engine-wide sender for Oneshot rows (repair, and soon DM wraps), also to relays the identity is not attached to; a fresh connection and key per event, 45 s limit, `failed` after 5 unreachable attempts.
+- Oneshot class (task 2): one engine-wide sender for Oneshot rows (repair, and DM wraps), also to relays the identity is not attached to; a fresh connection and key per event, 45 s limit, `failed` after 5 unreachable attempts.
+- Sending DMs (task 2): `dm.send` / `ungov-cli dm send` fetch the peer's inbox list on Oneshot (from `nprofile` hints, their 10002 and our read relays), wrap for the peer and for ourselves (PoW 20, `Policy::wrap_pow_bits`), keep our copy as `sent`, and queue each wrap per inbox relay on Oneshot with the private delay; `dm.list` / `dm show` list a conversation. Peer-written lists are capped (12 lookup relays, 5 inboxes), Oneshot reads keep only requested events, and DM IPC types hide the text in `Debug`. Receiving from relays comes with task 3.
 
 ### Phase 3 — Client daemon and social basics
 

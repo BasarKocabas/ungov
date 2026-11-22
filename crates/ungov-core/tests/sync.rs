@@ -292,3 +292,90 @@ async fn oneshot_rows_reach_unattached_relays_and_back_off() {
     );
     core.lock().await;
 }
+
+/// Guide 11.2 sending, and the phase 4 harness item for INV-7: each gift wrap travels alone
+/// on a fresh connection that never authenticated, read nothing and carried no
+/// identity-signed event. A reaches B's inbox through B's `nprofile` hint alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn dm_wraps_travel_alone_on_oneshot_connections() {
+    let net = Net::with(2, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let policy = ungov_core::Policy {
+        preset: Preset::Fast,
+        wrap_pow_bits: 8,
+        ..ungov_core::Policy::default()
+    };
+    let (mut a, mut b) = (vault_at(dir_a.path()), vault_at(dir_b.path()));
+    a.set_policy(policy);
+    b.set_policy(policy);
+    a.start_sync(net.transport.clone(), cfg()).unwrap();
+    b.start_sync(net.transport.clone(), cfg()).unwrap();
+    let alice = a.identity_create(Some("alice")).unwrap();
+    let bob = b.identity_create(Some("bob")).unwrap();
+    // Each on its own relay, which is also its inbox.
+    a.relay_add(alice.id, &net.relays[0].url, true, true, true)
+        .unwrap();
+    b.relay_add(bob.id, &net.relays[1].url, true, true, true)
+        .unwrap();
+    wait_until("bob's inbox list on his relay", || {
+        sent_everywhere(&b, &bob)
+    })
+    .await;
+
+    let id = a
+        .dm_send(alice.id, &b.share(bob.id).unwrap(), "hello bob")
+        .await
+        .unwrap();
+    let (mine, _) = a.dm_list(alice.id, &bob.pubkey).unwrap();
+    assert_eq!(
+        (
+            mine[0].rumor_id,
+            mine[0].content.as_str(),
+            mine[0].state.as_str()
+        ),
+        (id, "hello bob", "sent")
+    );
+
+    let wraps = |i: usize| {
+        net.relays[i]
+            .conns()
+            .into_iter()
+            .filter(|c| c.events.iter().any(|e| e.1 == 1059))
+            .collect::<Vec<_>>()
+    };
+    wait_until("both wraps delivered", || {
+        wraps(0).len() == 1 && wraps(1).len() == 1
+    })
+    .await;
+    for relay in &net.relays {
+        let conns = relay.conns();
+        for c in conns
+            .iter()
+            .filter(|c| c.events.iter().any(|e| e.1 == 1059))
+        {
+            assert_eq!(c.events.len(), 1, "a wrap travels alone: {c:?}");
+            assert!(
+                c.filters.is_empty() && !c.auth,
+                "write-only, unauthenticated"
+            );
+            let signer = c.events[0].0;
+            assert!(
+                signer != alice.pubkey && signer != bob.pubkey,
+                "one-time key"
+            );
+        }
+        // No connection that carried an identity's events ever carried a wrap.
+        for c in &conns {
+            let identity = c
+                .events
+                .iter()
+                .any(|e| e.0 == alice.pubkey || e.0 == bob.pubkey);
+            assert!(!(identity && c.events.iter().any(|e| e.1 == 1059)));
+        }
+    }
+    a.lock().await;
+    b.lock().await;
+}

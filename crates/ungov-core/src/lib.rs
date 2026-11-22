@@ -86,12 +86,17 @@ pub struct Core {
     policy: Policy,
 }
 
+/// Relays read for a DM peer's inbox list (hints first, then their 10002, then ours).
+const MAX_LOOKUP_RELAYS: usize = 12;
+
 /// How this client publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     pub preset: Preset,
     /// PoW mined on every event; at least the local minimum, so our events count for others.
     pub pow_bits: u8,
+    /// PoW on gift wraps (relays ask 20 on kind 1059, guide 9.6).
+    pub wrap_pow_bits: u8,
 }
 
 impl Default for Policy {
@@ -99,6 +104,7 @@ impl Default for Policy {
         Self {
             preset: Preset::default(),
             pow_bits: ingest::LOCAL_MIN_POW,
+            wrap_pow_bits: dm::WRAP_POW,
         }
     }
 }
@@ -456,6 +462,101 @@ impl Core {
             let _ = rx.await;
         }
         self.relay_page(identity, url, cursor, limit)
+    }
+
+    /// Direct message, step 1 (guide 11.2 step 1): fetch the peer's inbox list (kind 10050) on
+    /// Oneshot connections from the contact's onion hints, the peer's announced write relays
+    /// and this identity's read relays.
+    pub fn dm_lookup(
+        &mut self,
+        identity: i64,
+        contact: &str,
+    ) -> Result<(PublicKey, Option<oneshot::Receiver<usize>>), Error> {
+        let (peer, mut urls) = social::parse_contact(contact)?;
+        let relays = {
+            let mut store = self.store()?;
+            store.identity_pubkey(identity)?;
+            if store.identity_by_pubkey(&peer)?.is_some() {
+                return Err(Error::LinksIdentities);
+            }
+            // P-7: announced relays count only if they are onion URLs.
+            urls.extend(
+                store
+                    .author_write_relays(&peer)?
+                    .iter()
+                    .filter_map(|u| u.trim_end_matches('/').parse().ok()),
+            );
+            urls.extend(
+                store
+                    .relays(identity)?
+                    .into_iter()
+                    .filter(|r| r.read)
+                    .map(|r| r.url),
+            );
+            let mut seen = std::collections::HashSet::new();
+            urls.retain(|u| seen.insert(u.to_string()));
+            // Hints and the 10002 come from the peer: a bounded number of circuits.
+            urls.truncate(MAX_LOOKUP_RELAYS);
+            urls.iter()
+                .map(|u| store.relay_row(u))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let inbox = Filter::new().author(peer).kind(Kind::InboxRelays).limit(1);
+        Ok((peer, self.fetch_start(relays, vec![inbox])?))
+    }
+
+    /// Step 2: the rumor, once the peer's inbox list is stored. Then [`dm::Pending::mine`]
+    /// (slow, needs no lock) and [`Core::dm_finish`].
+    pub fn prepare_dm(
+        &self,
+        identity: i64,
+        peer: &PublicKey,
+        text: &str,
+    ) -> Result<dm::Pending, Error> {
+        let store = self.store()?;
+        dm::prepare(
+            &store,
+            identity,
+            peer,
+            text,
+            self.policy.wrap_pow_bits,
+            now_ms() / 1000,
+        )
+    }
+
+    /// Last step: keep our copy, queue both wraps. Returns the message (rumor) ID.
+    pub fn dm_finish(&self, mined: dm::Mined) -> Result<EventId, Error> {
+        dm::finish(
+            &mut *self.store()?,
+            mined,
+            self.policy.preset,
+            now_ms(),
+            &mut sync::outbox::os_rng,
+        )
+    }
+
+    /// All DM steps (mines in the caller's thread).
+    pub async fn dm_send(
+        &mut self,
+        identity: i64,
+        contact: &str,
+        text: &str,
+    ) -> Result<EventId, Error> {
+        let (peer, rx) = self.dm_lookup(identity, contact)?;
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        let mined = self.prepare_dm(identity, &peer, text)?.mine()?;
+        self.dm_finish(mined)
+    }
+
+    /// One conversation, see [`dm::conversation`].
+    pub fn dm_list(
+        &self,
+        identity: i64,
+        peer: &PublicKey,
+    ) -> Result<(Vec<store::DmMessage>, bool), Error> {
+        dm::conversation(&*self.store()?, identity, peer)
     }
 
     /// `nprofile` with the identity's write relays as hints (guide 11.1 "Sharing").
