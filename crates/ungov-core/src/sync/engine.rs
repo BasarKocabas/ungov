@@ -1,6 +1,7 @@
-//! The sync engine: per (identity, relay) an Identity task (publishes the outbox), a Oneshot
-//! task (repair of other people's events) and a Feed task (reads; never publishes), each on
-//! its own connection and isolation key (guide 10.5, section 7).
+//! The sync engine: per (identity, relay) an Identity task (publishes the outbox) and a Feed
+//! task (reads; never publishes), each on its own connection and isolation key; and one
+//! Oneshot sender for repair and DM wraps, a fresh connection and key per event (guide 10.5,
+//! section 7).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nostr::event::{Event, EventId, Kind};
 use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -51,6 +52,10 @@ const MAX_REMINE_BITS: u8 = 24;
 const MAX_REMINES: u32 = 2;
 /// Times repair offers one event to one relay that keeps accepting and dropping it.
 const MAX_OFFERS: u32 = 3;
+/// Most Oneshot sends in flight at once.
+const ONESHOT_PARALLEL: usize = 8;
+/// Connection attempts per Oneshot row before it is marked failed.
+const ONESHOT_ATTEMPTS: u32 = 5;
 /// IDs per `REQ` when fetching what negentropy says we lack (the relay's `max_limit`).
 const FETCH_BATCH: usize = 500;
 /// Newest own notes whose replies and reactions are followed.
@@ -131,8 +136,10 @@ impl Engine {
             cfg,
             wakes: Mutex::default(),
         });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(oneshot_task(ctx.clone()));
         let mut engine = Self {
-            tasks: JoinSet::new(),
+            tasks,
             running: HashMap::new(),
             ctx,
         };
@@ -165,21 +172,12 @@ impl Engine {
                 continue;
             }
             let (ctx, id) = (&self.ctx, key.0);
-            let mut handles = vec![self.tasks.spawn(send_task(
-                ctx.clone(),
-                id,
-                pubkey,
-                relay.clone(),
-                Class::Oneshot,
-            ))];
+            let mut handles = Vec::new();
             if relay.write {
-                handles.push(self.tasks.spawn(send_task(
-                    ctx.clone(),
-                    id,
-                    pubkey,
-                    relay.clone(),
-                    Class::Identity,
-                )));
+                handles.push(
+                    self.tasks
+                        .spawn(send_task(ctx.clone(), id, pubkey, relay.clone())),
+                );
             }
             if relay.read {
                 handles.push(self.tasks.spawn(feed_task(ctx.clone(), id, pubkey, relay)));
@@ -220,9 +218,9 @@ impl Engine {
     }
 }
 
-/// Publish due outbox rows of `class` to one relay. Identity rows share one long-lived
-/// connection; each Oneshot row gets a fresh key, its own connection, and is retired after.
-async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow, class: Class) {
+/// Publish due Identity-class outbox rows to one relay on one long-lived connection.
+async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
+    let class = Class::Identity;
     let key = ctx
         .iso
         .key(identity, Class::Identity, &relay.url.to_string());
@@ -241,8 +239,9 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
             let _ = lock(&ctx.store).outbox_update(row.id, "failed", None, None, Some("bad event"));
             continue;
         };
-        // INV-7 / section 7: the Identity class only ever carries this identity's own events.
-        if class == Class::Identity && event.pubkey != pubkey {
+        // INV-7 / section 7: the Identity class only ever carries this identity's own events,
+        // and never a gift wrap (signed by a one-time key, so the first check already holds).
+        if event.pubkey != pubkey || event.kind == Kind::GiftWrap {
             let _ = lock(&ctx.store).outbox_update(
                 row.id,
                 "failed",
@@ -252,30 +251,14 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
             );
             continue;
         }
-        let sent = if class == Class::Identity {
-            if conn.is_none() {
-                conn = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key)
-                    .await
-                    .ok();
-            }
-            match conn.as_mut() {
-                Some(c) => c.publish(&row.event_raw, &event.id).await,
-                None => Err(ConnError::Closed),
-            }
-        } else {
-            let Ok(oneshot) = Isolation::oneshot() else {
-                return;
-            };
-            let r = match RelayConn::open(ctx.transport.as_ref(), &relay.url, &oneshot).await {
-                Ok(mut c) => {
-                    let r = c.publish(&row.event_raw, &event.id).await;
-                    c.close().await;
-                    r
-                }
-                Err(e) => Err(e),
-            };
-            ctx.transport.retire(&oneshot).await;
-            r
+        if conn.is_none() {
+            conn = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key)
+                .await
+                .ok();
+        }
+        let sent = match conn.as_mut() {
+            Some(c) => c.publish(&row.event_raw, &event.id).await,
+            None => Err(ConnError::Closed),
         };
         let now = now_ms();
         match sent {
@@ -287,7 +270,7 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
                 drop(s);
                 // A new own note: subscribe to its replies on this relay, now that it holds the
                 // note. Other relays wait for their own copy (see `standing_filters`).
-                if class == Class::Identity && event.kind == Kind::TextNote {
+                if event.kind == Kind::TextNote {
                     ctx.wake(identity, Some(relay.id));
                 }
             }
@@ -304,6 +287,88 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
             }
         }
     }
+}
+
+/// Send due Oneshot rows (repair of others' events, DM wraps) of every identity: each on its
+/// own connection with a fresh isolation key, retired after, never authenticating (section 7).
+/// The relay need not be one of the identity's (a peer's inbox relay).
+async fn oneshot_task(ctx: Arc<Ctx>) {
+    // Dropped with this task on shutdown, which aborts the sends in flight.
+    let mut sends = JoinSet::new();
+    let mut busy: HashMap<tokio::task::Id, i64> = HashMap::new();
+    loop {
+        while let Some(done) = sends.try_join_next_with_id() {
+            let id = match done {
+                Ok((id, ())) => id,
+                Err(e) => e.id(),
+            };
+            busy.remove(&id);
+        }
+        let due = lock(&ctx.store)
+            .outbox_due_oneshot(now_ms(), ONESHOT_PARALLEL * 2)
+            .unwrap_or_default();
+        let in_flight: HashSet<i64> = busy.values().copied().collect();
+        for (row, url) in due {
+            if busy.len() >= ONESHOT_PARALLEL {
+                break;
+            }
+            if in_flight.contains(&row.id) {
+                continue;
+            }
+            let row_id = row.id;
+            let ctx = ctx.clone();
+            let task = sends.spawn(async move { send_oneshot(&ctx, row, url).await });
+            busy.insert(task.id(), row_id);
+        }
+        sleep(ctx.cfg.poll).await;
+    }
+}
+
+async fn send_oneshot(ctx: &Ctx, row: OutboxRow, url: OnionUrl) {
+    let Ok(event) = Event::from_json(&row.event_raw) else {
+        let _ = lock(&ctx.store).outbox_update(row.id, "failed", None, None, Some("bad event"));
+        return;
+    };
+    let Ok(key) = Isolation::oneshot() else {
+        return;
+    };
+    let send = async {
+        let mut c = RelayConn::open(ctx.transport.as_ref(), &url, &key).await?;
+        let r = c.publish(&row.event_raw, &event.id).await;
+        c.close().await;
+        r
+    };
+    // Bounded, so the key is always retired and a hung relay does not hold a slot.
+    let sent = tokio::time::timeout(fetch::FETCH_WAIT, send)
+        .await
+        .unwrap_or(Err(ConnError::Timeout));
+    ctx.transport.retire(&key).await;
+    let now = now_ms();
+    match sent {
+        Ok(Ok(())) => {
+            let mut s = lock(&ctx.store);
+            let _ = s.outbox_update(row.id, "sent", None, None, None);
+            let _ = s.relay_health(row.relay_id, true, now / 1000);
+        }
+        // Re-mining is for the Identity class only, so this never asks for it.
+        Ok(Err(reason)) => {
+            refused(ctx, &row, &event, &reason, now);
+        }
+        Err(e) => {
+            let mut s = lock(&ctx.store);
+            let _ = s.relay_health(row.relay_id, false, now / 1000);
+            let error = e.to_string();
+            let _ = match oneshot_retry(row.attempts, now) {
+                Some(later) => s.outbox_update(row.id, "pending", Some(later), None, Some(&error)),
+                None => s.outbox_update(row.id, "failed", None, None, Some(&error)),
+            };
+        }
+    }
+}
+
+/// When to try a Oneshot row again after `attempts` failed connections, or `None` to give up.
+fn oneshot_retry(attempts: u32, now: u64) -> Option<u64> {
+    (attempts + 1 < ONESHOT_ATTEMPTS).then(|| now + backoff(attempts).as_millis() as u64)
 }
 
 /// Handle an `OK false` (guide 10.5 "Outbox"). Returns the PoW to re-mine at when a relay
@@ -593,5 +658,12 @@ mod tests {
         assert_eq!(backoff(0), Duration::from_secs(2));
         assert_eq!(backoff(3), Duration::from_secs(16));
         assert_eq!(backoff(20), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn oneshot_rows_give_up_after_five_attempts() {
+        assert_eq!(oneshot_retry(0, 1_000), Some(3_000));
+        assert_eq!(oneshot_retry(3, 0), Some(16_000));
+        assert_eq!(oneshot_retry(4, 0), None);
     }
 }

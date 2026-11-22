@@ -335,6 +335,27 @@ impl Store {
         Ok(id)
     }
 
+    /// The `relay` row for `url`, created if new, never attached to an identity: for Oneshot
+    /// reads and sends to other people's relays.
+    pub fn relay_row(&mut self, url: &OnionUrl) -> Result<RelayRow, Error> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO relay (url) VALUES (?)",
+            [url.to_string()],
+        )?;
+        let id = self.conn.query_row(
+            "SELECT id FROM relay WHERE url = ?",
+            [url.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(RelayRow {
+            id,
+            url: url.clone(),
+            read: false,
+            write: false,
+            inbox: false,
+        })
+    }
+
     /// Detach a relay from an identity. Returns whether it was attached.
     /// Queued rows for that relay are cancelled, so re-adding it later sends nothing stale.
     pub fn relay_remove(&mut self, identity: i64, url: &OnionUrl) -> Result<bool, Error> {
@@ -611,6 +632,41 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Due Oneshot rows of every identity, with their relay's URL, earliest first. The relay
+    /// need not be attached to the identity (a peer's inbox relay).
+    pub fn outbox_due_oneshot(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<(OutboxRow, OnionUrl)>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT o.id, o.identity_id, o.class, o.relay_id, o.event_raw, o.not_before,
+                    o.attempts, r.url
+             FROM outbox o JOIN relay r ON r.id = o.relay_id
+             WHERE o.class = 'oneshot' AND o.state = 'pending' AND o.not_before <= ?
+             ORDER BY o.not_before, o.id LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![now_ms as i64, limit as i64], |r| {
+            Ok((
+                OutboxRow {
+                    id: r.get(0)?,
+                    identity_id: r.get(1)?,
+                    class: r.get(2)?,
+                    relay_id: r.get(3)?,
+                    event_raw: r.get(4)?,
+                    not_before: r.get::<_, i64>(5)? as u64,
+                    attempts: r.get(6)?,
+                },
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (row, url) = row?;
+            Ok((row, url.parse().map_err(|_| Error::BadDatabase)?))
+        })
+        .collect()
     }
 
     /// Whether repair may queue this event for this relay again: never while a row is pending

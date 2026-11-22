@@ -231,3 +231,64 @@ async fn pow_refusal_is_remined_once() {
     assert_eq!(again.len(), offered.len(), "no re-offer loop: {again:?}");
     core.lock().await;
 }
+
+/// The Oneshot sender serves relays the identity is not attached to (a peer's inbox), one
+/// fresh connection per event, and backs off from a relay it cannot reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn oneshot_rows_reach_unattached_relays_and_back_off() {
+    let net = Net::new(1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = vault_at(dir.path());
+    let alice = core
+        .store()
+        .unwrap()
+        .identity_create(Some("alice"), now_ms() / 1000)
+        .unwrap();
+    let note = post(&core, &alice, Kind::TextNote, "to elsewhere", vec![]);
+    let down: ungov_proto::OnionUrl = format!(
+        "ws://{}",
+        ungov_proto::OnionV3Addr::from_public_key([9; 32])
+    )
+    .parse()
+    .unwrap();
+    let (up, gone) = {
+        let mut s = core.store().unwrap();
+        let (up, gone) = (
+            s.relay_row(&net.relays[0].url).unwrap(),
+            s.relay_row(&down).unwrap(),
+        );
+        assert!(s.relays(alice.id).unwrap().is_empty(), "never attached");
+        s.outbox_add(alice.id, "oneshot", up.id, &note, 0).unwrap();
+        s.outbox_add(alice.id, "oneshot", gone.id, &note, 0)
+            .unwrap();
+        (up, gone)
+    };
+    let started = now_ms();
+    core.start_sync(net.transport.clone(), cfg()).unwrap();
+    let pending = |relay: i64| {
+        core.store()
+            .unwrap()
+            .outbox_pending(alice.id, "oneshot", relay)
+            .unwrap()
+    };
+    wait_until("the reachable relay to take the note", || {
+        pending(up.id).is_empty()
+    })
+    .await;
+    wait_until("one failed attempt on the unreachable relay", || {
+        pending(gone.id).first().is_some_and(|r| r.attempts == 1)
+    })
+    .await;
+    assert!(pending(gone.id)[0].not_before >= started + 2_000, "backoff");
+    let conns: Vec<_> = net.relays[0]
+        .conns()
+        .into_iter()
+        .filter(|c| !c.events.is_empty())
+        .collect();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(
+        conns[0].events.iter().map(|e| e.2).collect::<Vec<_>>(),
+        [note.id]
+    );
+    core.lock().await;
+}
