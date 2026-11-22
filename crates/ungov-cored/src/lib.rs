@@ -365,6 +365,7 @@ impl Daemon {
                             url: r.url.to_string(),
                             read: r.read,
                             write: r.write,
+                            inbox: r.inbox,
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -374,7 +375,7 @@ impl Daemon {
                 // Parsed, never fetched: only onion relays exist for us (INV-1).
                 let url = onion(&p.url)?;
                 s.core
-                    .relay_add(p.identity, &url, p.read, p.write)
+                    .relay_add(p.identity, &url, p.read, p.write, p.inbox)
                     .map_err(rpc)?;
                 json(())
             }

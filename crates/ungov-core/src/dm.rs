@@ -4,8 +4,20 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use nostr::key::{PublicKey, SecretKey};
+use nostr::event::{
+    Event, EventBuilder, EventId, FinalizeEvent, FinalizeUnsignedEvent, Kind, SignEvent, Tag,
+    UnsignedEvent,
+};
+use nostr::key::{Keys, PublicKey, SecretKey};
 use nostr::nips::nip44::v2::{self, ConversationKey};
+use nostr::nips::nip59::{GiftWrapSealBuilder, UnwrappedGift};
+use nostr::types::Timestamp;
+use rusqlite::{OptionalExtension, Transaction, params};
+use ungov_proto::pow;
+use zeroize::Zeroizing;
+
+use crate::Error;
+use crate::ingest::Ingested;
 
 /// The only NIP-44 version (`0x02`).
 const VERSION: u8 = 2;
@@ -76,6 +88,203 @@ fn decrypt_with(key: &ConversationKey, payload: &str) -> Result<Vec<u8>, Nip44Er
         Some(_) => Err(Nip44Error::Version),
         None => Err(Nip44Error::Payload),
     }
+}
+
+/// PoW on every wrap: what relays require for kind 1059 by default (guide 9.6).
+pub const WRAP_POW: u8 = 20;
+/// Longest message text we send.
+pub const MAX_TEXT: usize = 16 * 1024;
+/// Largest rumor JSON: once encrypted into the seal (base64, padding up to 1/8) and the seal
+/// encrypted again, it must stay within [`MAX_PLAINTEXT`]. Escaping can make JSON 6× the text.
+const MAX_RUMOR_JSON: usize = 40_000;
+/// Wraps and seals are backdated by up to this much (NIP-59).
+pub const BACKDATE: u64 = 2 * 24 * 3600;
+/// A rumor dated further ahead than this is dropped.
+const FUTURE_SECS: u64 = 15 * 60;
+
+/// A kind-14 chat message to `peer`, dated exactly (P-5 covers public events only; the rumor
+/// is never public).
+pub fn rumor(
+    sender: &PublicKey,
+    peer: &PublicKey,
+    text: &str,
+    now: u64,
+) -> Result<UnsignedEvent, Error> {
+    if text.trim().is_empty() || text.len() > MAX_TEXT {
+        return Err(Error::Invalid("message text is empty or too long"));
+    }
+    let mut r = EventBuilder::new(Kind::PrivateDirectMessage, text)
+        .tag(Tag::public_key(*peer))
+        .custom_created_at(Timestamp::from_secs(now))
+        .finalize_unsigned(*sender);
+    if r.as_json().len() > MAX_RUMOR_JSON {
+        return Err(Error::Invalid("message text is too long once encoded"));
+    }
+    r.ensure_id();
+    Ok(r)
+}
+
+/// Seal `rumor` by `sender` for `receiver`, then gift-wrap it with a fresh one-time key, a
+/// random `created_at` up to [`BACKDATE`] back and `pow_bits` of PoW (guide 11.2 steps 3-4).
+/// The library's own wrap builder signs with a key it hides, so it cannot carry PoW.
+pub fn wrap(
+    sender: &Keys,
+    rumor: &UnsignedEvent,
+    receiver: &PublicKey,
+    pow_bits: u8,
+    now: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<Event, Error> {
+    let seal = GiftWrapSealBuilder::new(rumor.clone(), *receiver)
+        .finalize(sender)
+        .map_err(|_| Error::Sign)?;
+    gift_wrap(&seal, receiver, pow_bits, now, rng)
+}
+
+fn gift_wrap(
+    seal: &Event,
+    receiver: &PublicKey,
+    pow_bits: u8,
+    now: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<Event, Error> {
+    let one_time = Keys::generate();
+    let content = encrypt(one_time.secret_key(), receiver, seal.as_json().as_bytes())
+        .map_err(|_| Error::Sign)?;
+    let at = now.saturating_sub(rng() % (BACKDATE + 1));
+    let unsigned = EventBuilder::new(Kind::GiftWrap, content)
+        .tag(Tag::public_key(*receiver))
+        .custom_created_at(Timestamp::from_secs(at))
+        .finalize_unsigned(one_time.public_key());
+    one_time
+        .sign_event(pow::mine(unsigned, pow_bits))
+        .map_err(|_| Error::Sign)
+}
+
+/// A received or self-copied chat message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub sender: PublicKey,
+    /// The other side of the 1:1 conversation.
+    pub peer: PublicKey,
+    /// Recomputed from the rumor, never taken from it.
+    pub rumor_id: EventId,
+    pub created_at: u64,
+    pub content: String,
+}
+
+/// Why a wrap addressed to us was not turned into a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// Bad wrap or seal signature, wrong key, tampered payload, or rumor author ≠ seal author.
+    Unreadable,
+    /// Not a kind-14 chat message.
+    NotChat,
+    /// More than one other participant.
+    Group,
+    TooNew,
+}
+
+/// Unwrap and check (guide 11.2 "Receiving"). The library verifies the wrap's and the seal's
+/// signatures and that the rumor's author is the seal's.
+pub fn open(me: &Keys, wrap: &Event, now: u64) -> Result<Opened, Dropped> {
+    let gift = UnwrappedGift::from_gift_wrap(me, wrap).map_err(|_| Dropped::Unreadable)?;
+    let rumor = gift.rumor;
+    if rumor.kind != Kind::PrivateDirectMessage {
+        return Err(Dropped::NotChat);
+    }
+    if rumor.created_at.as_secs() > now + FUTURE_SECS {
+        return Err(Dropped::TooNew);
+    }
+    let mine = me.public_key();
+    let mut others: Vec<PublicKey> = rumor.tags.public_keys().filter(|p| *p != mine).collect();
+    others.sort();
+    others.dedup();
+    // shortcut: 1:1 only; NIP-17 chat rooms (several `p`) when the UI needs them.
+    let peer = if gift.sender == mine {
+        match others.as_slice() {
+            [peer] => *peer,
+            _ => return Err(Dropped::Group),
+        }
+    } else {
+        let to_me = rumor.tags.public_keys().any(|p| p == mine);
+        if !to_me || !others.iter().all(|p| *p == gift.sender) {
+            return Err(Dropped::Group);
+        }
+        gift.sender
+    };
+    Ok(Opened {
+        sender: gift.sender,
+        peer,
+        rumor_id: rumor.compute_id(),
+        created_at: rumor.created_at.as_secs(),
+        content: rumor.content,
+    })
+}
+
+/// Ingest step for kind 1059 (guide 10.4: encrypted kinds branch after the signature check).
+/// The wrap itself is not stored; its ID is remembered for deduplication and inbox sync.
+pub(crate) fn ingest_wrap(tx: &Transaction, wrap: &Event, now: u64) -> Result<Ingested, Error> {
+    let mut to = wrap.tags.public_keys();
+    let (Some(to), None) = (to.next(), to.next()) else {
+        return Ok(Ingested::Unsupported);
+    };
+    let row: Option<(i64, Zeroizing<Vec<u8>>)> = tx
+        .prepare_cached("SELECT id, seckey FROM identity WHERE pubkey = ?")?
+        .query_row([to.as_bytes().as_slice()], |r| {
+            Ok((r.get(0)?, Zeroizing::new(r.get::<_, Vec<u8>>(1)?)))
+        })
+        .optional()?;
+    let Some((identity, secret)) = row else {
+        return Ok(Ingested::Unsupported);
+    };
+    let new = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO dm_wrap (id, identity_id, created_at, received_at)
+             VALUES (?, ?, ?, ?)",
+        )?
+        .execute(params![
+            wrap.id.as_bytes().as_slice(),
+            identity,
+            wrap.created_at.as_secs() as i64,
+            now as i64
+        ])?;
+    if new == 0 {
+        return Ok(Ingested::Duplicate);
+    }
+    let me = Keys::new(SecretKey::from_slice(&secret).map_err(|_| Error::BadDatabase)?);
+    let m = match open(&me, wrap, now) {
+        Ok(m) => m,
+        Err(_) => return Ok(Ingested::Dropped),
+    };
+    let state = if m.sender == me.public_key() {
+        "sent"
+    } else {
+        "received"
+    };
+    let stored = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO dm_message
+               (identity_id, peer, rumor_id, sender, created_at, content, state)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )?
+        .execute(params![
+            identity,
+            m.peer.as_bytes().as_slice(),
+            m.rumor_id.as_bytes().as_slice(),
+            m.sender.as_bytes().as_slice(),
+            m.created_at as i64,
+            m.content,
+            state
+        ])?;
+    Ok(if stored == 0 {
+        Ingested::Duplicate
+    } else {
+        Ingested::Message {
+            identity,
+            peer: m.peer,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -236,5 +445,296 @@ mod tests {
             decrypt(b.secret_key(), &a.public_key(), "AQ=="),
             Err(Nip44Error::Version)
         );
+    }
+
+    // --- Gift wraps (NIP-59) and ingest ---
+
+    use std::cell::RefCell;
+
+    use secrecy::SecretBox;
+
+    use crate::ingest::{Rejected, ingest};
+    use crate::store::Store;
+
+    const NOW: u64 = 1_700_000_000;
+
+    fn rng() -> impl FnMut() -> u64 {
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        move || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            x
+        }
+    }
+
+    /// A store holding `keys` as its one identity.
+    fn vault(keys: &Keys) -> (tempfile::TempDir, Store, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(
+            &dir.path().join("main.db"),
+            &SecretBox::new(Box::new([7; 32])),
+        )
+        .unwrap();
+        let id = s.identity_add(keys, None, NOW).unwrap().id;
+        (dir, s, id)
+    }
+
+    fn deliver(s: &mut Store, e: &Event) -> Result<Ingested, Error> {
+        ingest(s, &e.as_json(), None, NOW)
+    }
+
+    fn wrap0(sender: &Keys, r: &UnsignedEvent, to: &PublicKey) -> Event {
+        wrap(sender, r, to, 0, NOW, &mut rng()).unwrap()
+    }
+
+    fn messages(s: &Store) -> i64 {
+        s.conn
+            .query_row("SELECT count(*) FROM dm_message", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Phase 4 acceptance: A's message opens at B, and a second vault holding A's key opens
+    /// A's self-copy.
+    #[test]
+    fn message_round_trip_and_self_copy() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d1, mut at_b, b_id) = vault(&b);
+        let (_d2, mut a_elsewhere, a_id) = vault(&a);
+        let r = rumor(&a.public_key(), &b.public_key(), "hello B", NOW).unwrap();
+
+        let to_b = wrap(&a, &r, &b.public_key(), WRAP_POW, NOW, &mut rng()).unwrap();
+        assert!(pow::meets(&to_b, WRAP_POW));
+        assert!((NOW - BACKDATE..=NOW).contains(&to_b.created_at.as_secs()));
+        assert!(to_b.pubkey != a.public_key() && to_b.pubkey != b.public_key());
+        assert_eq!(
+            to_b.tags.public_keys().collect::<Vec<_>>(),
+            [b.public_key()]
+        );
+
+        let got = deliver(&mut at_b, &to_b).unwrap();
+        assert!(
+            matches!(got, Ingested::Message { identity, peer } if identity == b_id && peer == a.public_key())
+        );
+        let m = at_b.dm_messages(b_id, &a.public_key()).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            (
+                m[0].rumor_id,
+                m[0].sender,
+                m[0].created_at,
+                m[0].content.as_str()
+            ),
+            (r.id.unwrap(), a.public_key(), NOW, "hello B")
+        );
+        assert_eq!(m[0].state, "received");
+
+        let self_copy = wrap0(&a, &r, &a.public_key());
+        assert!(matches!(
+            deliver(&mut a_elsewhere, &self_copy).unwrap(),
+            Ingested::Message { peer, .. } if peer == b.public_key()
+        ));
+        let m = a_elsewhere.dm_messages(a_id, &b.public_key()).unwrap();
+        assert_eq!((m.len(), m[0].state.as_str()), (1, "sent"));
+
+        // Same wrap again, and a new wrap of the same rumor: both deduplicated.
+        assert!(matches!(
+            deliver(&mut at_b, &to_b).unwrap(),
+            Ingested::Duplicate
+        ));
+        let again = wrap0(&a, &r, &b.public_key());
+        assert!(matches!(
+            deliver(&mut at_b, &again).unwrap(),
+            Ingested::Duplicate
+        ));
+        assert_eq!(messages(&at_b), 1);
+    }
+
+    /// Phase 4 acceptance: forged, tampered and unsupported wraps are dropped, never stored.
+    #[test]
+    fn bad_wraps_are_dropped() {
+        let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let (_d, mut at_b, _) = vault(&b);
+        let r = rumor(&a.public_key(), &b.public_key(), "hi", NOW).unwrap();
+        let open_b = |w: &Event| open(&b, w, NOW);
+
+        // Seal signed by C around a rumor claiming A as author.
+        let forged = GiftWrapSealBuilder::new(r.clone(), b.public_key())
+            .finalize(&c)
+            .unwrap();
+        let w = gift_wrap(&forged, &b.public_key(), 0, NOW, &mut rng()).unwrap();
+        assert_eq!(open_b(&w), Err(Dropped::Unreadable));
+        assert!(matches!(deliver(&mut at_b, &w).unwrap(), Ingested::Dropped));
+
+        // A's seal with its content swapped: the signature no longer matches.
+        let mut seal = GiftWrapSealBuilder::new(r.clone(), b.public_key())
+            .finalize(&a)
+            .unwrap();
+        let other = rumor(&a.public_key(), &b.public_key(), "changed", NOW).unwrap();
+        seal.content =
+            encrypt(a.secret_key(), &b.public_key(), other.as_json().as_bytes()).unwrap();
+        let w = gift_wrap(&seal, &b.public_key(), 0, NOW, &mut rng()).unwrap();
+        assert_eq!(open_b(&w), Err(Dropped::Unreadable));
+
+        // A flipped byte in the wrap's payload: its ID and signature no longer match.
+        let mut w = wrap0(&a, &r, &b.public_key());
+        let mut bytes = w.content.into_bytes();
+        bytes[10] ^= 1;
+        w.content = String::from_utf8(bytes).unwrap();
+        assert_eq!(open_b(&w), Err(Dropped::Unreadable));
+        assert!(matches!(
+            deliver(&mut at_b, &w),
+            Err(Error::Rejected(Rejected::BadId))
+        ));
+
+        // Addressed to C: not ours to open or keep.
+        let w = wrap0(&a, &r, &c.public_key());
+        assert_eq!(open_b(&w), Err(Dropped::Unreadable));
+        assert!(matches!(
+            deliver(&mut at_b, &w).unwrap(),
+            Ingested::Unsupported
+        ));
+
+        // Not a kind-14 chat message.
+        let mut file = r.clone();
+        file.kind = Kind::Custom(15);
+        file.id = None;
+        file.ensure_id();
+        assert_eq!(
+            open_b(&wrap0(&a, &file, &b.public_key())),
+            Err(Dropped::NotChat)
+        );
+
+        // A group message (B and C).
+        let group = EventBuilder::new(Kind::PrivateDirectMessage, "all")
+            .tags([
+                Tag::public_key(b.public_key()),
+                Tag::public_key(c.public_key()),
+            ])
+            .custom_created_at(Timestamp::from_secs(NOW))
+            .finalize_unsigned(a.public_key());
+        let w = wrap0(&a, &group, &b.public_key());
+        assert_eq!(open_b(&w), Err(Dropped::Group));
+        assert!(matches!(deliver(&mut at_b, &w).unwrap(), Ingested::Dropped));
+
+        let late = rumor(&a.public_key(), &b.public_key(), "x", NOW + FUTURE_SECS + 1).unwrap();
+        assert_eq!(
+            open_b(&wrap0(&a, &late, &b.public_key())),
+            Err(Dropped::TooNew)
+        );
+
+        assert_eq!(messages(&at_b), 0);
+    }
+
+    #[test]
+    fn byte_flips_never_panic_or_store() {
+        use proptest::test_runner::{Config, TestRunner};
+
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, s, _) = vault(&b);
+        let s = RefCell::new(s);
+        let r = rumor(&a.public_key(), &b.public_key(), "hi", NOW).unwrap();
+        let wrapped = wrap0(&a, &r, &b.public_key());
+        let json = wrapped.as_json().into_bytes();
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&(0..json.len(), 0u8..7), |(i, bit)| {
+                let mut j = json.clone();
+                j[i] ^= 1 << bit; // stays ASCII
+                let raw = String::from_utf8(j).unwrap();
+                // A hex case flip still parses to the very same signed wrap.
+                let same = Event::from_json(&raw).is_ok_and(|e| e == wrapped);
+                let _ = ingest(&mut s.borrow_mut(), &raw, None, NOW);
+                if !same {
+                    assert_eq!(messages(&s.borrow()), 0, "flip at {i}: {raw}");
+                }
+                s.borrow()
+                    .conn
+                    .execute("DELETE FROM dm_message", [])
+                    .unwrap();
+                s.borrow().conn.execute("DELETE FROM dm_wrap", []).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn longest_texts_still_wrap() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let plain = "a".repeat(MAX_TEXT);
+        let r = rumor(&a.public_key(), &b.public_key(), &plain, NOW).unwrap();
+        assert!(open(&b, &wrap0(&a, &r, &b.public_key()), NOW).is_ok());
+        // Control characters escape to 6 bytes each in JSON.
+        let escaped = "\u{1}".repeat(MAX_TEXT);
+        assert!(matches!(
+            rumor(&a.public_key(), &b.public_key(), &escaped, NOW),
+            Err(Error::Invalid(_))
+        ));
+        let worst = "\u{1}".repeat(MAX_RUMOR_JSON / 6 - 100);
+        let r = rumor(&a.public_key(), &b.public_key(), &worst, NOW).unwrap();
+        assert!(open(&b, &wrap0(&a, &r, &b.public_key()), NOW).is_ok());
+    }
+
+    #[test]
+    fn relay_wraps_wait_for_inbox_sync() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, _) = vault(&b);
+        let r = rumor(&a.public_key(), &b.public_key(), "hi", NOW).unwrap();
+        let w = wrap0(&a, &r, &b.public_key());
+        assert!(matches!(
+            ingest(&mut s, &w.as_json(), Some(1), NOW).unwrap(),
+            Ingested::Unsupported
+        ));
+        let seen: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM dm_wrap", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((seen, messages(&s)), (0, 0));
+    }
+
+    #[test]
+    fn nip04_dms_are_rejected() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, _) = vault(&b);
+        let dm = EventBuilder::new(Kind::EncryptedDirectMessage, "x")
+            .tag(Tag::public_key(b.public_key()))
+            .custom_created_at(Timestamp::from_secs(NOW))
+            .finalize(&a)
+            .unwrap();
+        assert!(matches!(
+            deliver(&mut s, &dm),
+            Err(Error::Rejected(Rejected::KindNotAllowed(4)))
+        ));
+    }
+
+    #[test]
+    fn inbox_relays_are_onion_only() {
+        let a = Keys::generate();
+        let (_d, mut s, _) = vault(&Keys::generate());
+        let onion = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([7; 32])
+        );
+        let list = EventBuilder::new(Kind::InboxRelays, "")
+            .tags([
+                Tag::parse(["relay", "wss://relay.example.com"]).unwrap(),
+                Tag::parse(["relay", &onion]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from_secs(NOW))
+            .finalize(&a)
+            .unwrap();
+        assert!(matches!(
+            deliver(&mut s, &list).unwrap(),
+            Ingested::Stored(_)
+        ));
+        let got: Vec<String> = s
+            .inbox_relays(&a.public_key())
+            .unwrap()
+            .iter()
+            .map(|u| u.to_string())
+            .collect();
+        assert_eq!(got, [onion]);
     }
 }

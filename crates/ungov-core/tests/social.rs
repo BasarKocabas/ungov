@@ -41,7 +41,7 @@ async fn vault_at(dir: &std::path::Path, net: &Net) -> Core {
 async fn identity_on_all(core: &mut Core, net: &Net, label: &str) -> Identity {
     let id = core.identity_create(Some(label)).unwrap();
     for r in &net.relays {
-        core.relay_add(id.id, &r.url, true, true).unwrap();
+        core.relay_add(id.id, &r.url, true, true, false).unwrap();
     }
     id
 }

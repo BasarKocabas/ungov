@@ -188,7 +188,8 @@ mod tests {
                 "ws://{}/",
                 ungov_proto::OnionV3Addr::from_public_key([n; 32])
             );
-            s.relay_add(id, &url.parse().unwrap(), true, write).unwrap();
+            s.relay_add(id, &url.parse().unwrap(), true, write, false)
+                .unwrap();
         }
         (dir, s, id)
     }

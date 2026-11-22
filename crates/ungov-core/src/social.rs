@@ -255,6 +255,26 @@ pub(crate) fn relay_list(store: &Store, identity: i64) -> Result<Draft, Error> {
     })
 }
 
+/// The identity's DM inbox relays (kind 10050, NIP-17), sorted.
+pub(crate) fn inbox_urls(store: &Store, identity: i64) -> Result<Vec<String>, Error> {
+    let mut urls: Vec<String> = store
+        .relays(identity)?
+        .into_iter()
+        .filter(|r| r.inbox)
+        .map(|r| r.url.to_string())
+        .collect();
+    urls.sort();
+    Ok(urls)
+}
+
+pub(crate) fn inbox_list(urls: &[String]) -> Draft {
+    Draft {
+        kind: Kind::InboxRelays,
+        content: String::new(),
+        tags: urls.iter().map(|u| tag(&["relay", u])).collect(),
+    }
+}
+
 /// `nprofile` for sharing an identity: its key and its write relays as hints.
 pub fn share(store: &Store, identity: i64) -> Result<String, Error> {
     let me = store.identity_pubkey(identity)?;
@@ -862,7 +882,7 @@ mod tests {
         )
         .parse()
         .unwrap();
-        t.s.relay_add(alice, &url, true, true).unwrap();
+        t.s.relay_add(alice, &url, true, true, false).unwrap();
         let s = share(&t.s, alice).unwrap();
         let (pk, hints) = parse_contact(&s).unwrap();
         assert_eq!((pk, hints), (ak.public_key(), vec![url.clone()]));

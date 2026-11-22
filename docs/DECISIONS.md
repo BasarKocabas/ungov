@@ -131,6 +131,11 @@ media specs are vendored at the start of the phase that needs them.
 | 2026-11-21 | 10.5 Catch-up and Outbox; P-6. | A Feed connection to relay R leaves own events still queued for R out of its filters and negentropy items; wakes are per (identity, relay), and a sent note wakes only the relay that took it. Pending outbox rows are cancelled when their event is deleted or replaced (trigger on `event`) and when the relay is removed. A re-mined note shows once in views and counts, and deleting it deletes every copy. | Phase-close review: R would otherwise see the note named before receiving it, tying the Feed connection (and its private follow list) to the author; a quickly deleted or corrected event would still go out. |
 | 2026-11-21 | P-5: `created_at` rounded down to the preset granularity. | A replaceable event (profile, relay list) published again within one rounding window gets `created_at` = stored version + 1 s. | Otherwise both versions share a timestamp and NIP-01's tie rule (lowest ID wins) can silently keep the old one. The +1 s only says "edited again shortly after". |
 | 2026-11-21 | INV-6 for on-demand reads; 11.1 relay view. | The relay view makes no profile request: unknown authors show their fingerprint until a profile arrives through a follow or thread. Another user following two of our identities from one identity is outside our control; the acceptance test gives each follower identity one followee. | Which authors such a request left out (our identities) or added (authors seen through our Feed connections) would link the read to us. |
+| 2026-11-22 | 11.2 step 4: wrap with NIP-59 (library builder). | `dm::wrap` takes the seal from `nostr`'s `GiftWrapSealBuilder` and builds the kind-1059 wrap itself from library calls: NIP-44 encryption with a fresh key, `p` tag, `created_at` up to 2 days back, PoW (`WRAP_POW` 20), signed by the fresh key. | The library's wrap builder signs with a key it creates internally, so the wrap could not carry the PoW relays require on 1059. |
+| 2026-11-22 | 10.3/10.4: keep the outer 1059 only as long as needed for deduplication. | The wrap event is never stored; its ID, identity and `created_at` go into `dm_wrap`. A known ID is `Duplicate` without decrypting; failures are recorded too and return `Dropped`. | Enough for dedupe and for task 3's negentropy inbox sync, with no ciphertext kept. |
+| 2026-11-22 | 10.4 ingest of 1059 from relays. | Wraps that arrive from a relay are `Unsupported` (nothing recorded) until task 3; only local ingest opens them. Task 3 passes the connection's identity and accepts a wrap only on that identity's Identity-class connection. Task 2's send path must give `dm::wrap` a CSPRNG for the backdate. | Review: a wrap for Y seen on X's Feed connection, recorded under Y, would later be offered in Y's inbox negentropy and link X and Y (INV-6). |
+| 2026-11-22 | 11.2 / NIP-17 chat rooms. | 1:1 only: a rumor with more than one other participant is dropped (`Dropped::Group`). | `shortcut:` in `dm::open`; rooms when the UI needs them. |
+| 2026-11-22 | 11.2: kind 10050 inbox list. | Published (with the 10002) after a relay change only when the identity's inbox set differs from its stored 10050; `relay add --inbox` marks inbox relays. Others' lists are read onion-only. | No needless replaceable events; an empty list is published when the last inbox goes. |
 
 ## Conflicts between guide and specs
 
@@ -163,7 +168,7 @@ media specs are vendored at the start of the phase that needs them.
 | `ungov-cli` `dev` dependencies (`nostr`, `tokio`, `tokio-tungstenite`, `futures-util`, `ungov-proto`) | Phase 1 task 5: talk to a relay socket directly. All optional behind `dev`; the boundary check (normal edges, default features) stays clean. | Unix socket only, `dev` builds only |
 | `criterion` 0.8.2 | Relay storage benchmark at 1M events (dev only). | No |
 | `libfuzzer-sys` 0.4.13 | Fuzz target for the client-message parser (`fuzz/`, nightly, on demand). Building it needs a C++ compiler (`gcc-c++`). | No |
-| `proptest` 1.12.0 | Property test of the relay query path (dev only). | No |
+| `proptest` 1.12.0 | Property tests: relay query path; gift-wrap byte flips in `ungov-core` (dev only). | No |
 | `tempfile` 3.27.0 | Temporary databases in tests (dev only). | No |
 | `argon2` 0.6.0, `chacha20poly1305` 0.11.0, `hkdf` 0.13.0, `sha2` 0.11.1 | Vault (guide 10.2): Argon2id passphrase KDF, XChaCha20-Poly1305 key wrap, HKDF-SHA256 sub-keys. RustCrypto, as section 5 names; R-3 forbids our own. | No |
 | `zeroize` 1.9.2, `secrecy` 0.10.3 | Wipe the data key, wrapping key, SQLCipher key string and passphrases from memory (guide 10.2). | No |
@@ -211,6 +216,7 @@ Phase 3 notes: `CARGO_PROFILE_DEV_OPT_LEVEL=3 cargo test -p ungov-core ingest_ra
 | Date | Risk | Why accepted |
 |---|---|---|
 | 2026-11-21 | Negentropy items and repair use the vault's whole event table: an event fetched by identity B can show up in identity A's reconciliation with another relay, and be repaired there over Oneshot. Colluding relays could see an event "move" from B's reader to A's. | Weak, indirect signal; scoping items per identity needs per-identity provenance for every event. Revisit with the phase 9 hardening pass. |
+| 2026-11-22 | `nostr`'s `UnwrappedGift::from_gift_wrap` does not check that the seal is kind 13 with no tags (NIP-59). An event A signed that decrypts to a rumor by A would pass as a seal. | Only A can make one, and the rumor-author check still holds; no forgery follows. Re-check when `nostr` is bumped. |
 
 ## Questions for the owner
 

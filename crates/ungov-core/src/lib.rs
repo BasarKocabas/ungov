@@ -246,19 +246,21 @@ impl Core {
         Ok(id)
     }
 
-    /// Attach a relay, publish the updated relay list (kind 10002), start its tasks.
+    /// Attach a relay, publish the updated relay list (kind 10002, and kind 10050 if `inbox`
+    /// changed the DM inbox set), start its tasks.
     pub fn relay_add(
         &mut self,
         identity: i64,
         url: &OnionUrl,
         read: bool,
         write: bool,
+        inbox: bool,
     ) -> Result<(), Error> {
         if !read && !write {
             return Err(Error::Invalid("a relay must be read or write"));
         }
         self.store()?.identity_pubkey(identity)?;
-        self.store()?.relay_add(identity, url, read, write)?;
+        self.store()?.relay_add(identity, url, read, write, inbox)?;
         self.relay_list_changed(identity)
     }
 
@@ -277,6 +279,21 @@ impl Core {
         let list = social::relay_list(&*self.store()?, identity)?;
         let pending = self.prepare(identity, list)?;
         self.publish(pending)?;
+        let (inbox, published) = {
+            let store = self.store()?;
+            let me = store.identity_pubkey(identity)?;
+            let mut published: Vec<String> = store
+                .inbox_relays(&me)?
+                .iter()
+                .map(|u| u.to_string())
+                .collect();
+            published.sort();
+            (social::inbox_urls(&store, identity)?, published)
+        };
+        if inbox != published {
+            let pending = self.prepare(identity, social::inbox_list(&inbox))?;
+            self.publish(pending)?;
+        }
         self.refresh_sync()
     }
 
@@ -609,6 +626,46 @@ mod tests {
         assert_eq!(nostr::key::Keys::new(back).public_key(), id.pubkey);
     }
 
+    /// Kind 10050 is published when the identity's inbox set changes, and only then.
+    #[test]
+    fn inbox_list_follows_inbox_relays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        core.create(&SecretString::from("pw"), vault::FLOOR)
+            .unwrap();
+        let id = core.identity_create(None).unwrap().id;
+        let url = |n: u8| -> OnionUrl {
+            format!(
+                "ws://{}",
+                ungov_proto::OnionV3Addr::from_public_key([n; 32])
+            )
+            .parse()
+            .unwrap()
+        };
+        let list = |core: &Core| -> Option<(EventId, Vec<String>)> {
+            let store = core.store().unwrap();
+            let raw: String = store
+                .conn
+                .query_row("SELECT raw FROM event WHERE kind = 10050", [], |r| r.get(0))
+                .ok()?;
+            let e = nostr::event::Event::from_json(raw).unwrap();
+            let urls = store.inbox_relays(&e.pubkey).unwrap();
+            Some((e.id, urls.iter().map(|u| u.to_string()).collect()))
+        };
+
+        core.relay_add(id, &url(1), true, true, false).unwrap();
+        assert_eq!(list(&core), None, "no inbox yet, nothing to publish");
+        core.relay_add(id, &url(2), true, true, true).unwrap();
+        let (first, urls) = list(&core).unwrap();
+        assert_eq!(urls, [url(2).to_string()]);
+        core.relay_add(id, &url(3), true, false, false).unwrap();
+        assert_eq!(list(&core).unwrap().0, first, "inbox set unchanged");
+        core.relay_remove(id, &url(2)).unwrap();
+        let (second, urls) = list(&core).unwrap();
+        assert_ne!(second, first);
+        assert!(urls.is_empty());
+    }
+
     /// Phase 3 acceptance: no plaintext note text or secret key in any database file.
     #[test]
     fn database_files_hold_no_plaintext() {
@@ -641,9 +698,18 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         ingest::ingest(&mut store, &later.as_json(), None, now).unwrap();
+        let peer = nostr::key::Keys::generate();
+        let dm_text = "canary direct message text, also never on disk in the clear";
+        let rumor = dm::rumor(&peer.public_key(), &keys.public_key(), dm_text, now).unwrap();
+        let wrap = dm::wrap(&peer, &rumor, &keys.public_key(), 0, now, &mut || 1).unwrap();
+        assert!(matches!(
+            ingest::ingest(&mut store, &wrap.as_json(), None, now),
+            Ok(ingest::Ingested::Message { .. })
+        ));
 
         let needles: Vec<Vec<u8>> = vec![
             text.as_bytes().to_vec(),
+            dm_text.as_bytes().to_vec(),
             b"label-canary".to_vec(),
             secret.as_secret_bytes().to_vec(),
             secret.to_secret_hex().into_bytes(),

@@ -171,6 +171,9 @@ pub struct RelayAdd {
     pub url: String,
     pub read: bool,
     pub write: bool,
+    /// A DM inbox relay (listed in the identity's kind 10050).
+    #[serde(default)]
+    pub inbox: bool,
 }
 
 /// `relay.remove`, `feed.relay` (with paging).
@@ -292,6 +295,7 @@ pub struct RelayInfo {
     pub url: String,
     pub read: bool,
     pub write: bool,
+    pub inbox: bool,
 }
 
 /// `identity.export`.
@@ -510,7 +514,8 @@ mod tests {
             json!(RelayInfo {
                 url: "ws://x.onion".into(),
                 read: true,
-                write: true
+                write: true,
+                inbox: false
             }),
             json!(Exported {
                 ncryptsec: "ncryptsec1".into()

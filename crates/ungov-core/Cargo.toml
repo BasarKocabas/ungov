@@ -32,6 +32,7 @@ futures-util = { workspace = true, features = ["sink", "std"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+proptest.workspace = true
 ungov-relay.workspace = true
 ungov-transport = { workspace = true, features = ["dev"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }

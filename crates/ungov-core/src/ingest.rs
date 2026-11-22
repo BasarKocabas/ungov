@@ -1,6 +1,7 @@
 //! The one path every event takes into the client database (guide 10.4).
 
 use nostr::event::{Event, EventId, Kind};
+use nostr::key::PublicKey;
 use rusqlite::{Transaction, params};
 use ungov_proto::policy::kind_allowed;
 use ungov_proto::pow;
@@ -39,8 +40,16 @@ pub enum Ingested {
     Duplicate,
     Superseded,
     Deleted,
-    /// Gift wraps and group events: handled from phase 4 and 6 on; not stored yet.
+    /// Not for this vault, or group events (phase 6); not stored.
     Unsupported,
+    /// A gift wrap opened into a direct message (`dm_message`).
+    Message {
+        identity: i64,
+        peer: PublicKey,
+    },
+    /// A gift wrap to one of our identities that could not be opened or is not a 1:1 chat
+    /// message; remembered as seen and otherwise ignored.
+    Dropped,
 }
 
 /// What a stored event changed, for IPC notifications (task 3).
@@ -91,12 +100,23 @@ pub fn ingest(
     if !event.verify_signature() {
         return Err(Rejected::BadSignature.into());
     }
-    if matches!(kind, 1059 | 445) {
+    if kind == 445 {
         return Ok(Ingested::Unsupported);
     }
     // 5. No events from the future.
     if event.created_at.as_secs() > now + FUTURE_SECS {
         return Err(Rejected::InFuture.into());
+    }
+    if event.kind == Kind::GiftWrap {
+        // INV-6: a wrap arriving on another identity's connection must not be recorded under
+        // the identity it names. shortcut: relay wraps are ignored until task 3's
+        // Identity-class inbox sync passes the connection's identity here.
+        if from.is_some() {
+            return Ok(Ingested::Unsupported);
+        }
+        let r = crate::dm::ingest_wrap(&tx, &event, now)?;
+        tx.commit()?;
+        return Ok(r);
     }
     // 6–7. Store, apply semantics, update derived tables, all in this transaction.
     let pow = pow::committed_target(&event).map_or(pow::difficulty(&event.id), |t| {

@@ -40,7 +40,9 @@
 ### Phase 4 — Direct messages
 
 - Dependency pins re-checked: all 32 pins and Rust 1.100.0 are the newest stable releases; `rusqlite` stays at 0.40.2 (arti-client 0.48.0, still the newest, needs `<0.41`), so the RUSTSEC-2026-0459 ignore stays.
+- `url` 2.5.8 → 2.5.9 in `Cargo.lock` (transitive; fixes RUSTSEC-2026-0592, published during task 1).
 - NIP-44 (task 1): `ungov_core::dm` wraps `nostr`'s v2 encryption (base64 and version framing, our own 64 KiB encryption limit); the official `nip44.vectors.json` is vendored and every vector passes, plus the extended-prefix rows.
+- Gift-wrapped DMs (task 1): `dm::rumor`/`wrap`/`open` (NIP-17/59, wrap with PoW 20 and a one-time key); received wraps open during ingest into `dm_message`, deduplicated by wrap ID (`dm_wrap`) and rumor ID; forged, tampered, group and non-chat wraps are dropped. `relay add --inbox` (IPC `relay.add {inbox}`) and kind 10050 published when the inbox set changes.
 
 ### Phase 3 — Client daemon and social basics
 

@@ -89,6 +89,21 @@ CREATE TABLE IF NOT EXISTS sync_state (
   PRIMARY KEY (identity_id, relay_id, class, filter_hash)
 );
 
+-- Direct messages (guide 10.3, 11.2): plaintext of opened gift wraps, deduplicated by rumor.
+CREATE TABLE IF NOT EXISTS dm_message (
+  id INTEGER PRIMARY KEY,
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  peer BLOB NOT NULL, rumor_id BLOB NOT NULL, sender BLOB NOT NULL, created_at INTEGER NOT NULL,
+  content TEXT NOT NULL, state TEXT NOT NULL, UNIQUE (identity_id, rumor_id)
+);
+CREATE INDEX IF NOT EXISTS dm_peer ON dm_message (identity_id, peer, created_at);
+-- Gift wraps already seen: IDs only, for deduplication and inbox sync (guide 10.4).
+CREATE TABLE IF NOT EXISTS dm_wrap (
+  id BLOB PRIMARY KEY,
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL, received_at INTEGER NOT NULL
+);
+
 -- Derived data, rebuilt from `event` if lost. Rows go with their event (cascade).
 CREATE TABLE IF NOT EXISTS profile (
   pubkey BLOB PRIMARY KEY, event_rowid INTEGER NOT NULL REFERENCES event(rowid) ON DELETE CASCADE,
@@ -179,7 +194,16 @@ impl Store {
     }
 
     pub fn identity_create(&mut self, label: Option<&str>, now: u64) -> Result<Identity, Error> {
-        let keys = Keys::generate();
+        self.identity_add(&Keys::generate(), label, now)
+    }
+
+    /// Store an existing key as an identity (NIP-49 import, phase 4 task 4).
+    pub(crate) fn identity_add(
+        &mut self,
+        keys: &Keys,
+        label: Option<&str>,
+        now: u64,
+    ) -> Result<Identity, Error> {
         self.conn.execute(
             "INSERT INTO identity (pubkey, seckey, label, created_at) VALUES (?, ?, ?, ?)",
             params![
@@ -251,6 +275,19 @@ pub struct RelayRow {
     pub url: OnionUrl,
     pub read: bool,
     pub write: bool,
+    /// Listed in the identity's kind 10050: where others send it direct messages.
+    pub inbox: bool,
+}
+
+/// One stored direct message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmMessage {
+    pub rumor_id: EventId,
+    pub sender: PublicKey,
+    pub created_at: u64,
+    pub content: String,
+    /// `received`, or `sent` (our own copy).
+    pub state: String,
 }
 
 /// A queued publication (guide 10.5 "Outbox").
@@ -274,6 +311,7 @@ impl Store {
         url: &OnionUrl,
         read: bool,
         write: bool,
+        inbox: bool,
     ) -> Result<i64, Error> {
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -287,10 +325,11 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO identity_relay (identity_id, relay_id, can_read, can_write, is_inbox)
-             VALUES (?, ?, ?, ?, 0)
+             VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (identity_id, relay_id) DO UPDATE
-               SET can_read = excluded.can_read, can_write = excluded.can_write",
-            params![identity, id, read, write],
+               SET can_read = excluded.can_read, can_write = excluded.can_write,
+                   is_inbox = excluded.is_inbox",
+            params![identity, id, read, write, inbox],
         )?;
         tx.commit()?;
         Ok(id)
@@ -317,7 +356,7 @@ impl Store {
 
     pub fn relays(&self, identity: i64) -> Result<Vec<RelayRow>, Error> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT r.id, r.url, ir.can_read, ir.can_write FROM identity_relay ir
+            "SELECT r.id, r.url, ir.can_read, ir.can_write, ir.is_inbox FROM identity_relay ir
              JOIN relay r ON r.id = ir.relay_id WHERE ir.identity_id = ? ORDER BY r.id",
         )?;
         let rows = stmt.query_map([identity], |r| {
@@ -326,16 +365,18 @@ impl Store {
                 r.get::<_, String>(1)?,
                 r.get(2)?,
                 r.get(3)?,
+                r.get(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, url, read, write) = row?;
+            let (id, url, read, write, inbox) = row?;
             let url = url.parse().map_err(|_| Error::BadDatabase)?;
             Ok(RelayRow {
                 id,
                 url,
                 read,
                 write,
+                inbox,
             })
         })
         .collect()
@@ -457,6 +498,49 @@ impl Store {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Inbox relays someone announced in their stored kind 10050 (NIP-17), onion URLs only
+    /// (P-1, P-7).
+    pub fn inbox_relays(&self, author: &PublicKey) -> Result<Vec<OnionUrl>, Error> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached("SELECT raw FROM event WHERE pubkey = ? AND kind = 10050")?
+            .query_row([author.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?;
+        let Some(raw) = raw else { return Ok(vec![]) };
+        let event = Event::from_json(raw).map_err(|_| Error::BadDatabase)?;
+        Ok(nostr::nips::nip17::extract_relay_list(&event)
+            .filter_map(|u| u.as_str().trim_end_matches('/').parse().ok())
+            .collect())
+    }
+
+    /// One conversation, oldest first.
+    pub fn dm_messages(&self, identity: i64, peer: &PublicKey) -> Result<Vec<DmMessage>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rumor_id, sender, created_at, content, state FROM dm_message
+             WHERE identity_id = ? AND peer = ? ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![identity, peer.as_bytes().as_slice()], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, sender, at, content, state) = row?;
+            Ok(DmMessage {
+                rumor_id: EventId::from_slice(&id).map_err(|_| Error::BadDatabase)?,
+                sender: PublicKey::from_slice(&sender).map_err(|_| Error::BadDatabase)?,
+                created_at: at as u64,
+                content,
+                state,
+            })
+        })
+        .collect()
     }
 
     /// `created_at` of the stored version of a replaceable event.
@@ -904,7 +988,7 @@ mod tests {
             ungov_proto::OnionV3Addr::from_public_key([9; 32])
         );
         let relay = s
-            .relay_add(a.id, &url.parse().unwrap(), true, true)
+            .relay_add(a.id, &url.parse().unwrap(), true, true, false)
             .unwrap();
         let e = {
             use nostr::event::FinalizeEvent;

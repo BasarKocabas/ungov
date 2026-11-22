@@ -225,12 +225,15 @@ async fn session_never_returns_a_secret_key() {
     assert_eq!(bad, Err(code::INVALID));
     go(
         "relay.add",
-        json!({"identity": n, "url": url, "read": true, "write": false}),
+        json!({"identity": n, "url": url, "read": true, "write": false, "inbox": true}),
     )
     .await
     .unwrap();
     let list = go("relay.list", json!({"identity": n})).await.unwrap();
-    assert_eq!(list, json!([{"url": url, "read": true, "write": false}]));
+    assert_eq!(
+        list,
+        json!([{"url": url, "read": true, "write": false, "inbox": true}])
+    );
     assert_eq!(
         go("relay.list", json!({"identity": 999})).await,
         Err(code::INVALID)

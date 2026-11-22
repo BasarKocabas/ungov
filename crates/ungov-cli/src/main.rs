@@ -152,6 +152,10 @@ enum Relay {
         /// Do not publish to this relay.
         #[arg(long)]
         no_write: bool,
+        /// Receive direct messages here (published as the inbox relay list). Adding a relay
+        /// again replaces its read, write and inbox flags.
+        #[arg(long)]
+        inbox: bool,
     },
     Remove {
         identity: i64,
@@ -343,6 +347,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
             url,
             no_read,
             no_write,
+            inbox,
         }) => c.call(
             "relay.add",
             &RelayAdd {
@@ -350,6 +355,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
                 url,
                 read: !no_read,
                 write: !no_write,
+                inbox,
             },
         )?,
         #[cfg(feature = "dev")]

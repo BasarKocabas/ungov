@@ -41,7 +41,7 @@ fn identity_on_all(core: &Core, net: &Net, label: &str) -> Identity {
     let mut s = core.store().unwrap();
     let id = s.identity_create(Some(label), now_ms() / 1000).unwrap();
     for r in &net.relays {
-        s.relay_add(id.id, &r.url, true, true).unwrap();
+        s.relay_add(id.id, &r.url, true, true, false).unwrap();
     }
     id
 }
