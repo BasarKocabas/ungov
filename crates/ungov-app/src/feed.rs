@@ -1291,12 +1291,12 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
                 ]
                 .spacing(t::S2),
             );
+            col = col.push(
+                label("Their notes appear in your feed once you follow them.")
+                    .size(t::META)
+                    .color(t::QUIET),
+            );
         }
-        col = col.push(
-            label("Their notes appear in your feed once you follow them.")
-                .size(t::META)
-                .color(t::QUIET),
-        );
     }
     if let Some(e) = &p.error {
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
