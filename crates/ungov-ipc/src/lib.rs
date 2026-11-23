@@ -335,6 +335,16 @@ pub struct RelayInfo {
     pub read: bool,
     pub write: bool,
     pub inbox: bool,
+    /// Health from local records only (no probes). Unix seconds of the last completed sync.
+    pub last_synced_at: Option<u64>,
+    /// Outgoing events waiting for this relay.
+    pub queued: u32,
+    /// Refused or given up on in the last 7 days.
+    pub failed: u32,
+    /// The newest such refusal, in the relay's words: outside text.
+    pub last_error: Option<String>,
+    /// Failed attempts in a row on this relay (0 after a success).
+    pub fail_streak: u32,
 }
 
 /// `identity.export`.
@@ -644,7 +654,12 @@ mod tests {
                 url: "ws://x.onion".into(),
                 read: true,
                 write: true,
-                inbox: false
+                inbox: false,
+                last_synced_at: Some(1),
+                queued: 1,
+                failed: 1,
+                last_error: Some("blocked: x".into()),
+                fail_streak: 0
             }),
             json!(Exported {
                 ncryptsec: "ncryptsec1".into()

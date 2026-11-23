@@ -230,10 +230,14 @@ async fn session_never_returns_a_secret_key() {
     )
     .await
     .unwrap();
-    let list = go("relay.list", json!({"identity": n})).await.unwrap();
+    let mut list = go("relay.list", json!({"identity": n})).await.unwrap();
+    // The engine may already have failed to reach the made-up relay: timing, not checked.
+    assert!(list[0]["fail_streak"].as_u64().is_some());
+    list[0].as_object_mut().unwrap().remove("fail_streak");
     assert_eq!(
         list,
-        json!([{"url": url, "read": true, "write": false, "inbox": true}])
+        json!([{"url": url, "read": true, "write": false, "inbox": true,
+                 "last_synced_at": null, "queued": 0, "failed": 0, "last_error": null}])
     );
     assert_eq!(
         go("relay.list", json!({"identity": 999})).await,

@@ -291,6 +291,24 @@ pub struct RelayRow {
     pub inbox: bool,
 }
 
+/// Longest stored failure reason, in bytes (`relay_status` reads at most 200 characters).
+pub const MAX_ERROR: usize = 200;
+
+/// How a relay is doing for one identity, from local records only (no probes).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Health {
+    /// Unix seconds of the last completed sync.
+    pub last_synced_at: Option<u64>,
+    /// Outgoing events waiting for this relay.
+    pub queued: u32,
+    /// Outgoing events it refused or that were given up on, since the cut-off.
+    pub failed: u32,
+    /// The newest of those failures' reason: the relay's own words, outside text.
+    pub last_error: Option<String>,
+    /// Failed connections or publications in a row, any identity (reset by a success).
+    pub fail_streak: u32,
+}
+
 /// One stored direct message. `Debug` leaves out the text (R-10).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DmMessage {
@@ -889,6 +907,9 @@ impl Store {
         replace: Option<&Event>,
         error: Option<&str>,
     ) -> Result<(), Error> {
+        // Often a relay's own words: bounded, so a hostile relay cannot grow the database or
+        // push `relay.list` past the IPC line limit.
+        let error = error.map(|e| &e[..e.floor_char_boundary(MAX_ERROR)]);
         self.conn.execute(
             "UPDATE outbox SET state = ?, attempts = attempts + 1, last_error = ?,
                not_before = coalesce(?, not_before), event_raw = coalesce(?, event_raw),
@@ -940,6 +961,48 @@ impl Store {
             })
             .optional()?
             .map(|t| t as u64))
+    }
+
+    /// What `relay.list` shows. `since_ms`: failures queued before this are left out.
+    pub fn relay_status(&self, identity: i64, relay: i64, since_ms: u64) -> Result<Health, Error> {
+        let fail_streak: i64 = self
+            .conn
+            .prepare_cached("SELECT fail_count FROM relay WHERE id = ?")?
+            .query_row([relay], |r| r.get(0))?;
+        let last: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT max(last_synced_at) FROM sync_state WHERE identity_id = ? AND relay_id = ?",
+            )?
+            .query_row(params![identity, relay], |r| r.get(0))?;
+        let (queued, failed): (i64, i64) = self
+            .conn
+            .prepare_cached(
+                "SELECT coalesce(sum(state = 'pending'), 0),
+                        coalesce(sum(state = 'failed' AND not_before >= ?3), 0)
+                 FROM outbox WHERE identity_id = ?1 AND relay_id = ?2",
+            )?
+            .query_row(params![identity, relay, since_ms as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let last_error: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT substr(last_error, 1, 200) FROM outbox
+                 WHERE identity_id = ?1 AND relay_id = ?2 AND state = 'failed' AND not_before >= ?3
+                   AND last_error IS NOT NULL
+                 ORDER BY not_before DESC, id DESC LIMIT 1",
+            )?
+            .query_row(params![identity, relay, since_ms as i64], |r| r.get(0))
+            .optional()?;
+        let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+        Ok(Health {
+            last_synced_at: last.map(|t| t as u64),
+            queued: count(queued),
+            failed: count(failed),
+            last_error,
+            fail_streak: count(fail_streak),
+        })
     }
 
     pub fn set_sync_state(
@@ -1204,5 +1267,77 @@ mod tests {
         let row = s.outbox_pending(a.id, "oneshot", relay).unwrap()[0].id;
         s.outbox_update(row, "sent", None, None, None).unwrap();
         assert!(!may(&s), "cap reached");
+    }
+
+    /// `relay.list` health: per identity, refusals inside the window, newest reason.
+    #[test]
+    fn relay_status_counts_only_this_identitys_recent_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let (a, b) = (
+            s.identity_create(None, 1).unwrap().id,
+            s.identity_create(None, 1).unwrap().id,
+        );
+        let url = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([9; 32])
+        )
+        .parse()
+        .unwrap();
+        let relay = s.relay_add(a, &url, true, true, false).unwrap();
+        s.relay_add(b, &url, true, true, false).unwrap();
+        assert_eq!(s.relay_status(a, relay, 0).unwrap(), Health::default());
+
+        let event = |text: &str| {
+            use nostr::event::FinalizeEvent;
+            nostr::event::EventBuilder::new(Kind::TextNote, text)
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let fail = |s: &mut Store, who, at, why: &str| {
+            s.outbox_add(who, "identity", relay, &event(why), at)
+                .unwrap();
+            let row = s.outbox_pending(who, "identity", relay).unwrap()[0].id;
+            s.outbox_update(row, "failed", None, None, Some(why))
+                .unwrap();
+        };
+        fail(&mut s, a, 1_000, "blocked: old");
+        fail(&mut s, a, 5_000, "blocked: newest");
+        fail(&mut s, a, 3_000, "blocked: middle");
+        fail(&mut s, b, 9_000, "blocked: b's");
+        s.outbox_add(a, "identity", relay, &event("q"), 0).unwrap();
+        s.outbox_add(b, "identity", relay, &event("q"), 0).unwrap();
+        s.set_sync_state(a, relay, "feed", b"h", 77).unwrap();
+        s.set_sync_state(a, relay, "identity", b"h", 88).unwrap();
+        s.relay_health(relay, false, 1).unwrap();
+        s.relay_health(relay, false, 2).unwrap();
+
+        let h = s.relay_status(a, relay, 2_000).unwrap();
+        assert_eq!(
+            h,
+            Health {
+                last_synced_at: Some(88),
+                queued: 1,
+                failed: 2,
+                last_error: Some("blocked: newest".into()),
+                fail_streak: 2,
+            }
+        );
+        assert_eq!(s.relay_status(b, relay, 0).unwrap().last_synced_at, None);
+
+        // A relay's reason is bounded however long it was, on a char boundary.
+        let long = format!("blocked: {}", "é".repeat(1 << 19));
+        let row = s.outbox_pending(a, "identity", relay).unwrap()[0].id;
+        s.outbox_update(row, "failed", None, None, Some(&long))
+            .unwrap();
+        let stored: String = s
+            .conn
+            .query_row("SELECT last_error FROM outbox WHERE id = ?", [row], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(stored.len() <= MAX_ERROR && stored.starts_with("blocked: é"));
+        s.relay_health(relay, true, 3).unwrap();
+        assert_eq!(s.relay_status(a, relay, 0).unwrap().fail_streak, 0);
     }
 }

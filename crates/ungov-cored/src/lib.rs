@@ -38,6 +38,14 @@ use zeroize::Zeroizing;
 
 /// Longest identity label accepted.
 const MAX_LABEL: usize = 64;
+/// `relay.list` counts a relay's refusals over this window, so old ones stop showing.
+const RELAY_FAILURE_WINDOW_MS: u64 = 7 * 86_400 * 1000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 pub type MakeTransport = Box<dyn Fn() -> Result<Arc<dyn Transport>, TransportError> + Send + Sync>;
 
@@ -361,17 +369,25 @@ impl Daemon {
                 let store = s.core.store().map_err(rpc)?;
                 known_identity(&store, p.identity)?;
                 let relays = store.relays(p.identity).map_err(rpc)?;
-                json(
-                    relays
-                        .into_iter()
-                        .map(|r| RelayInfo {
+                let since = now_ms().saturating_sub(RELAY_FAILURE_WINDOW_MS);
+                let list = relays
+                    .into_iter()
+                    .map(|r| {
+                        let h = store.relay_status(p.identity, r.id, since).map_err(rpc)?;
+                        Ok(RelayInfo {
                             url: r.url.to_string(),
                             read: r.read,
                             write: r.write,
                             inbox: r.inbox,
+                            last_synced_at: h.last_synced_at,
+                            queued: h.queued,
+                            failed: h.failed,
+                            last_error: h.last_error,
+                            fail_streak: h.fail_streak,
                         })
-                        .collect::<Vec<_>>(),
-                )
+                    })
+                    .collect::<Result<Vec<_>, RpcError>>()?;
+                json(list)
             }
             "relay.add" => {
                 let p: RelayAdd = params(p)?;
