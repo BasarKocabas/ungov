@@ -14,6 +14,11 @@ use crate::{
 
 pub const PEER_ID: &str = "dm-peer";
 pub const DRAFT_ID: &str = "dm-draft";
+/// An nprofile with a handful of onion relay hints fits easily.
+pub const PEER_CHARS: usize = 1000;
+// shortcut: one-line field capped at 4000 characters; move to a multi-line editor (and the
+// NIP-44 limit) when long messages are wanted.
+pub const DRAFT_CHARS: usize = 4000;
 
 #[derive(Default)]
 pub struct Messages {

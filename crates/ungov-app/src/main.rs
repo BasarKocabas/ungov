@@ -564,8 +564,15 @@ impl App {
             }
             Message::PeerInput(s) => {
                 if let Screen::Home(home) = &mut self.screen {
-                    home.messages.peer_input = s;
-                    home.messages.error = None;
+                    let m = &mut home.messages;
+                    // A field holds one line, laid out again on every frame: a long paste is
+                    // refused, not kept (it made typing lag).
+                    if s.chars().count() > dm::PEER_CHARS {
+                        m.error = Some("That's too long for an npub or nprofile.".into());
+                    } else {
+                        m.peer_input = s;
+                        m.error = None;
+                    }
                 }
                 Task::none()
             }
@@ -630,8 +637,15 @@ impl App {
                 if let Screen::Home(home) = &mut self.screen
                     && let Some(chat) = &mut home.messages.chat
                 {
-                    chat.draft = d;
-                    chat.error = None;
+                    if d.0.chars().count() > dm::DRAFT_CHARS {
+                        chat.error = Some(format!(
+                            "A message holds at most {} characters here.",
+                            dm::DRAFT_CHARS
+                        ));
+                    } else {
+                        chat.draft = d;
+                        chat.error = None;
+                    }
                 }
                 Task::none()
             }
@@ -1373,6 +1387,20 @@ mod tests {
         assert!(home(&app).messages.empty_hint());
         home_mut(&mut app).messages.list_loading = true; // a poll's refresh in flight
         assert!(home(&app).messages.empty_hint());
+    }
+
+    #[test]
+    fn long_pastes_are_refused_and_keep_the_old_text() {
+        let mut app = with_chat("npub1bob", "kept");
+        let long = "x".repeat(dm::DRAFT_CHARS + 1);
+        let _ = app.update(Message::DraftChanged(dm::Draft(long.clone())));
+        assert_eq!(chat(&app).unwrap().draft.0, "kept");
+        assert!(chat(&app).unwrap().error.is_some());
+        let _ = app.update(Message::PeerInput(long));
+        assert_eq!(home(&app).messages.peer_input, "");
+        assert!(home(&app).messages.error.is_some());
+        let _ = app.update(Message::PeerInput("npub1".into()));
+        assert_eq!(home(&app).messages.peer_input, "npub1");
     }
 
     #[test]
