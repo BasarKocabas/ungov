@@ -72,6 +72,7 @@
 - Discover tab (task 7, part B): browse one of the identity's relays (read over Tor only when Read is pressed), with likes, replies, threads, profiles and older notes; profiles list the person's notes held on this device.
 - First run (task 8): create the vault in the app, then "Getting started": Tor progress, the first identity and the first relay.
 - Settings, daemon side (task 9 A): `settings.get` / `settings.set` (privacy preset, bridges, retention, saved to `config.toml` and applied at once), retention pruning, `vault.wipe`.
+- Settings screen (task 9 B): privacy preset, bridges, retention, wipe all data; First run offers bridges when Tor can't connect.
 
 ### Phase 3 — Client daemon and social basics
 

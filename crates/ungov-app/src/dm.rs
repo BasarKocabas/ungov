@@ -176,7 +176,7 @@ pub fn delivery(d: Option<Delivery>) -> (String, Color) {
     } else if d.queued > 0 {
         ("Queued".into(), t::QUEUED)
     } else if d.failed > 0 {
-        ("Not delivered: every relay refused it".into(), t::FAILED)
+        ("Couldn't be delivered to any relay".into(), t::FAILED)
     } else {
         ("Queued".into(), t::QUEUED)
     }

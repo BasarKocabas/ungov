@@ -7,6 +7,7 @@ mod fonts;
 mod ident;
 mod identicon;
 mod relays;
+mod settings;
 mod setup;
 mod text;
 mod theme;
@@ -25,8 +26,8 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
 use ungov_ipc::{
     Client, ClientError, Conversation, Conversations, DmRef, DmSend, IdentityInfo, IdentityRef,
-    Network, NoParams, PassParams, Passphrase, Published, RelayAdd, RelayInfo, RelayRef, Status,
-    VaultState, code,
+    Network, NoParams, PassParams, Passphrase, Preset, Published, RelayAdd, RelayInfo, RelayRef,
+    Settings, Status, VaultState, code,
 };
 use zeroize::Zeroizing;
 
@@ -63,6 +64,8 @@ struct App {
     /// run off the UI thread, so one can outlive it by a poll interval) must not tear down
     /// the new one.
     link: u64,
+    /// A `vault.wipe` is with the daemon: its answer counts whatever the screen.
+    wiping: bool,
 }
 
 enum Screen {
@@ -81,6 +84,8 @@ enum Screen {
         busy: bool,
     },
     Home(Box<Home>),
+    /// A wipe did not finish cleanly; the daemon has stopped. Final: nothing replaces it.
+    WipeFailed(String),
 }
 
 struct Home {
@@ -100,6 +105,7 @@ struct Home {
     back: Tab,
     /// "Getting started" instead of the tabs: set when Home first opens with no identity.
     setup: bool,
+    settings: settings::State,
 }
 
 impl Home {
@@ -208,6 +214,19 @@ enum Message {
     FinishSetup,
     /// Tab (`true`) or Shift+Tab between the Create screen's fields.
     FocusNext(bool),
+    SettingsLoaded(Result<Settings, Fail>),
+    SetPreset(Preset),
+    SetRetention(Option<u32>),
+    BridgesEdit(feed::EditAction),
+    SaveBridges,
+    SettingsSaved(Result<(), Fail>),
+    /// First run: open the bridge editor while Tor is still connecting.
+    ShowBridges,
+    /// Open (`true`) or close the wipe panel.
+    WipePanel(bool),
+    WipePass(Typed),
+    Wipe,
+    Wiped(Result<(), Fail>),
 }
 
 /// Passphrase text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -324,6 +343,7 @@ impl App {
             screen: Screen::Connecting,
             epoch: 0,
             link: 0,
+            wiping: false,
         };
         let task = app.connect();
         (app, task)
@@ -424,9 +444,28 @@ impl App {
         }
     }
 
-    /// Reload what the shown tab lists (Messages, Relays). Cheap local queries; one of each
-    /// at a time.
+    /// Reload what the shown tab lists (Messages, Relays), and load the settings once where
+    /// they are shown. Cheap local queries; one of each at a time.
     fn refresh_tab(&mut self) -> Task<Message> {
+        let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+            return Task::none();
+        };
+        let st = &mut home.settings;
+        // Needs no identity: Settings and first run's bridges work without one.
+        let settings =
+            if (home.tab == Tab::Settings || home.setup) && st.saved.is_none() && !st.loading {
+                st.loading = true;
+                Task::perform(
+                    call(conn, "settings.get", NoParams {}),
+                    Message::SettingsLoaded,
+                )
+            } else {
+                Task::none()
+            };
+        Task::batch([settings, self.refresh_lists()])
+    }
+
+    fn refresh_lists(&mut self) -> Task<Message> {
         let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
             return Task::none();
         };
@@ -526,9 +565,36 @@ impl App {
         })
     }
 
+    /// Send the saved settings with one change; one change at a time. On a connection of its
+    /// own: new bridges restart Tor in the daemon.
+    fn save_settings(&mut self, change: impl FnOnce(&mut Settings)) -> Task<Message> {
+        let Screen::Home(home) = &mut self.screen else {
+            return Task::none();
+        };
+        let st = &mut home.settings;
+        let Some(saved) = st.saved.as_ref().filter(|_| st.pending.is_none()) else {
+            return Task::none();
+        };
+        let mut next = saved.clone();
+        change(&mut next);
+        if &next == saved {
+            return Task::none();
+        }
+        st.pending = Some(next.clone());
+        st.done = false;
+        st.error = None;
+        Task::perform(
+            alone(self.socket.clone(), "settings.set", next),
+            Message::SettingsSaved,
+        )
+    }
+
     fn lost(&mut self, why: String) -> Task<Message> {
         self.conn = None;
         self.status = None;
+        if matches!(self.screen, Screen::WipeFailed(_)) {
+            return Task::none();
+        }
         self.screen = Screen::NoDaemon(why);
         Task::none()
     }
@@ -613,6 +679,7 @@ impl App {
                     discover,
                     mut manage,
                     setup,
+                    settings,
                 ) = match &mut self.screen {
                     Screen::Home(h) => (
                         h.identities.get(h.active).map(|i| i.id),
@@ -625,6 +692,7 @@ impl App {
                         std::mem::replace(&mut h.discover, feed::Feed::discover()),
                         std::mem::take(&mut h.manage),
                         h.setup,
+                        std::mem::take(&mut h.settings),
                     ),
                     _ => (
                         None,
@@ -637,6 +705,7 @@ impl App {
                         feed::Feed::discover(),
                         ident::Manage::default(),
                         identities.is_empty(),
+                        settings::State::default(),
                     ),
                 };
                 // A panel (and an exported key in it) goes with its identity.
@@ -677,6 +746,7 @@ impl App {
                     manage,
                     back,
                     setup,
+                    settings,
                 }));
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
@@ -716,6 +786,9 @@ impl App {
                         // Leaving the screen drops an open panel and any key shown in it.
                         home.manage.panel = None;
                     }
+                    if tab != Tab::Settings && !home.settings.wiping() {
+                        home.settings.wipe = None;
+                    }
                     home.tab = tab;
                     home.switcher_open = false;
                 }
@@ -733,6 +806,11 @@ impl App {
                     if home.setup {
                     } else if home.switcher_open {
                         home.switcher_open = false;
+                    } else if home.tab == Tab::Settings {
+                        // A wipe already sent can't be called back.
+                        if !home.settings.wiping() {
+                            home.settings.wipe = None;
+                        }
                     } else if home.tab == Tab::Identities {
                         if home
                             .manage
@@ -758,6 +836,10 @@ impl App {
                 Task::none()
             }
             Message::Lock => {
+                // A wipe in flight runs on; locking would only hide its answer.
+                if self.wiping {
+                    return Task::none();
+                }
                 let (Screen::Home(_), Some(conn)) = (&self.screen, &self.conn) else {
                     return Task::none();
                 };
@@ -1082,6 +1164,160 @@ impl App {
                 }
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
+            Message::SettingsLoaded(r) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let st = &mut home.settings;
+                st.loading = false;
+                match r {
+                    Ok(s) => {
+                        st.bridges =
+                            iced::widget::text_editor::Content::with_text(&s.bridges.join("\n"));
+                        st.saved = Some(s);
+                        st.error = None;
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(e) => st.error = Some(e.to_string()),
+                }
+                Task::none()
+            }
+            Message::SetPreset(preset) => self.save_settings(|s| s.preset = preset),
+            Message::SetRetention(days) => self.save_settings(|s| s.retention_days = days),
+            Message::SaveBridges => {
+                let lines = match &self.screen {
+                    Screen::Home(home) => home.settings.lines(),
+                    _ => return Task::none(),
+                };
+                self.save_settings(|s| s.bridges = lines)
+            }
+            Message::BridgesEdit(feed::EditAction(a)) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    let st = &mut home.settings;
+                    // Sent text stays put until the daemon answers.
+                    if st.pending.is_none() || !a.is_edit() {
+                        if a.is_edit() {
+                            st.done = false;
+                            st.error = None;
+                        }
+                        st.bridges.perform(a);
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsSaved(r) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let st = &mut home.settings;
+                let Some(sent) = st.pending.take() else {
+                    return Task::none();
+                };
+                match r {
+                    Ok(()) => {
+                        // After a bridges save: show the list as the daemon keeps it (no blank
+                        // lines), so line numbers in a later error match. Any other save
+                        // leaves unsaved edits in the editor alone.
+                        if st
+                            .saved
+                            .as_ref()
+                            .is_some_and(|old| old.bridges != sent.bridges)
+                        {
+                            st.bridges = iced::widget::text_editor::Content::with_text(
+                                &sent.bridges.join("\n"),
+                            );
+                        }
+                        st.saved = Some(sent);
+                        st.done = true;
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(e) => st.error = Some(e.to_string()),
+                }
+                Task::none()
+            }
+            Message::ShowBridges => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.settings.show_bridges = true;
+                }
+                Task::none()
+            }
+            Message::WipePanel(open) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && !home.settings.wiping()
+                {
+                    // Closing drops the typed passphrase with the panel.
+                    home.settings.wipe = open.then(settings::Wipe::default);
+                    if open {
+                        return operation::focus(settings::WIPE_ID);
+                    }
+                }
+                Task::none()
+            }
+            Message::WipePass(Typed(s)) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(w) = &mut home.settings.wipe
+                    && !w.busy
+                {
+                    w.pass = s;
+                    w.error = None;
+                }
+                Task::none()
+            }
+            Message::Wipe => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let Some(w) = &mut home.settings.wipe else {
+                    return Task::none();
+                };
+                if w.busy || w.pass.is_empty() {
+                    return Task::none();
+                }
+                w.busy = true;
+                w.error = None;
+                let secret = SecretString::from(w.pass.as_str());
+                w.pass = Zeroizing::default();
+                let params = PassParams {
+                    passphrase: Passphrase(secret),
+                };
+                self.wiping = true;
+                // Argon2id in the daemon: a connection of its own.
+                Task::perform(
+                    alone(self.socket.clone(), "vault.wipe", params),
+                    Message::Wiped,
+                )
+            }
+            // Only an answer to a wipe this app sent.
+            Message::Wiped(_) if !self.wiping => Task::none(),
+            Message::Wiped(r) => {
+                self.wiping = false;
+                match r {
+                    // Everything is gone and the daemon is exiting: so does the app (12.3).
+                    Ok(()) => iced::exit(),
+                    // Nothing was deleted: the panel may try again.
+                    Err(Fail::WrongPassphrase) => {
+                        if let Screen::Home(home) = &mut self.screen
+                            && let Some(w) = &mut home.settings.wipe
+                        {
+                            w.busy = false;
+                            w.error = Some(Fail::WrongPassphrase.to_string());
+                            return operation::focus(settings::WIPE_ID);
+                        }
+                        Task::none()
+                    }
+                    // Past the passphrase the daemon exits whatever happened: say so, finally.
+                    Err(e) => {
+                        let why = match e {
+                            Fail::Gone(_) => "The connection closed during the wipe, so it may \
+                                 not have finished."
+                                .to_owned(),
+                            e => format!("The wipe did not finish: {e}."),
+                        };
+                        self.screen = Screen::WipeFailed(why);
+                        Task::none()
+                    }
+                }
+            }
             Message::Feed(m) => self.feed_update(feed::Pane::Home, m),
             Message::Discover(m) => self.feed_update(feed::Pane::Discover, m),
             Message::IdentityName(s) => {
@@ -1337,6 +1573,18 @@ impl App {
                 centred(col)
             }
             Screen::Home(home) => self.home(home),
+            Screen::WipeFailed(why) => centred(column![
+                label("Wipe incomplete").size(t::TITLE).font(t::SANS_BOLD),
+                label(why.as_str()).line_height(t::LEADING),
+                label(
+                    "ungov-cored has stopped. Whatever is left is in its data folder (by \
+                     default ~/.local/share/ungov) and config file (~/.config/ungov/config.toml): \
+                     check them and delete what remains by hand. Files ungov didn't make there \
+                     were left alone."
+                )
+                .color(t::QUIET)
+                .line_height(t::LEADING),
+            ]),
         }
     }
 
@@ -1552,10 +1800,7 @@ fn body(home: &Home) -> Element<'_, Message> {
             ),
         },
         (Tab::Identities, _) => ident::view(home, home.accent()),
-        (Tab::Settings, _) => hint(
-            "Privacy preset, bridges, retention and wiping all data. \
-             Until then, use the daemon's config file.",
-        ),
+        (Tab::Settings, _) => settings::view(home, home.accent()),
     };
     scrollable(
         container(container(content).max_width(t::COLUMN))
@@ -1738,6 +1983,7 @@ mod tests {
             screen: Screen::Connecting,
             epoch: 0,
             link: 0,
+            wiping: false,
         };
         let _ = app.update(Message::Identities(0, Ok(vec![info(1), info(2)])));
         app
@@ -1864,7 +2110,7 @@ mod tests {
         assert_eq!(d(2, 0, 0), "Queued");
         assert_eq!(d(1, 1, 1), "Sent to 1 of 3 relays");
         assert_eq!(d(0, 1, 0), "Sent to 1 of 1 relay");
-        assert_eq!(d(0, 0, 2), "Not delivered: every relay refused it");
+        assert_eq!(d(0, 0, 2), "Couldn't be delivered to any relay");
         assert_eq!(dm::delivery(None).0, "Delivery unknown");
     }
 
@@ -2668,6 +2914,7 @@ mod tests {
             screen: Screen::Connecting,
             epoch: 0,
             link: 0,
+            wiping: false,
         };
         let _ = app.follow_vault(VaultState::None);
         app
@@ -2755,5 +3002,132 @@ mod tests {
         let mut app = app_on_home();
         let _ = app.update(Message::Identities(0, Ok(vec![])));
         assert!(!home(&app).setup);
+    }
+
+    fn on_settings() -> App {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Settings));
+        let _ = app.update(Message::SettingsLoaded(Ok(Settings {
+            bridges: vec!["obfs4 a".into()],
+            ..Settings::default()
+        })));
+        app
+    }
+
+    fn st(app: &App) -> &settings::State {
+        &home(app).settings
+    }
+
+    #[test]
+    fn settings_send_one_change_at_a_time() {
+        let mut app = on_settings();
+        assert_eq!(st(&app).lines(), ["obfs4 a"]);
+        let _ = app.update(Message::SetPreset(Preset::Paranoid));
+        let sent = st(&app).pending.clone().unwrap();
+        assert_eq!(
+            (sent.preset, sent.retention_days, sent.bridges.len()),
+            (Preset::Paranoid, None, 1)
+        );
+        // Nothing else goes out, and sent bridge text stays put, until the answer.
+        let _ = app.update(Message::SetRetention(Some(30)));
+        let _ = app.update(Message::BridgesEdit(feed::EditAction(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
+        )));
+        assert_eq!(st(&app).pending.as_ref().unwrap().retention_days, None);
+        assert_eq!(st(&app).lines(), ["obfs4 a"]);
+
+        let _ = app.update(Message::SettingsSaved(Ok(())));
+        assert_eq!(st(&app).saved.as_ref().unwrap().preset, Preset::Paranoid);
+        assert!(st(&app).done && st(&app).pending.is_none());
+        // A late second answer changes nothing.
+        let _ = app.update(Message::SettingsSaved(Err(Fail::Other("x".into()))));
+        assert!(st(&app).error.is_none());
+
+        let _ = app.update(Message::SetRetention(Some(30)));
+        let _ = app.update(Message::SettingsSaved(Err(Fail::Other(
+            "bridge line 1 is invalid".into(),
+        ))));
+        let s = st(&app);
+        assert_eq!(s.saved.as_ref().unwrap().retention_days, None, "not saved");
+        assert_eq!(s.error.as_deref(), Some("bridge line 1 is invalid"));
+        // Unchanged bridges send nothing.
+        let _ = app.update(Message::SaveBridges);
+        assert!(st(&app).pending.is_none());
+    }
+
+    #[test]
+    fn wipe_wipes_its_passphrase_and_only_its_answer_counts() {
+        let mut app = on_settings();
+        let typed = |s: &str| Typed(Zeroizing::new(s.into()));
+        // No panel: nothing to send, and a stray answer is dropped.
+        let _ = app.update(Message::Wipe);
+        let _ = app.update(Message::Wiped(Err(Fail::Gone("x".into()))));
+        assert!(matches!(app.screen, Screen::Home(_)));
+
+        let _ = app.update(Message::WipePanel(true));
+        let _ = app.update(Message::WipePass(typed("vault pass")));
+        let _ = app.update(Message::Wipe);
+        let w = st(&app).wipe.as_ref().unwrap();
+        assert!(w.busy && w.pass.is_empty());
+        // Once sent, Keep, Esc and other tabs keep the panel.
+        let _ = app.update(Message::WipePanel(false));
+        let _ = app.update(Message::CloseSwitcher);
+        let _ = app.update(Message::Tab(Tab::Home));
+        let _ = app.update(Message::Tab(Tab::Settings));
+        assert!(st(&app).wiping());
+
+        // Lock waits for the answer.
+        let _ = app.update(Message::Lock);
+        assert!(app.wiping);
+        let _ = app.update(Message::Wiped(Err(Fail::WrongPassphrase)));
+        let w = st(&app).wipe.as_ref().unwrap();
+        assert!(!w.busy && w.error.is_some() && !app.wiping);
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(st(&app).wipe.is_none(), "Esc closes it");
+        let _ = app.update(Message::WipePanel(true));
+        let _ = app.update(Message::Tab(Tab::Home));
+        assert!(st(&app).wipe.is_none(), "leaving the tab closes it");
+    }
+
+    #[test]
+    fn first_run_offers_bridges_until_tor_is_ready() {
+        let mut app = app_on_create();
+        let _ = app.update(Message::VaultCreated(Ok(())));
+        let _ = app.update(Message::Identities(1, Ok(vec![])));
+        let _ = app.update(Message::SettingsLoaded(Ok(Settings::default())));
+        let h = home(&app);
+        let offline = Network::Offline { reason: "x".into() };
+        assert!(settings::setup_tor(h, Some(&Network::Ready), t::HUES[0]).is_none());
+        assert!(settings::setup_tor(h, Some(&offline), t::HUES[0]).is_some());
+        assert!(!h.settings.show_bridges);
+        let _ = app.update(Message::ShowBridges);
+        assert!(home(&app).settings.show_bridges);
+    }
+
+    #[test]
+    fn a_wipe_that_fails_past_the_passphrase_ends_on_its_own_screen() {
+        let mut app = on_settings();
+        let _ = app.update(Message::WipePanel(true));
+        let _ = app.update(Message::WipePass(Typed(Zeroizing::new("pw".into()))));
+        let _ = app.update(Message::Wipe);
+        let _ = app.update(Message::Wiped(Err(Fail::Other(
+            "some files could not be deleted".into(),
+        ))));
+        assert!(matches!(&app.screen, Screen::WipeFailed(w) if w.contains("some files")));
+        // The daemon's exit that follows does not replace it.
+        let _ = app.update(Message::Polled(app.link, Err(Fail::Gone("eof".into()))));
+        assert!(matches!(app.screen, Screen::WipeFailed(_)));
+    }
+
+    #[test]
+    fn saving_the_preset_keeps_unsaved_bridge_edits() {
+        let mut app = on_settings();
+        let _ = app.update(Message::BridgesEdit(feed::EditAction(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
+        )));
+        let edited = st(&app).bridges.text();
+        let _ = app.update(Message::SetPreset(Preset::Fast));
+        let _ = app.update(Message::SettingsSaved(Ok(())));
+        assert_eq!(st(&app).bridges.text(), edited);
     }
 }

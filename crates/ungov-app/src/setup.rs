@@ -1,12 +1,12 @@
 //! First run (guide 12.2): create the vault, then "Getting started": Tor progress, the first
-//! identity and the first relay. Bridges come with Settings (owner, DECISIONS).
+//! identity and the first relay. Bridges, when Tor can't connect, use Settings' editor.
 
 use iced::widget::{Column, Space, button, column, container, row, text as label, text_input};
 use iced::{Alignment, Color, Element, Length};
 use ungov_ipc::Network;
 
 use crate::theme as t;
-use crate::{Home, Message, REASON_CHARS, Typed, ident, ident_entry, relays, text};
+use crate::{Home, Message, REASON_CHARS, Typed, ident, ident_entry, relays, settings, text};
 use zeroize::Zeroizing;
 
 pub const PASS_ID: &str = "create-pass";
@@ -141,13 +141,16 @@ pub fn view<'a>(
                 t::FAILED
             ),
             small(
-                "If this stays stuck, your network may block Tor. Bridges are set in the \
-                     daemon's config file for now; Settings will have them.",
+                "If this stays stuck, your network may block Tor: add bridges below.",
                 t::QUIET,
             ),
         ]
         .spacing(t::S1)
         .into(),
+    };
+    let tor: Element<'a, Message> = match settings::setup_tor(home, network, accent) {
+        Some(b) => column![tor, b].spacing(t::S2).into(),
+        None => tor,
     };
 
     // Step 2.
