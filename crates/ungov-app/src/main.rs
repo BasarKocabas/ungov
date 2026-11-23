@@ -813,9 +813,6 @@ fn note(n: &NoteView) -> Element<'_, Message> {
                 .size(t::BODY)
                 .line_height(t::LEADING)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                // Full column width: a right-to-left paragraph aligns to the column's right
-                // edge, not to the right of its own widest line (which looked like an indent).
-                .width(Length::Fill)
         ),
     ]
     .spacing(t::S1)
