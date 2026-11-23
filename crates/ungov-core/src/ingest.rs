@@ -257,7 +257,7 @@ pub(crate) fn marked(event: &Event, marker: &str) -> Option<EventId> {
 }
 
 /// The reply parents and like targets of events about to be deleted.
-fn stat_targets_of(tx: &Transaction, rows: &[i64]) -> Result<Vec<EventId>, Error> {
+pub(crate) fn stat_targets_of(tx: &Transaction, rows: &[i64]) -> Result<Vec<EventId>, Error> {
     let mut out = Vec::new();
     for &row in rows {
         for sql in [
@@ -274,7 +274,7 @@ fn stat_targets_of(tx: &Transaction, rows: &[i64]) -> Result<Vec<EventId>, Error
 }
 
 /// Recompute the counts of one event from the stored replies and likes.
-fn recount(tx: &Transaction, target: &EventId) -> Result<(), Error> {
+pub(crate) fn recount(tx: &Transaction, target: &EventId) -> Result<(), Error> {
     tx.prepare_cached(
         "INSERT INTO note_stat (event_id, reply_count, like_count) VALUES (?1,
            (SELECT count(*) FROM thread_edge t JOIN event e ON e.rowid = t.child_rowid

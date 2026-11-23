@@ -156,6 +156,14 @@ pub struct IdentityExport {
     pub passphrase: Passphrase,
 }
 
+/// `identity.delete`: the vault passphrase is checked again before the key is destroyed.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityDelete {
+    pub id: i64,
+    pub passphrase: Passphrase,
+}
+
 /// `identity.import`: a NIP-49 `ncryptsec` and the passphrase it was encrypted with (not
 /// necessarily the vault's). Both travel as secrets: never printed by `Debug`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -347,10 +355,16 @@ pub struct RelayInfo {
     pub fail_streak: u32,
 }
 
-/// `identity.export`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `identity.export`. Encrypted, but still key material: `Debug` never prints it (R-10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exported {
     pub ncryptsec: String,
+}
+
+impl std::fmt::Debug for Exported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Exported(..)")
+    }
 }
 
 /// Who wrote something. Names are not unique: always show the fingerprint with them.

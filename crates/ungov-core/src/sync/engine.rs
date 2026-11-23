@@ -437,6 +437,9 @@ async fn remine_row(
     // shortcut: mining is not cancelled by lock(); it holds only this key and ends within seconds at 24 bits.
     let mined = tokio::task::spawn_blocking(move || remine(&Keys::new(secret), &event, bits)).await;
     let mut s = lock(&ctx.store);
+    if s.identity_pubkey(identity).is_err() {
+        return; // deleted while mining: nothing it signed is kept
+    }
     match mined {
         Ok(Ok(new)) => {
             // Pair first, so the new copy's counts already treat the old one as replaced.

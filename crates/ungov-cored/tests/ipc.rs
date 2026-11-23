@@ -337,6 +337,27 @@ async fn session_never_returns_a_secret_key() {
         Err(code::INVALID)
     );
 
+    // identity.delete: the vault passphrase again; the imported identity goes.
+    let gone = imported["id"].as_i64().unwrap();
+    assert_eq!(
+        go("identity.delete", json!({"id": gone, "passphrase": "nope"})).await,
+        Err(code::WRONG_PASSPHRASE)
+    );
+    assert_eq!(
+        go("identity.delete", json!({"id": 999, "passphrase": "pw2"})).await,
+        Err(code::INVALID)
+    );
+    go("identity.delete", json!({"id": gone, "passphrase": "pw2"}))
+        .await
+        .unwrap();
+    let left = go("identity.list", json!({})).await.unwrap();
+    assert!(
+        left.as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["id"] != json!(gone))
+    );
+
     go("vault.lock", json!({})).await.unwrap();
     assert_eq!(
         go(

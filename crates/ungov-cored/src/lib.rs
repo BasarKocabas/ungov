@@ -26,10 +26,10 @@ use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error};
 use ungov_ipc::{
     Author, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations, Delivery,
-    DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityExport,
-    IdentityImport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note, NotePublish, Page,
-    PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd, RelayInfo, RelayRef,
-    Request, RpcError, Shared, Status, ThreadView, VaultState, code,
+    DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityDelete,
+    IdentityExport, IdentityImport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note,
+    NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd,
+    RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView, VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -366,6 +366,11 @@ impl Daemon {
                 let ncryptsec = block_in_place(|| s.core.export_identity(p.id, &p.passphrase.0))
                     .map_err(rpc)?;
                 json(ungov_ipc::Exported { ncryptsec })
+            }
+            "identity.delete" => {
+                let p: IdentityDelete = params(p)?;
+                block_in_place(|| s.core.delete_identity(p.id, &p.passphrase.0)).map_err(rpc)?;
+                json(())
             }
             "relay.list" => {
                 let p: IdentityRef = params(p)?;

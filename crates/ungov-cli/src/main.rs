@@ -16,8 +16,8 @@ use secrecy::SecretString;
 use serde_json::Value;
 use ungov_ipc::{
     ChangePassphrase, Client, Contact, DmRef, DmSend, EventRef, FeedPage, IdentityCreate,
-    IdentityExport, IdentityImport, IdentityRef, KeyRef, NoParams, NotePublish, PassParams,
-    Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef,
+    IdentityDelete, IdentityExport, IdentityImport, IdentityRef, KeyRef, NoParams, NotePublish,
+    PassParams, Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef,
 };
 use zeroize::Zeroizing;
 
@@ -112,6 +112,11 @@ enum Identity {
     },
     /// Print the identity's key as NIP-49 `ncryptsec`, encrypted with the vault passphrase.
     Export {
+        id: i64,
+    },
+    /// Delete the identity from this device, secret key included. Asks for the vault
+    /// passphrase. What it published stays on relays.
+    Delete {
         id: i64,
     },
     /// Add a key from a NIP-49 `ncryptsec`. Asks for the `ncryptsec`, then the passphrase it
@@ -316,6 +321,10 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
         Cmd::Identity(Identity::Export { id }) => {
             let passphrase = read_secret("Passphrase")?;
             c.call("identity.export", &IdentityExport { id, passphrase })?
+        }
+        Cmd::Identity(Identity::Delete { id }) => {
+            let passphrase = read_secret("Passphrase")?;
+            c.call("identity.delete", &IdentityDelete { id, passphrase })?
         }
         Cmd::Identity(Identity::Import { label }) => {
             let ncryptsec = read_secret("ncryptsec")?;

@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS identity (
   id INTEGER PRIMARY KEY, pubkey BLOB NOT NULL UNIQUE, seckey BLOB NOT NULL,
   label TEXT, created_at INTEGER NOT NULL
 );
+-- Ids of deleted identities: never handed out again, so a new identity cannot inherit an old
+-- one's isolation keys or sync state (INV-6/7).
+CREATE TABLE IF NOT EXISTS identity_retired (id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS relay (
   id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, info_json TEXT,
   last_ok_at INTEGER, fail_count INTEGER NOT NULL DEFAULT 0
@@ -197,9 +200,11 @@ impl Store {
         // The first read fails if the key does not match the file.
         conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
             .map_err(|_| Error::BadDatabase)?;
+        // secure_delete: deleted rows (a deleted identity's key above all) are overwritten,
+        // not left in free pages.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;",
         )?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
@@ -217,7 +222,9 @@ impl Store {
         now: u64,
     ) -> Result<Identity, Error> {
         self.conn.execute(
-            "INSERT INTO identity (pubkey, seckey, label, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO identity (id, pubkey, seckey, label, created_at) VALUES (
+               1 + MAX((SELECT COALESCE(MAX(id), 0) FROM identity),
+                       (SELECT COALESCE(MAX(id), 0) FROM identity_retired)), ?, ?, ?, ?)",
             params![
                 keys.public_key().as_bytes().as_slice(),
                 keys.secret_key().as_secret_bytes(),
@@ -231,6 +238,40 @@ impl Store {
             label: label.map(str::to_owned),
             created_at: now,
         })
+    }
+
+    /// Delete an identity and everything this device holds for it: its secret key, relays,
+    /// follows, mutes, DMs, unsent outbox rows, sync state, and every event it signed (a note
+    /// never sent must not go out later through another identity's repair, and none should
+    /// show it was written here). The WAL is truncated afterwards so no copy survives there.
+    pub fn identity_delete(&mut self, id: i64) -> Result<(), Error> {
+        let pubkey = self.identity_pubkey(id)?;
+        let tx = self.conn.transaction()?;
+        // No foreign key on these two; the rest cascade from `identity` and `event`.
+        tx.execute("DELETE FROM outbox WHERE identity_id = ?", [id])?;
+        tx.execute("DELETE FROM sync_state WHERE identity_id = ?", [id])?;
+        let rows: Vec<i64> = tx
+            .prepare("SELECT rowid FROM event WHERE pubkey = ?")?
+            .query_map([pubkey.as_bytes().as_slice()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        // Its replies and likes leave the counts of the notes they pointed at.
+        let targets = crate::ingest::stat_targets_of(&tx, &rows)?;
+        tx.execute(
+            "DELETE FROM event WHERE pubkey = ?",
+            [pubkey.as_bytes().as_slice()],
+        )?;
+        for target in &targets {
+            crate::ingest::recount(&tx, target)?;
+        }
+        tx.execute("DELETE FROM identity WHERE id = ?", [id])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO identity_retired (id) VALUES (?)",
+            [id],
+        )?;
+        tx.commit()?;
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// All identities, oldest first. Never includes secret keys.
@@ -770,8 +811,9 @@ impl Store {
         not_before: u64,
     ) -> Result<(), Error> {
         self.conn.execute(
+            // Never for a deleted identity: a task stopping as it is deleted may still get here.
             "INSERT INTO outbox (identity_id, class, relay_id, event_id, event_raw, not_before, state)
-             VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending' WHERE EXISTS (SELECT 1 FROM identity WHERE id = ?1)",
             params![
                 identity,
                 class,
@@ -820,7 +862,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT o.id, o.identity_id, o.class, o.relay_id, o.event_raw, o.not_before,
                     o.attempts, r.url
-             FROM outbox o JOIN relay r ON r.id = o.relay_id
+             FROM outbox o JOIN relay r ON r.id = o.relay_id JOIN identity i ON i.id = o.identity_id
              WHERE o.class = 'oneshot' AND o.state = 'pending' AND o.not_before <= ?
              ORDER BY o.not_before, o.id LIMIT ?",
         )?;
@@ -1032,7 +1074,7 @@ impl Store {
     ) -> Result<(), Error> {
         self.conn.execute(
             "INSERT OR REPLACE INTO sync_state (identity_id, relay_id, class, filter_hash, last_synced_at)
-             VALUES (?, ?, ?, ?, ?)",
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM identity WHERE id = ?1)",
             params![identity, relay, class, filter_hash, at as i64],
         )?;
         Ok(())
@@ -1287,6 +1329,115 @@ mod tests {
     }
 
     /// `relay.list` health: per identity, refusals inside the window, newest reason.
+    #[test]
+    fn identity_delete_removes_its_rows_and_its_id_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let (a, b) = (
+            s.identity_create(None, 1).unwrap().id,
+            s.identity_create(None, 1).unwrap().id,
+        );
+        let url = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([9; 32])
+        )
+        .parse()
+        .unwrap();
+        let other = Keys::generate().public_key();
+        for who in [a, b] {
+            let relay = s.relay_add(who, &url, true, true, true).unwrap();
+            s.follow_add(who, &other).unwrap();
+            s.mute_add(who, &other).unwrap();
+            use nostr::event::FinalizeEvent;
+            let ev = nostr::event::EventBuilder::new(Kind::TextNote, "q")
+                .finalize(&Keys::generate())
+                .unwrap();
+            s.outbox_add(who, "identity", relay, &ev, 0).unwrap();
+            s.set_sync_state(who, relay, "feed", b"h", 7).unwrap();
+        }
+        let count = |s: &Store, table: &str, id: i64| -> i64 {
+            s.conn
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE identity_id = ?"),
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // A note b signed but never sent, and one by a.
+        let signed = |s: &Store, who| {
+            use nostr::event::FinalizeEvent;
+            nostr::event::EventBuilder::new(Kind::TextNote, "unsent")
+                .finalize(&Keys::new(s.identity_secret(who).unwrap()))
+                .unwrap()
+        };
+        let (note_b, note_a) = (signed(&s, b), signed(&s, a));
+        {
+            let tx = s.conn.transaction().unwrap();
+            insert(&tx, &note_b, 0, 1).unwrap();
+            insert(&tx, &note_a, 0, 1).unwrap();
+            tx.commit().unwrap();
+        }
+        // b likes a's note; once b is gone, the count no longer includes it.
+        let like = {
+            use nostr::event::FinalizeEvent;
+            let t = |v: &[&str]| nostr::event::Tag::parse(v.iter().copied()).unwrap();
+            nostr::event::EventBuilder::new(Kind::Reaction, "+")
+                .tags([
+                    t(&["e", &note_a.id.to_hex()]),
+                    t(&["p", &note_a.pubkey.to_hex()]),
+                    t(&["k", "1"]),
+                ])
+                .finalize(&Keys::new(s.identity_secret(b).unwrap()))
+                .unwrap()
+        };
+        crate::ingest::ingest(&mut s, &like.as_json(), None, crate::now_ms() / 1000).unwrap();
+        let likes = |s: &Store| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT like_count FROM note_stat WHERE event_id = ?",
+                    [note_a.id.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        };
+        // Unmined, so not counted by `recount`; as if it were, to see the delete recount it.
+        s.conn
+            .execute(
+                "INSERT OR REPLACE INTO note_stat (event_id, reply_count, like_count) VALUES (?, 0, 1)",
+                [note_a.id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        assert_eq!(likes(&s), 1);
+        let relay = s.relays(a).unwrap()[0].id;
+
+        s.identity_delete(b).unwrap();
+        assert!(matches!(s.identity_pubkey(b), Err(Error::NoSuchIdentity)));
+        assert_eq!(s.event(&note_b.id).unwrap(), None);
+        assert!(s.event(&note_a.id).unwrap().is_some());
+        assert_eq!(likes(&s), 0);
+        // A task of b's still stopping cannot queue or record anything for it.
+        s.outbox_add(b, "oneshot", relay, &note_a, 0).unwrap();
+        s.set_sync_state(b, relay, "feed", b"h", 9).unwrap();
+        assert!(matches!(s.identity_delete(b), Err(Error::NoSuchIdentity)));
+        for t in ["identity_relay", "follow", "mute", "outbox", "sync_state"] {
+            assert_eq!(count(&s, t, b), 0, "{t}");
+            assert_eq!(count(&s, t, a), 1, "{t} of the other identity");
+        }
+        // b was the newest: SQLite alone would hand its id out again.
+        let c = s.identity_create(None, 2).unwrap().id;
+        assert!(c > b);
+        assert_eq!(
+            s.identity_list()
+                .unwrap()
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            [a, c]
+        );
+    }
+
     #[test]
     fn relay_status_counts_only_this_identitys_recent_rows() {
         let dir = tempfile::tempdir().unwrap();

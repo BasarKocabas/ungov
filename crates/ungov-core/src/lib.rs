@@ -673,6 +673,18 @@ impl Core {
         encrypted.to_bech32().map_err(|_| Error::Export)
     }
 
+    /// Delete an identity from this device (see [`Store::identity_delete`]) and stop its
+    /// connections. The vault passphrase is asked again: an unlocked, unattended window must
+    /// not be enough to destroy a key. What it already published stays on relays.
+    pub fn delete_identity(&mut self, id: i64, pass: &SecretString) -> Result<(), Error> {
+        self.store()?.identity_pubkey(id)?;
+        vault::unlock(&self.vault_path(), pass)?;
+        let done = self.store()?.identity_delete(id);
+        // Even if the checkpoint after the commit failed: its connections must stop.
+        self.refresh_sync()?;
+        done
+    }
+
     /// Add the key in a NIP-49 `ncryptsec` as a new identity. `pass` is the passphrase it was
     /// encrypted with (another client's export need not use this vault's).
     pub fn import_identity(
@@ -753,6 +765,26 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn delete_needs_the_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        let pass = SecretString::from("pw");
+        core.create(&pass, vault::FLOOR).unwrap();
+        let id = core.identity_create(None).unwrap().id;
+        assert!(matches!(
+            core.delete_identity(id, &SecretString::from("nope")),
+            Err(Error::WrongPassphrase)
+        ));
+        assert!(core.store().unwrap().identity_pubkey(id).is_ok());
+        assert!(matches!(
+            core.delete_identity(id + 1, &pass),
+            Err(Error::NoSuchIdentity)
+        ));
+        core.delete_identity(id, &pass).unwrap();
+        assert!(core.store().unwrap().identity_list().unwrap().is_empty());
     }
 
     #[test]
