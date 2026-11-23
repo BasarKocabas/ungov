@@ -2,6 +2,7 @@
 //! connections (INV-2). Fonts: see `fonts.rs`.
 
 mod dm;
+mod feed;
 mod fonts;
 mod identicon;
 mod relays;
@@ -21,9 +22,9 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
 use ungov_ipc::{
-    Client, ClientError, Conversation, Conversations, DmRef, DmSend, FeedPage, IdentityInfo,
-    IdentityRef, Network, NoParams, Page, PassParams, Passphrase, Published, RelayAdd, RelayInfo,
-    RelayRef, Status, VaultState, code,
+    Client, ClientError, Conversation, Conversations, DmRef, DmSend, IdentityInfo, IdentityRef,
+    Network, NoParams, PassParams, Passphrase, Published, RelayAdd, RelayInfo, RelayRef, Status,
+    VaultState, code,
 };
 use zeroize::Zeroizing;
 
@@ -31,7 +32,6 @@ use theme as t;
 
 const PASS_ID: &str = "passphrase";
 const POLL: Duration = Duration::from_secs(2);
-const FEED_LIMIT: u32 = 50;
 // Display limits for outside text (sanitiser bounds).
 const NAME_CHARS: usize = 64;
 const NOTE_CHARS: usize = 4000;
@@ -74,7 +74,7 @@ enum Screen {
 struct Home {
     identities: Vec<Ident>,
     active: usize,
-    feed: Feed,
+    feed: feed::Feed,
     tab: Tab,
     switcher_open: bool,
     /// Belongs to the active identity: reset on every switch, so a draft or an open
@@ -121,20 +121,6 @@ struct Ident {
     npub: String,
 }
 
-enum Feed {
-    Loading,
-    Loaded(Vec<NoteView>),
-    Failed(String),
-}
-
-struct NoteView {
-    name: Option<String>,
-    fingerprint: String,
-    npub: String,
-    created_at: u64,
-    content: String,
-}
-
 #[derive(Debug, Clone)]
 enum Message {
     Retry,
@@ -145,7 +131,7 @@ enum Message {
     Unlocked(Result<(), Fail>),
     Identities(u64, Result<Vec<IdentityInfo>, Fail>),
     Select(usize),
-    FeedLoaded(i64, Result<Page, Fail>),
+    Feed(feed::FeedMsg),
     Tab(Tab),
     ToggleSwitcher,
     CloseSwitcher,
@@ -232,6 +218,17 @@ where
     }
 }
 
+/// A slow call (proof of work, fetching over Tor) on a connection of its own, so polling and
+/// other calls on the shared one never wait behind it.
+async fn alone<P, R>(socket: PathBuf, method: &'static str, params: P) -> Result<R, Fail>
+where
+    P: serde::Serialize + Send + 'static,
+    R: serde::de::DeserializeOwned + Send + 'static,
+{
+    let mut c = Client::connect(&socket).map_err(|e| Fail::Gone(e.to_string()))?;
+    c.call(method, &params).map_err(Fail::from)
+}
+
 impl App {
     fn new(socket: PathBuf) -> (Self, Task<Message>) {
         let app = App {
@@ -312,21 +309,6 @@ impl App {
         })
     }
 
-    fn load_feed(&self, identity: i64) -> Task<Message> {
-        let Some(conn) = &self.conn else {
-            return Task::none();
-        };
-        let params = FeedPage {
-            identity,
-            url: None,
-            cursor: None,
-            limit: Some(FEED_LIMIT),
-        };
-        Task::perform(call(conn, "feed.page", params), move |r| {
-            Message::FeedLoaded(identity, r)
-        })
-    }
-
     /// Home, if `identity` is still the active one; replies for another identity are dropped.
     fn home_for(&mut self, identity: i64) -> Option<(&mut Home, i64)> {
         match &mut self.screen {
@@ -348,6 +330,9 @@ impl App {
         let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
             return Task::none();
         };
+        if home.tab == Tab::Home {
+            return self.load_feed();
+        }
         if home.tab == Tab::Relays {
             let r = &mut home.relays;
             if r.loading {
@@ -520,44 +505,48 @@ impl App {
                     })
                     .collect();
                 // A late or repeated list never switches away from the identity the user chose.
-                let (chosen, tab, switcher_open, messages, relay_tab) = match &mut self.screen {
-                    Screen::Home(h) => (
-                        h.identities.get(h.active).map(|i| i.id),
-                        h.tab,
-                        h.switcher_open,
-                        std::mem::take(&mut h.messages),
-                        std::mem::take(&mut h.relays),
-                    ),
-                    _ => (
-                        None,
-                        Tab::Home,
-                        false,
-                        dm::Messages::default(),
-                        relays::Relays::default(),
-                    ),
-                };
+                let (chosen, tab, switcher_open, messages, relay_tab, feed_state) =
+                    match &mut self.screen {
+                        Screen::Home(h) => (
+                            h.identities.get(h.active).map(|i| i.id),
+                            h.tab,
+                            h.switcher_open,
+                            std::mem::take(&mut h.messages),
+                            std::mem::take(&mut h.relays),
+                            std::mem::take(&mut h.feed),
+                        ),
+                        _ => (
+                            None,
+                            Tab::Home,
+                            false,
+                            dm::Messages::default(),
+                            relays::Relays::default(),
+                            feed::Feed::default(),
+                        ),
+                    };
                 let active = chosen
                     .and_then(|c| identities.iter().position(|i| i.id == c))
                     .unwrap_or(0);
                 let id = identities.get(active).map(|i| i.id);
                 // The chosen identity is kept, so its conversation and draft are too; a vanished
                 // one takes them with it.
-                let (messages, relay_tab) = if id == chosen {
-                    (messages, relay_tab)
+                let (messages, relay_tab, mut feed_state) = if id == chosen {
+                    (messages, relay_tab, feed_state)
                 } else {
                     Default::default()
                 };
+                // A refresh may have been in flight for the old screen; ask again.
+                feed_state.loading = false;
                 self.screen = Screen::Home(Box::new(Home {
                     identities,
                     active,
-                    feed: Feed::Loading,
+                    feed: feed_state,
                     tab,
                     switcher_open,
                     messages,
                     relays: relay_tab,
                 }));
-                let feed = id.map_or(Task::none(), |id| self.load_feed(id));
-                Task::batch([feed, self.refresh_tab()])
+                Task::batch([self.load_feed(), self.refresh_tab()])
             }
             Message::Identities(_, Err(Fail::Gone(e))) => self.lost(e),
             Message::Identities(_, Err(Fail::Locked)) => self.follow_vault(VaultState::Locked),
@@ -568,18 +557,18 @@ impl App {
                 };
                 // A send in flight keeps its identity and conversation, so a failure can put
                 // the text back where it was written.
-                if home.messages.sending() {
+                if home.messages.sending() || home.feed.posting() {
                     return Task::none();
                 }
-                let Some(id) = home.identities.get(i).map(|x| x.id) else {
+                if i >= home.identities.len() {
                     return Task::none();
-                };
+                }
                 home.active = i;
-                home.feed = Feed::Loading;
+                home.feed = feed::Feed::default();
                 home.switcher_open = false;
                 home.messages = dm::Messages::default();
                 home.relays = relays::Relays::default();
-                Task::batch([self.load_feed(id), self.refresh_tab()])
+                Task::batch([self.load_feed(), self.refresh_tab()])
             }
             Message::Tab(tab) => {
                 if let Screen::Home(home) = &mut self.screen {
@@ -594,9 +583,14 @@ impl App {
                 }
                 Task::none()
             }
+            // Esc: close the switcher, else leave a thread or profile.
             Message::CloseSwitcher => {
                 if let Screen::Home(home) = &mut self.screen {
-                    home.switcher_open = false;
+                    if home.switcher_open {
+                        home.switcher_open = false;
+                    } else if home.tab == Tab::Home && !home.feed.posting() {
+                        home.feed.view = feed::View::Feed;
+                    }
                 }
                 Task::none()
             }
@@ -734,15 +728,9 @@ impl App {
                 };
                 // Finding the inbox over Tor and the proof of work can take tens of seconds: a
                 // connection of its own keeps polling and other calls from waiting behind it.
-                let socket = self.socket.clone();
-                Task::perform(
-                    async move {
-                        let mut c =
-                            Client::connect(&socket).map_err(|e| Fail::Gone(e.to_string()))?;
-                        c.call("dm.send", &params).map_err(Fail::from)
-                    },
-                    move |r| Message::Sent(identity, contact.clone(), text.clone(), r),
-                )
+                Task::perform(alone(self.socket.clone(), "dm.send", params), move |r| {
+                    Message::Sent(identity, contact.clone(), text.clone(), r)
+                })
             }
             Message::Sent(identity, contact, text, r) => {
                 // A reply for another identity or conversation is dropped; the message was still
@@ -861,22 +849,7 @@ impl App {
             Message::Locked(Err(Fail::Gone(e))) => self.lost(e),
             // The next poll shows the true vault state.
             Message::Locked(Err(_)) => Task::none(),
-            Message::FeedLoaded(identity, r) => {
-                let Screen::Home(home) = &mut self.screen else {
-                    return Task::none();
-                };
-                // A late reply for an identity that is no longer active is dropped.
-                if home.identities.get(home.active).map(|i| i.id) != Some(identity) {
-                    return Task::none();
-                }
-                home.feed = match r {
-                    Ok(page) => Feed::Loaded(page.notes.into_iter().map(note_view).collect()),
-                    Err(Fail::Gone(e)) => return self.lost(e),
-                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
-                    Err(e) => Feed::Failed(e.to_string()),
-                };
-                Task::none()
-            }
+            Message::Feed(m) => self.feed_update(m),
         }
     }
 
@@ -1045,7 +1018,10 @@ fn rail(home: &Home) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .padding(t::S2)
                     .style(t::rail_item(is_active, t::hue(i)))
-                    .on_press_maybe((!home.messages.sending()).then_some(Message::Select(i))),
+                    .on_press_maybe(
+                        (!home.messages.sending() && !home.feed.posting())
+                            .then_some(Message::Select(i)),
+                    ),
             );
         }
     } else {
@@ -1108,18 +1084,8 @@ fn ident_entry(ident: &Ident, ring: Option<Color>) -> Element<'_, Message> {
 }
 
 fn body(home: &Home) -> Element<'_, Message> {
-    let content: Element<'_, Message> = match (home.tab, &home.feed) {
-        (Tab::Home, Feed::Loading) => label("Loading the feed…").color(t::QUIET).into(),
-        (Tab::Home, Feed::Failed(e)) => label(e.clone()).color(t::FAILED).into(),
-        (Tab::Home, Feed::Loaded(notes)) if notes.is_empty() => hint(
-            "Nothing here yet. Notes from the people this identity follows appear here; \
-             follow someone with ungov-cli follow add.",
-        ),
-        // shortcut: renders one page of FEED_LIMIT notes; paging and a windowed list come with
-        // the 100,000-note measurement.
-        (Tab::Home, Feed::Loaded(notes)) => Column::with_children(notes.iter().map(note))
-            .spacing(t::S4)
-            .into(),
+    let content: Element<'_, Message> = match (home.tab, ()) {
+        (Tab::Home, _) => return feed::view(home, t::hue(home.active)),
         (Tab::Messages, _) => match home.identities.get(home.active) {
             Some(me) => return dm::view(&home.messages, me, t::hue(home.active)),
             None => hint("Create an identity first: ungov-cli identity create."),
@@ -1181,52 +1147,6 @@ fn line_rule(_: &Theme) -> rule::Style {
         fill_mode: rule::FillMode::Full,
         snap: true,
     }
-}
-
-fn note_view(n: ungov_ipc::Note) -> NoteView {
-    let mut content = text::block(&n.content, NOTE_CHARS, NOTE_LINES);
-    if n.truncated && !content.ends_with('…') {
-        content.push('…');
-    }
-    NoteView {
-        name: n
-            .author
-            .name
-            .map(|s| text::line(&s, NAME_CHARS))
-            .filter(|s| !s.is_empty()),
-        fingerprint: text::line(&n.author.fingerprint, 16),
-        npub: n.author.npub,
-        created_at: n.created_at,
-        content,
-    }
-}
-
-fn note(n: &NoteView) -> Element<'_, Message> {
-    let mut head = row![identicon(&n.npub, 20.0, None)]
-        .spacing(t::S2)
-        .align_y(Alignment::Center);
-    if let Some(who) = &n.name {
-        head = head.push(name(label(who).font(t::SANS_BOLD)));
-    }
-    head = head
-        .push(
-            label(&n.fingerprint)
-                .font(t::MONO)
-                .size(t::META)
-                .color(t::QUIET),
-        )
-        .push(label(ago(n.created_at)).size(t::META).color(t::QUIET));
-    column![
-        head,
-        user(
-            label(&n.content)
-                .size(t::BODY)
-                .line_height(t::LEADING)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-        ),
-    ]
-    .spacing(t::S1)
-    .into()
 }
 
 /// Text from outside, clipped to its own box: marks stacked above or below the line, or a tall
@@ -1372,7 +1292,7 @@ mod tests {
         let _ = app.update(Message::Select(1));
         let h = home(&app);
         assert_eq!((h.active, h.tab, h.switcher_open), (1, Tab::Relays, false));
-        assert!(matches!(h.feed, Feed::Loading));
+        assert!(matches!(h.feed.notes, feed::Notes::Loading));
 
         // A late identity list, in another order, keeps the tab and the chosen identity.
         let _ = app.update(Message::Identities(0, Ok(vec![info(2), info(1), info(3)])));
@@ -1652,9 +1572,217 @@ mod tests {
         assert_eq!(home(&app).relays.input, "");
     }
 
+    fn ipc_note(id: &str, author: &str, reply_to: Option<&str>) -> ungov_ipc::Note {
+        ungov_ipc::Note {
+            id: id.into(),
+            author: ungov_ipc::Author {
+                npub: author.into(),
+                name: None,
+                fingerprint: "abcd ef01".into(),
+            },
+            created_at: 1,
+            content: "hi".into(),
+            reply_to: reply_to.map(Into::into),
+            root: None,
+            likes_followed: 0,
+            likes_total_unverified: 0,
+            replies_followed: 0,
+            replies_total_unverified: 0,
+            liked_by_me: false,
+            truncated: false,
+            delivery: None,
+        }
+    }
+
+    fn paste(app: &mut App, target: feed::Target, text: &str) {
+        let a = iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new(text.into()),
+        ));
+        let _ = app.update(Message::Feed(feed::FeedMsg::Edit(
+            target,
+            feed::EditAction(a),
+        )));
+    }
+
+    #[test]
+    fn a_failed_post_keeps_its_text_and_late_replies_are_dropped() {
+        let mut app = app_on_home();
+        paste(&mut app, feed::Target::Note, "hello world");
+        let _ = app.update(Message::Feed(feed::FeedMsg::Post(feed::Target::Note)));
+        assert!(home(&app).feed.compose.posting);
+        let err = || Err(Fail::Other("relay said no".into()));
+        // Another identity's reply changes nothing.
+        let _ = app.update(Message::Feed(feed::FeedMsg::Posted(
+            2,
+            feed::Target::Note,
+            err(),
+        )));
+        assert!(home(&app).feed.compose.posting);
+        let _ = app.update(Message::Feed(feed::FeedMsg::Posted(
+            1,
+            feed::Target::Note,
+            err(),
+        )));
+        let c = &home(&app).feed.compose;
+        assert!(!c.posting);
+        assert_eq!(c.content.text().trim_end(), "hello world");
+        assert!(c.error.is_some());
+    }
+
+    #[test]
+    fn a_reply_in_flight_holds_its_thread_box_and_identity() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenThread("a".into(), true)));
+        paste(&mut app, feed::Target::Reply, "my reply");
+        let _ = app.update(Message::Feed(feed::FeedMsg::Post(feed::Target::Reply)));
+        assert!(home(&app).feed.posting());
+        // Leaving, opening another thread, switching identity, typing: all held.
+        let _ = app.update(Message::Feed(feed::FeedMsg::Back));
+        let _ = app.update(Message::CloseSwitcher);
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenThread("b".into(), false)));
+        let _ = app.update(Message::Select(1));
+        paste(&mut app, feed::Target::Reply, " more");
+        assert_eq!(home(&app).active, 0);
+        let feed::View::Thread(th) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert_eq!(th.id, "a");
+        assert_eq!(th.reply.content.text().trim_end(), "my reply");
+        // A failure puts it back in its own box.
+        let r = Err(Fail::Other("no".into()));
+        let _ = app.update(Message::Feed(feed::FeedMsg::Posted(
+            1,
+            feed::Target::Reply,
+            r,
+        )));
+        let feed::View::Thread(th) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert!(!th.reply.posting && th.reply.error.is_some());
+        assert_eq!(th.reply.content.text().trim_end(), "my reply");
+    }
+
+    #[test]
+    fn a_note_longer_than_the_daemons_limit_is_refused() {
+        let mut app = app_on_home();
+        paste(&mut app, feed::Target::Note, "kept");
+        paste(&mut app, feed::Target::Note, &"x".repeat(feed::MAX_NOTE));
+        let c = &home(&app).feed.compose;
+        assert_eq!(c.content.text().trim_end(), "kept");
+        assert!(c.error.is_some());
+    }
+
+    #[test]
+    fn switching_identity_clears_drafts_and_open_views() {
+        let mut app = app_on_home();
+        paste(&mut app, feed::Target::Note, "draft as alice");
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenThread("n1".into(), true)));
+        assert!(matches!(home(&app).feed.view, feed::View::Thread(_)));
+        let _ = app.update(Message::Select(1));
+        let f = &home(&app).feed;
+        assert!(matches!(f.view, feed::View::Feed));
+        assert!(f.compose.content.text().trim().is_empty());
+    }
+
+    #[test]
+    fn threads_and_profiles_take_only_their_own_replies() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenThread(
+            "root".into(),
+            false,
+        )));
+        let view = ungov_ipc::ThreadView {
+            root: "root".into(),
+            notes: vec![
+                ipc_note("root", "npub1x", None),
+                ipc_note("r1", "npub11", Some("root")),
+            ],
+            more: false,
+        };
+        let _ = app.update(Message::Feed(feed::FeedMsg::ThreadLoaded(
+            2,
+            "root".into(),
+            Ok(view.clone()),
+        )));
+        let _ = app.update(Message::Feed(feed::FeedMsg::ThreadLoaded(
+            1,
+            "other".into(),
+            Ok(view.clone()),
+        )));
+        let feed::View::Thread(th) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert!(th.notes.is_empty());
+        let _ = app.update(Message::Feed(feed::FeedMsg::ThreadLoaded(
+            1,
+            "root".into(),
+            Ok(view),
+        )));
+        let feed::View::Thread(th) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert_eq!(th.notes.len(), 2);
+        assert!(th.notes[1].1.mine, "npub11 is identity 1's npub");
+        assert!(!th.notes[0].1.mine);
+        // Esc goes back to the feed.
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(matches!(home(&app).feed.view, feed::View::Feed));
+
+        // A hex string never opens a profile (it could be a secret key).
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenProfile("ab".repeat(32))));
+        assert!(matches!(home(&app).feed.view, feed::View::Feed));
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenProfile("npub12".into())));
+        let feed::View::Profile(p) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert!(p.mine, "identity 2 is ours");
+    }
+
+    #[test]
+    fn counts_put_people_you_follow_first() {
+        assert_eq!(feed::counts("like", "likes", 0, 0), None);
+        assert_eq!(
+            feed::counts("like", "likes", 1, 1).unwrap(),
+            "1 like from people you follow"
+        );
+        assert_eq!(
+            feed::counts("reply", "replies", 2, 9).unwrap(),
+            "2 replies from people you follow, 9 in all (unverified)"
+        );
+    }
+
+    #[test]
+    fn thread_depth_follows_replies_and_is_capped() {
+        let mut list = vec![feed::note_view(ipc_note("root", "a", None), "me")];
+        let mut parent = "root".to_string();
+        for i in 0..10 {
+            let id = format!("n{i}");
+            list.push(feed::note_view(ipc_note(&id, "a", Some(&parent)), "me"));
+            parent = id;
+        }
+        list.push(feed::note_view(
+            ipc_note("orphan", "a", Some("missing")),
+            "me",
+        ));
+        let d: Vec<usize> = feed::depths("root", list).iter().map(|(d, _)| *d).collect();
+        assert_eq!(d[0], 0);
+        assert_eq!(&d[1..4], &[1, 2, 3]);
+        assert!(d.iter().all(|&x| x <= 6));
+        assert_eq!(
+            *d.last().unwrap(),
+            1,
+            "parent not in the thread: shown under the root"
+        );
+    }
+
     #[test]
     fn drafts_never_show_in_debug() {
         let m = Message::DraftChanged(dm::Draft("secret words".into()));
+        assert!(!format!("{m:?}").contains("secret"));
+        let a = iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new("secret words".into()),
+        ));
+        let m = Message::Feed(feed::FeedMsg::Edit(feed::Target::Note, feed::EditAction(a)));
         assert!(!format!("{m:?}").contains("secret"));
     }
 

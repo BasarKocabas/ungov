@@ -1,7 +1,7 @@
 //! Design tokens (dark theme). One bold element: the active identity's hue frames the window;
 //! everything else stays quiet.
 
-use iced::widget::{button, checkbox, container, text_input};
+use iced::widget::{button, checkbox, container, text_editor, text_input};
 use iced::{Background, Border, Color, Font, Theme, color, font};
 
 pub const GROUND: Color = color!(0x1c2026);
@@ -146,6 +146,24 @@ pub fn input(accent: Color) -> impl Fn(&Theme, text_input::Status) -> text_input
         placeholder: QUIET,
         value: TEXT,
         selection: Color { a: 0.35, ..accent },
+    }
+}
+
+/// Multi-line inputs: like `input`.
+pub fn editor(accent: Color) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        let focused = matches!(status, text_editor::Status::Focused { .. });
+        text_editor::Style {
+            background: Background::Color(RAISED),
+            border: Border {
+                color: if focused { accent } else { LINE },
+                width: if focused { 2.0 } else { 1.0 },
+                radius: RADIUS.into(),
+            },
+            placeholder: QUIET,
+            value: TEXT,
+            selection: Color { a: 0.35, ..accent },
+        }
     }
 }
 

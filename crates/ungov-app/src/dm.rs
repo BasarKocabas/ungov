@@ -44,7 +44,7 @@ pub struct Who {
 }
 
 impl Who {
-    fn from(a: Author) -> Self {
+    pub fn from(a: Author) -> Self {
         Who {
             name: a
                 .name
