@@ -1,14 +1,16 @@
 //! The one sanitiser for every string that came from outside the app: names, notes, DMs, relay
 //! text and errors (guide 12.1). iced draws text as text, so there is no markup to escape; this
 //! removes what could reorder, hide or overflow it.
-#![allow(
-    dead_code,
-    reason = "the screens that call it arrive in the next commit"
-)]
 
-/// Longest run of combining marks kept on one base character ("Zalgo" text stacks marks
-/// over neighbouring lines).
-const MAX_MARKS: usize = 3;
+use unicode_normalization::char::is_combining_mark;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Most code points kept in one grapheme cluster. Stacked marks ("Zalgo", Thai, Arabic)
+/// overflow into neighbouring lines; 10 keeps a family emoji (7) and a tag flag (8).
+const MAX_CLUSTER: usize = 10;
+/// Most combining marks stacked in a row: enough for Vietnamese, Thai, Devanagari and Tibetan;
+/// more rise into the line above and could cover a fingerprint.
+const MAX_MARKS: usize = 4;
 /// At most this many blank lines in a row.
 const MAX_BLANK: usize = 2;
 
@@ -54,48 +56,77 @@ pub fn line(s: &str, max_chars: usize) -> String {
 }
 
 fn clean(s: &str, one_line: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut marks = 0;
-    for c in s.chars() {
-        let c = match c {
-            '\t' => ' ',
-            '\n' | '\u{2028}' | '\u{2029}' => {
-                if one_line {
-                    ' '
-                } else {
-                    '\n'
-                }
-            }
-            c if hidden(c) => continue,
-            c => c,
-        };
-        if combining(c) {
-            marks += 1;
-            if marks > MAX_MARKS {
-                continue;
-            }
-        } else {
-            marks = 0;
+    let mut out: String = s
+        .chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            '\n' | '\u{2028}' | '\u{2029}' => Some(if one_line { ' ' } else { '\n' }),
+            c if hidden(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    // Cutting a cluster can join it with the next one, so cap until nothing changes.
+    loop {
+        let next = cap_clusters(&out);
+        if next == out {
+            return out;
         }
-        out.push(c);
+        out = next;
+    }
+}
+
+fn cap_clusters(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    // Counted across clusters too: the shaper stacks marks over a cluster break it skips.
+    let mut marks = 0;
+    for g in s.graphemes(true) {
+        // Tag characters only spell out a flag after U+1F3F4; anywhere else they hide text.
+        let flag = g.starts_with('\u{1F3F4}');
+        g.chars()
+            .filter(|&c| flag || !('\u{E0000}'..='\u{E007F}').contains(&c))
+            .filter(|&c| {
+                if is_combining_mark(c) {
+                    marks += 1;
+                    marks <= MAX_MARKS
+                } else {
+                    // Invisible characters between marks do not reset the count.
+                    if !default_ignorable(c) {
+                        marks = 0;
+                    }
+                    true
+                }
+            })
+            .take(MAX_CLUSTER)
+            .for_each(|c| out.push(c));
     }
     out
 }
 
-/// Characters that are never shown: controls (C0 except `\n`, DEL, C1), the bidi embedding,
-/// override and isolate controls and marks, and the BOM.
+/// Unicode's Default_Ignorable_Code_Point (DerivedCoreProperties 16.0): invisible, and skipped
+/// by the shaper when it attaches marks.
+fn default_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+        | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Characters that are never shown: controls (C0 except `\n`, DEL, C1), the bidi controls,
+/// the BOM, and invisible format characters that can hide or fake text (zero-width space, word
+/// joiner and friends, soft hyphen, interlinear annotation, Hangul fillers, musical format
+/// controls, unassigned ignorables). ZWJ and ZWNJ stay: emoji and several scripts need them.
 fn hidden(c: char) -> bool {
     matches!(c,
         '\0'..='\u{1F}' | '\u{7F}'..='\u{9F}'
         | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}')
-}
-
-/// The combining-mark blocks used for stacking.
-fn combining(c: char) -> bool {
-    matches!(c,
-        '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}'
-        | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+        | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}'
+        | '\u{00AD}' | '\u{180E}' | '\u{200B}' | '\u{2060}'..='\u{2064}'
+        | '\u{2065}'..='\u{206F}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{E0080}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}'
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
 
 /// At most `max` chars, the last one an ellipsis when cut.
@@ -179,27 +210,98 @@ mod tests {
         assert_eq!(line(s, 100), s);
     }
 
+    fn max_cluster(s: &str) -> usize {
+        s.graphemes(true)
+            .map(|g| g.chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn max_marks(s: &str) -> usize {
+        let (mut run, mut max) = (0, 0);
+        for c in s.chars() {
+            if is_combining_mark(c) {
+                run += 1;
+                max = max.max(run);
+            } else if !default_ignorable(c) {
+                run = 0;
+            }
+        }
+        max
+    }
+
     #[test]
-    fn combining_marks_are_capped() {
+    fn stacked_marks_are_capped_in_every_script() {
         let zalgo = format!("a{}b", "\u{0301}".repeat(50));
         assert_eq!(
             line(&zalgo, 100),
             format!("a{}b", "\u{0301}".repeat(MAX_MARKS))
         );
         assert_eq!(line("e\u{0301}", 10), "e\u{0301}");
+        // Real text with stacked marks is kept: Vietnamese ệ, a Tibetan stack, Devanagari.
+        for real in [
+            "Vi\u{0065}\u{0323}\u{0302}t",
+            "\u{0F66}\u{0F92}\u{0FB2}\u{0F7C}\u{0F7E}",
+            "क़ीं",
+        ] {
+            assert_eq!(line(real, 100), real);
+        }
+        // Separators between the marks do not reset the cap.
+        for sep in [
+            "\u{200D}",
+            "\u{200B}",
+            "\u{FE0F}",
+            "\u{2060}",
+            "\u{2065}",
+            "\u{1D173}",
+            "\u{FFF0}",
+            "\u{E0080}",
+            "\u{E0FFF}",
+            "\u{1BCA0}",
+        ] {
+            let s = format!("a{}", format!("\u{0301}\u{0301}\u{0301}{sep}").repeat(1000));
+            let b = block(&s, 100_000, 10);
+            assert!(max_cluster(&b) <= MAX_CLUSTER, "{sep:?}");
+            assert!(max_marks(&b) <= MAX_MARKS, "{sep:?}");
+        }
+        // Thai, Arabic, Hebrew and Cyrillic enclosing marks.
+        for m in ["\u{0E31}", "\u{064B}", "\u{0591}", "\u{0489}"] {
+            let s = format!("x{}", m.repeat(500));
+            let l = line(&s, 1000);
+            assert!(
+                max_cluster(&l) <= MAX_CLUSTER && max_marks(&l) <= MAX_MARKS,
+                "{m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invisible_text_is_removed() {
+        assert_eq!(line("alice\u{200B}", 100), "alice");
+        assert_eq!(line("\u{3164}\u{115F}\u{00AD}", 100), "");
+        // ASCII smuggled in tag characters is dropped; a tag-sequence flag is kept.
+        assert_eq!(line("hi\u{E0069}\u{E0067}\u{E006E}", 100), "hi");
+        let scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+        assert_eq!(line(scotland, 100), scotland);
     }
 
     proptest! {
         #[test]
-        fn bounds_hold_and_it_is_idempotent(s in "\\PC*|[\\x00-\\x{2070}\n]{0,400}", chars in 0usize..300, lines in 1usize..20) {
+        fn bounds_hold_and_it_is_idempotent(
+            s in "\\PC*|[\\x00-\\x{2070}\n]{0,400}|[a\n\\x{0300}-\\x{036F}\\x{200B}-\\x{200D}\\x{2065}\\x{1D173}-\\x{1D17A}\\x{FFF0}\\x{E0080}\\x{0E31}\\x{0E34}-\\x{0E3A}\\x{FE0F}\\x{E0020}-\\x{E007F}\\x{1F3F4}\\x{1F469}]{0,300}",
+            chars in 0usize..300,
+            lines in 1usize..20,
+        ) {
             let b = block(&s, chars, lines);
             prop_assert!(shown_ok(&b));
+            prop_assert!(max_cluster(&b) <= MAX_CLUSTER && max_marks(&b) <= MAX_MARKS);
             prop_assert!(b.chars().count() <= chars);
             prop_assert!(b.split('\n').count() <= lines);
             prop_assert_eq!(block(&b, chars, lines), b.clone());
 
             let l = line(&s, chars);
             prop_assert!(shown_ok(&l) && !l.contains('\n'));
+            prop_assert!(max_cluster(&l) <= MAX_CLUSTER && max_marks(&l) <= MAX_MARKS);
             prop_assert!(l.chars().count() <= chars);
             prop_assert_eq!(line(&l, chars), l.clone());
         }

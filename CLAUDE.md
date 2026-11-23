@@ -51,7 +51,8 @@ the relay's kind-1059 policy, NIP-49 import). Phase 5 (desktop UI, iced) is in p
 - iced 0.14 (replaced GPUI, which always links an HTTP client): `default-features = false`, Wayland
   only, `thread-pool` executor (no `time::every` there: poll by chaining a `Task` that sleeps).
   `iced::run(update, view)`; views return `Element<'_, Message>`.
-  Fonts: only the bundled ones (`ungov-app/src/fonts.rs`, RUSTSEC-2026-0192 ignore; re-check it at
+  Fonts: Atkinson bundled, system fonts for fallback; `fonts::install` drops system faces with our
+  names (`ungov-app/src/fonts.rs`, RUSTSEC-2026-0192 ignore; re-check it at
   each `/phase-start` together with the rusqlite hold).
 - tokio-tungstenite 0.30 with only `handshake`: server side uses
   `WebSocketStream::from_partially_read`; client side wraps a transport stream with

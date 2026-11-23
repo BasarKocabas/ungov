@@ -7,6 +7,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ungov-ipc.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+# Grapheme clusters for the sanitiser's cluster cap; already in the tree through iced.
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
 # Wayland only (KDE Plasma). No x11, theme detection, image, svg or a timer runtime (smol/tokio).
 # `advanced` only for the font self-test (reads the font database).
 iced = { workspace = true, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "advanced-shaping", "advanced"] }

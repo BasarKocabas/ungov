@@ -324,6 +324,8 @@ pub struct IdentityInfo {
     pub id: i64,
     pub label: Option<String>,
     pub npub: String,
+    /// The same short fingerprint as `Author.fingerprint`.
+    pub fingerprint: String,
 }
 
 /// `relay.list`.
@@ -607,7 +609,8 @@ mod tests {
             json!(IdentityInfo {
                 id: 1,
                 label: Some("a".into()),
-                npub: "npub1".into()
+                npub: "npub1".into(),
+                fingerprint: "abcd 0123".into()
             }),
             json!(RelayInfo {
                 url: "ws://x.onion".into(),

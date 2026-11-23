@@ -7435,7 +7435,13 @@ version = "0.0.0"
 dependencies = [
  "iced",
  "proptest",
+ "secrecy",
+ "serde",
  "tempfile",
+ "ungov-ipc",
+ "unicode-normalization",
+ "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]

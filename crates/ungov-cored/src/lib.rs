@@ -740,6 +740,7 @@ fn info(i: ungov_core::Identity) -> IdentityInfo {
         id: i.id,
         label: i.label,
         npub: i.pubkey.to_bech32().unwrap_or_default(),
+        fingerprint: ungov_core::social::fingerprint(&i.pubkey),
     }
 }
 

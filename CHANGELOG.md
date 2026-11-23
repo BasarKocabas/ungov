@@ -54,8 +54,9 @@
 
 - Phase start: dependency pins re-checked; all already newest (rusqlite still held at 0.40.2 for Arti 0.48).
 - UI toolkit switched from GPUI to iced 0.14.0 (owner decision): GPUI 0.2.2 always links an HTTP client. `ungov-app` builds for Wayland only; the dependency-boundary check now also bans HTTP-client forks, TLS and SOCKS crates.
-- `ungov-app` parses only its bundled fonts (Atkinson Hyperlegible Next and Mono, OFL); a font self-test proves no system font file is read.
-- Text sanitiser (`ungov-app/src/text.rs`) for every outside string: drops controls, bidi overrides and isolates, the BOM and combining-mark floods; caps length and lines; never interprets markup. Table tests and a property test (bounds, idempotence).
+- `ungov-app` bundles Atkinson Hyperlegible Next and Mono (OFL) as its fonts; other scripts and emoji fall back to system fonts, and system fonts named like ours are dropped so keys and fingerprints are always drawn by the bundled ones (font self-test).
+- Text sanitiser (`ungov-app/src/text.rs`) for every outside string: drops controls, bidi overrides and isolates, the BOM and invisible format characters (zero-width space, tag characters outside flags, Hangul fillers); caps every grapheme cluster at 10 code points and stacked combining marks at 4; caps length and lines; never interprets markup. Table tests and a property test (bounds, idempotence).
+- First screens: no daemon, no vault, Unlock (masked, buffer wiped) and Home (identity rail, the active identity's hue down the window edge, Tor state, one read-only page of the feed). Design tokens in `theme.rs` (contrast checked by a test), identicons from the full key. `identity.list` now returns each identity's fingerprint.
 
 ### Phase 3 — Client daemon and social basics
 
