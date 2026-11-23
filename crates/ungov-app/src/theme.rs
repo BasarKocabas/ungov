@@ -44,6 +44,8 @@ pub const S4: f32 = 24.0;
 pub const BAND: f32 = 4.0;
 pub const RAIL: f32 = 220.0;
 pub const COLUMN: f32 = 640.0;
+/// The conversation list beside a chat.
+pub const LIST: f32 = 280.0;
 pub const RADIUS: f32 = 6.0;
 /// Widest a name is drawn; the rest is clipped (the fingerprint beside it identifies).
 pub const NAME_WIDTH: f32 = 180.0;

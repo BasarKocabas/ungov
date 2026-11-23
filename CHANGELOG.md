@@ -59,6 +59,7 @@
 - First screens: no daemon, no vault, Unlock (masked, buffer wiped) and Home (identity rail, the active identity's hue down the window edge, Tor state, one read-only page of the feed). Design tokens in `theme.rs` (contrast checked by a test), identicons from the full key. `identity.list` now returns each identity's fingerprint.
 - Navigation shell (task 2): an identity switcher at the top of the rail; tabs Home, Messages, Discover, Relays and Settings (all but Home say which CLI command does the job until their screens land); "Acting as" the active identity on every tab; Lock (`vault.lock`); shortcuts Ctrl+1…5, Ctrl+L and Esc. Emoji draw (monochrome) instead of blank: colour emoji fonts in a format the renderer can't draw (COLR v1 only, as Fedora's Noto Color Emoji) are dropped at startup. The No-daemon screen shows the socket path on its own line.
 - DM conversation list and delivery state (task 3, part A): `dm.conversations` (and `ungov-cli dm list`); each sent message carries how many of the peer's inbox relays have it queued, sent or refused.
+- Messages tab (task 3, part B): conversation list, open by npub or nprofile, chat view with "queued / sent to n of m relays" on our messages, the no-forward-secrecy notice, sending on its own daemon connection; a failed send keeps the text.
 
 ### Phase 3 — Client daemon and social basics
 

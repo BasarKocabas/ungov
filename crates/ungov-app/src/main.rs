@@ -1,6 +1,7 @@
 //! Desktop UI (phase 5): an IPC client of `ungov-cored`. Holds no keys, opens no network
 //! connections (INV-2). Fonts: see `fonts.rs`.
 
+mod dm;
 mod fonts;
 mod identicon;
 mod text;
@@ -19,8 +20,9 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
 use ungov_ipc::{
-    Client, ClientError, FeedPage, IdentityInfo, Network, NoParams, Page, PassParams, Passphrase,
-    Status, VaultState, code,
+    Client, ClientError, Conversation, Conversations, DmRef, DmSend, FeedPage, IdentityInfo,
+    IdentityRef, Network, NoParams, Page, PassParams, Passphrase, Published, Status, VaultState,
+    code,
 };
 use zeroize::Zeroizing;
 
@@ -65,7 +67,7 @@ enum Screen {
         error: Option<String>,
         busy: bool,
     },
-    Home(Home),
+    Home(Box<Home>),
 }
 
 struct Home {
@@ -74,6 +76,9 @@ struct Home {
     feed: Feed,
     tab: Tab,
     switcher_open: bool,
+    /// Belongs to the active identity: reset on every switch, so a draft or an open
+    /// conversation never carries over to another identity.
+    messages: dm::Messages,
 }
 
 /// The rail's tabs (guide 12.2). Communities joins in phase 7.
@@ -144,6 +149,14 @@ enum Message {
     CloseSwitcher,
     Lock,
     Locked(Result<(), Fail>),
+    Conversations(i64, Result<Conversations, Fail>),
+    PeerInput(String),
+    /// Open a conversation by npub or nprofile.
+    Open(String),
+    ChatLoaded(i64, String, Result<Conversation, Fail>),
+    DraftChanged(dm::Draft),
+    Send,
+    Sent(i64, String, dm::Draft, Result<Published, Fail>),
 }
 
 /// Passphrase text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -301,6 +314,72 @@ impl App {
         })
     }
 
+    /// Home, if `identity` is still the active one; replies for another identity are dropped.
+    fn home_for(&mut self, identity: i64) -> Option<(&mut Home, i64)> {
+        match &mut self.screen {
+            Screen::Home(home)
+                if home.identities.get(home.active).map(|i| i.id) == Some(identity) =>
+            {
+                Some((home, identity))
+            }
+            _ => None,
+        }
+    }
+
+    /// On the Messages tab: reload the conversation list and the open conversation. Cheap
+    /// local queries; one of each at a time.
+    fn refresh_messages(&mut self) -> Task<Message> {
+        let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+            return Task::none();
+        };
+        if home.tab != Tab::Messages {
+            return Task::none();
+        }
+        let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
+            return Task::none();
+        };
+        let m = &mut home.messages;
+        let mut tasks = Vec::new();
+        if !m.list_loading {
+            m.list_loading = true;
+            tasks.push(Task::perform(
+                call(conn, "dm.conversations", IdentityRef { identity }),
+                move |r| Message::Conversations(identity, r),
+            ));
+        }
+        if let Some(chat) = m.chat.as_mut().filter(|c| !c.loading) {
+            chat.loading = true;
+            let contact = chat.contact.clone();
+            let params = DmRef {
+                identity,
+                peer: contact.clone(),
+            };
+            tasks.push(Task::perform(call(conn, "dm.list", params), move |r| {
+                Message::ChatLoaded(identity, contact.clone(), r)
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    fn load_chat(&mut self, contact: String) -> Task<Message> {
+        let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+            return Task::none();
+        };
+        let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
+            return Task::none();
+        };
+        if let Some(chat) = home.messages.chat.as_mut().filter(|c| c.contact == contact) {
+            chat.loading = true;
+        }
+        let params = DmRef {
+            identity,
+            peer: contact.clone(),
+        };
+        Task::perform(call(conn, "dm.list", params), move |r| {
+            Message::ChatLoaded(identity, contact.clone(), r)
+        })
+    }
+
     fn lost(&mut self, why: String) -> Task<Message> {
         self.conn = None;
         self.status = None;
@@ -327,7 +406,11 @@ impl App {
                     Ok(status) => {
                         let vault = status.vault;
                         self.status = Some(status);
-                        Task::batch([self.follow_vault(vault), self.poll()])
+                        Task::batch([
+                            self.follow_vault(vault),
+                            self.poll(),
+                            self.refresh_messages(),
+                        ])
                     }
                     Err(Fail::Gone(e)) => self.lost(e),
                     Err(_) => self.poll(),
@@ -385,26 +468,36 @@ impl App {
                     })
                     .collect();
                 // A late or repeated list never switches away from the identity the user chose.
-                let (chosen, tab, switcher_open) = match &self.screen {
+                let (chosen, tab, switcher_open, messages) = match &mut self.screen {
                     Screen::Home(h) => (
                         h.identities.get(h.active).map(|i| i.id),
                         h.tab,
                         h.switcher_open,
+                        std::mem::take(&mut h.messages),
                     ),
-                    _ => (None, Tab::Home, false),
+                    _ => (None, Tab::Home, false, dm::Messages::default()),
                 };
                 let active = chosen
                     .and_then(|c| identities.iter().position(|i| i.id == c))
                     .unwrap_or(0);
                 let id = identities.get(active).map(|i| i.id);
-                self.screen = Screen::Home(Home {
+                // The chosen identity is kept, so its conversation and draft are too; a vanished
+                // one takes them with it.
+                let messages = if id == chosen {
+                    messages
+                } else {
+                    dm::Messages::default()
+                };
+                self.screen = Screen::Home(Box::new(Home {
                     identities,
                     active,
                     feed: Feed::Loading,
                     tab,
                     switcher_open,
-                });
-                id.map_or(Task::none(), |id| self.load_feed(id))
+                    messages,
+                }));
+                let feed = id.map_or(Task::none(), |id| self.load_feed(id));
+                Task::batch([feed, self.refresh_messages()])
             }
             Message::Identities(_, Err(Fail::Gone(e))) => self.lost(e),
             Message::Identities(_, Err(Fail::Locked)) => self.follow_vault(VaultState::Locked),
@@ -413,20 +506,26 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
+                // A send in flight keeps its identity and conversation, so a failure can put
+                // the text back where it was written.
+                if home.messages.sending() {
+                    return Task::none();
+                }
                 let Some(id) = home.identities.get(i).map(|x| x.id) else {
                     return Task::none();
                 };
                 home.active = i;
                 home.feed = Feed::Loading;
                 home.switcher_open = false;
-                self.load_feed(id)
+                home.messages = dm::Messages::default();
+                Task::batch([self.load_feed(id), self.refresh_messages()])
             }
             Message::Tab(tab) => {
                 if let Screen::Home(home) = &mut self.screen {
                     home.tab = tab;
                     home.switcher_open = false;
                 }
-                Task::none()
+                self.refresh_messages()
             }
             Message::ToggleSwitcher => {
                 if let Screen::Home(home) = &mut self.screen {
@@ -445,6 +544,148 @@ impl App {
                     return Task::none();
                 };
                 Task::perform(call(conn, "vault.lock", NoParams {}), Message::Locked)
+            }
+            Message::Conversations(identity, r) => {
+                let Some((home, _)) = self.home_for(identity) else {
+                    return Task::none();
+                };
+                let m = &mut home.messages;
+                m.list_loading = false;
+                match r {
+                    Ok(c) => (m.list, m.more) = dm::list(c),
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) => m.error = Some(e.to_string()),
+                }
+                Task::none()
+            }
+            Message::PeerInput(s) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.messages.peer_input = s;
+                    home.messages.error = None;
+                }
+                Task::none()
+            }
+            Message::Open(contact) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                if contact.is_empty() || home.messages.sending() {
+                    return Task::none();
+                }
+                // The open conversation again: refresh it, keeping its draft.
+                if let Some(open) = home
+                    .messages
+                    .chat
+                    .as_ref()
+                    .filter(|c| c.contact == contact || c.peer.npub == contact)
+                {
+                    let open = open.contact.clone();
+                    return self.load_chat(open);
+                }
+                home.messages.opening = Some(contact.clone());
+                home.messages.error = None;
+                self.load_chat(contact)
+            }
+            Message::ChatLoaded(identity, contact, r) => {
+                let Some((home, _)) = self.home_for(identity) else {
+                    return Task::none();
+                };
+                let m = &mut home.messages;
+                let is_open = m.chat.as_ref().is_some_and(|c| c.contact == contact);
+                let is_opening = m.opening.as_deref() == Some(contact.as_str());
+                match r {
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Ok(c) if is_opening => {
+                        m.opening = None;
+                        if m.peer_input.trim() == contact {
+                            m.peer_input.clear();
+                        }
+                        m.chat = Some(dm::chat(contact, c));
+                        return operation::focus(dm::DRAFT_ID);
+                    }
+                    Ok(c) if is_open => {
+                        if let Some(chat) = &mut m.chat {
+                            dm::refresh(chat, c);
+                        }
+                    }
+                    Err(e) if is_opening => {
+                        m.opening = None;
+                        m.error = Some(e.to_string());
+                    }
+                    Err(_) if is_open => {
+                        if let Some(chat) = &mut m.chat {
+                            chat.loading = false;
+                        }
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::DraftChanged(d) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(chat) = &mut home.messages.chat
+                {
+                    chat.draft = d;
+                    chat.error = None;
+                }
+                Task::none()
+            }
+            Message::Send => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
+                    return Task::none();
+                };
+                let Some(chat) = &mut home.messages.chat else {
+                    return Task::none();
+                };
+                if chat.sending.is_some() || chat.draft.0.trim().is_empty() {
+                    return Task::none();
+                }
+                let text = std::mem::take(&mut chat.draft);
+                chat.sending = Some(text.clone());
+                chat.error = None;
+                let contact = chat.contact.clone();
+                let params = DmSend {
+                    identity,
+                    peer: contact.clone(),
+                    text: text.0.clone(),
+                };
+                // Finding the inbox over Tor and the proof of work can take tens of seconds: a
+                // connection of its own keeps polling and other calls from waiting behind it.
+                let socket = self.socket.clone();
+                Task::perform(
+                    async move {
+                        let mut c =
+                            Client::connect(&socket).map_err(|e| Fail::Gone(e.to_string()))?;
+                        c.call("dm.send", &params).map_err(Fail::from)
+                    },
+                    move |r| Message::Sent(identity, contact.clone(), text.clone(), r),
+                )
+            }
+            Message::Sent(identity, contact, text, r) => {
+                // A reply for another identity or conversation is dropped; the message was still
+                // sent, as the identity that sent it.
+                let Some((home, _)) = self.home_for(identity) else {
+                    return Task::none();
+                };
+                let Some(chat) = home.messages.chat.as_mut().filter(|c| c.contact == contact)
+                else {
+                    return Task::none();
+                };
+                chat.sending = None;
+                match r {
+                    Ok(_) => self.load_chat(contact),
+                    Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
+                    Err(e) => {
+                        dm::restore(chat, text);
+                        chat.error = Some(e.to_string());
+                        Task::none()
+                    }
+                }
             }
             // Leaving Home drops its identities and notes.
             Message::Locked(Ok(())) => self.follow_vault(VaultState::Locked),
@@ -635,7 +876,7 @@ fn rail(home: &Home) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .padding(t::S2)
                     .style(t::rail_item(is_active, t::hue(i)))
-                    .on_press(Message::Select(i)),
+                    .on_press_maybe((!home.messages.sending()).then_some(Message::Select(i))),
             );
         }
     } else {
@@ -710,10 +951,10 @@ fn body(home: &Home) -> Element<'_, Message> {
         (Tab::Home, Feed::Loaded(notes)) => Column::with_children(notes.iter().map(note))
             .spacing(t::S4)
             .into(),
-        (Tab::Messages, _) => hint(
-            "Direct messages to and from this identity will be listed here. \
-             Until then, use ungov-cli dm show and ungov-cli dm send.",
-        ),
+        (Tab::Messages, _) => match home.identities.get(home.active) {
+            Some(me) => return dm::view(&home.messages, me, t::hue(home.active)),
+            None => hint("Create an identity first: ungov-cli identity create."),
+        },
         (Tab::Discover, _) => hint(
             "Browse the recent notes on one relay, from people you don't follow yet. \
              Until then, use ungov-cli feed --relay.",
@@ -978,6 +1219,144 @@ mod tests {
         // An identity list asked for before the lock does not bring Home back.
         let _ = app.update(Message::Identities(0, Ok(vec![info(1)])));
         assert!(matches!(app.screen, Screen::Unlock { .. }));
+    }
+
+    fn home_mut(app: &mut App) -> &mut Home {
+        match &mut app.screen {
+            Screen::Home(h) => h,
+            _ => panic!("not on Home"),
+        }
+    }
+
+    /// Opens a conversation with `contact` holding `draft`, as identity 1.
+    fn with_chat(contact: &str, draft: &str) -> App {
+        let mut app = app_on_home();
+        let conv = Conversation {
+            peer: ungov_ipc::Author {
+                npub: "npub1bob".into(),
+                name: Some("bob".into()),
+                fingerprint: "1a2b 3c4d".into(),
+            },
+            messages: vec![],
+            more: false,
+        };
+        let mut chat = dm::chat(contact.into(), conv);
+        chat.draft = dm::Draft(draft.into());
+        home_mut(&mut app).messages.chat = Some(chat);
+        app
+    }
+
+    fn chat(app: &App) -> Option<&dm::Chat> {
+        home(app).messages.chat.as_ref()
+    }
+
+    #[test]
+    fn switching_identity_closes_the_conversation_and_its_draft() {
+        let mut app = with_chat("npub1bob", "half written");
+        // A late identity list keeps them: the chosen identity did not change.
+        let _ = app.update(Message::Identities(0, Ok(vec![info(1), info(2)])));
+        assert_eq!(chat(&app).unwrap().draft.0, "half written");
+        let _ = app.update(Message::Select(1));
+        assert!(chat(&app).is_none());
+    }
+
+    #[test]
+    fn send_replies_land_only_where_they_were_sent() {
+        let mut app = with_chat("npub1bob", "");
+        home_mut(&mut app).messages.chat.as_mut().unwrap().sending = Some(dm::Draft("hi".into()));
+        let failed = || Err(Fail::Other("this contact has no inbox relays".into()));
+        // Another identity's, or another conversation's, reply is dropped.
+        let _ = app.update(Message::Sent(
+            2,
+            "npub1bob".into(),
+            dm::Draft("x".into()),
+            failed(),
+        ));
+        let _ = app.update(Message::Sent(
+            1,
+            "npub1eve".into(),
+            dm::Draft("x".into()),
+            failed(),
+        ));
+        assert!(chat(&app).unwrap().sending.is_some());
+        assert_eq!(chat(&app).unwrap().draft.0, "");
+
+        // A failure puts the text back in front of what was typed since, with the reason.
+        home_mut(&mut app).messages.chat.as_mut().unwrap().draft = dm::Draft("more".into());
+        let _ = app.update(Message::Sent(
+            1,
+            "npub1bob".into(),
+            dm::Draft("hi".into()),
+            failed(),
+        ));
+        let c = chat(&app).unwrap();
+        assert!(c.sending.is_none());
+        assert_eq!(c.draft.0, "hi more");
+        assert!(c.error.as_deref().unwrap().contains("no inbox"));
+    }
+
+    #[test]
+    fn delivery_lines() {
+        let d = |queued, sent, failed| {
+            dm::delivery(Some(ungov_ipc::Delivery {
+                queued,
+                sent,
+                failed,
+            }))
+            .0
+        };
+        assert_eq!(d(2, 0, 0), "Queued");
+        assert_eq!(d(1, 1, 1), "Sent to 1 of 3 relays");
+        assert_eq!(d(0, 1, 0), "Sent to 1 of 1 relay");
+        assert_eq!(d(0, 0, 2), "Not delivered: every relay refused it");
+        assert_eq!(dm::delivery(None).0, "Delivery unknown");
+    }
+
+    #[test]
+    fn a_send_in_flight_holds_its_identity_and_conversation() {
+        let mut app = with_chat("nprofile1bob", "");
+        let _ = app.update(Message::DraftChanged(dm::Draft("hi".into())));
+        let _ = app.update(Message::Send);
+        assert!(chat(&app).unwrap().sending.is_some());
+        let _ = app.update(Message::Select(1));
+        let _ = app.update(Message::Open("npub1eve".into()));
+        assert_eq!(home(&app).active, 0);
+        assert!(home(&app).messages.opening.is_none());
+        // A failure still finds its conversation and puts the text back.
+        let _ = app.update(Message::Sent(
+            1,
+            "nprofile1bob".into(),
+            dm::Draft("hi".into()),
+            Err(Fail::Other("no inbox".into())),
+        ));
+        assert_eq!(chat(&app).unwrap().draft.0, "hi");
+    }
+
+    #[test]
+    fn reopening_the_open_conversation_keeps_its_draft() {
+        let mut app = with_chat("nprofile1bob", "half");
+        // The list offers the npub of the conversation opened by nprofile.
+        let _ = app.update(Message::Open("npub1bob".into()));
+        assert!(home(&app).messages.opening.is_none());
+        assert_eq!(chat(&app).unwrap().draft.0, "half");
+    }
+
+    #[test]
+    fn only_public_key_forms_open_a_conversation() {
+        assert_eq!(dm::contact(" npub1abc "), Some("npub1abc".into()));
+        assert_eq!(dm::contact("nprofile1abc"), Some("nprofile1abc".into()));
+        assert_eq!(
+            dm::contact(&"ab".repeat(32)),
+            None,
+            "hex could be a secret key"
+        );
+        assert_eq!(dm::contact("nsec1abc"), None);
+    }
+
+    #[test]
+    fn drafts_never_show_in_debug() {
+        let m = Message::DraftChanged(dm::Draft("secret words".into()));
+        assert!(!format!("{m:?}").contains("secret"));
     }
 
     #[test]
