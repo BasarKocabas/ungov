@@ -55,6 +55,7 @@
 - Phase start: dependency pins re-checked; all already newest (rusqlite still held at 0.40.2 for Arti 0.48).
 - UI toolkit switched from GPUI to iced 0.14.0 (owner decision): GPUI 0.2.2 always links an HTTP client. `ungov-app` builds for Wayland only; the dependency-boundary check now also bans HTTP-client forks, TLS and SOCKS crates.
 - `ungov-app` parses only its bundled fonts (Atkinson Hyperlegible Next and Mono, OFL); a font self-test proves no system font file is read.
+- Text sanitiser (`ungov-app/src/text.rs`) for every outside string: drops controls, bidi overrides and isolates, the BOM and combining-mark floods; caps length and lines; never interprets markup. Table tests and a property test (bounds, idempotence).
 
 ### Phase 3 — Client daemon and social basics
 

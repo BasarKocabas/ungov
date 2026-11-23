@@ -2,6 +2,7 @@
 //! connections (INV-2), and parses only its bundled fonts.
 
 mod fonts;
+mod text;
 
 use std::process::ExitCode;
 

@@ -7434,6 +7434,7 @@ name = "ungov-app"
 version = "0.0.0"
 dependencies = [
  "iced",
+ "proptest",
  "tempfile",
 ]
 
