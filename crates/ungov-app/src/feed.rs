@@ -772,9 +772,11 @@ pub const REPLY_ID: &str = "reply";
 
 pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
     let Some(me) = home.identities.get(home.active) else {
-        return label("Create an identity first: ungov-cli identity create.")
-            .color(t::QUIET)
-            .into();
+        return label(
+            "Create an identity first: open the identity switcher, then Manage identities.",
+        )
+        .color(t::QUIET)
+        .into();
     };
     let f = &home.feed;
     let content: Element<'_, Message> = match &f.view {

@@ -14,7 +14,7 @@ pub const QUEUED: Color = color!(0xd9a441);
 pub const SENT: Color = color!(0x57b887);
 pub const FAILED: Color = color!(0xeb7178);
 
-/// Identity hues, assigned by position in the identity list so the first eight never repeat.
+/// Identity hues; see [`hues`].
 pub const HUES: [Color; 8] = [
     color!(0x6ea8fe), // blue
     color!(0xe2be4f), // gold
@@ -26,8 +26,23 @@ pub const HUES: [Color; 8] = [
     color!(0x5cc4ee), // sky
 ];
 
-pub fn hue(position: usize) -> Color {
-    HUES[position % HUES.len()]
+/// One hue per identity, `ids` ascending. Each takes the hue its id points at, or the next one
+/// not yet taken, so deleting an identity never recolours the others unless two clashed. Eight
+/// identities never share one; a ninth must.
+pub fn hues(ids: &[i64]) -> Vec<Color> {
+    let n = HUES.len();
+    let mut taken = [false; HUES.len()];
+    ids.iter()
+        .map(|&id| {
+            let want = (id - 1).rem_euclid(n as i64) as usize;
+            let i = (0..n)
+                .map(|k| (want + k) % n)
+                .find(|&i| !taken[i])
+                .unwrap_or(want);
+            taken[i] = true;
+            HUES[i]
+        })
+        .collect()
 }
 
 // Type scale (px) and line height.
@@ -216,6 +231,21 @@ mod tests {
     fn contrast(a: Color, b: Color) -> f32 {
         let (x, y) = (luminance(a), luminance(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn hues_stay_with_their_identity() {
+        assert_eq!(hues(&[1, 2, 3]), [HUES[0], HUES[1], HUES[2]]);
+        // Deleting identity 1 leaves 2 and 3 as they were.
+        assert_eq!(hues(&[2, 3]), [HUES[1], HUES[2]]);
+        // 9 points at 1's hue: free once 1 is gone, the next free one while 1 is there.
+        assert_eq!(hues(&[2, 9]), [HUES[1], HUES[0]]);
+        assert_eq!(hues(&[1, 2, 9]), [HUES[0], HUES[1], HUES[2]]);
+        // Eight identities with gaps never share a hue.
+        let eight = hues(&[3, 4, 11, 12, 19, 20, 27, 28]);
+        for (i, a) in eight.iter().enumerate() {
+            assert!(!eight[i + 1..].contains(a), "{eight:?}");
+        }
     }
 
     #[test]

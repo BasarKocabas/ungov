@@ -4,6 +4,7 @@
 mod dm;
 mod feed;
 mod fonts;
+mod ident;
 mod identicon;
 mod relays;
 mod text;
@@ -85,6 +86,18 @@ struct Home {
     /// conversation never carries over to another identity.
     messages: dm::Messages,
     relays: relays::Relays,
+    manage: ident::Manage,
+    /// Where Esc returns to from Identities.
+    back: Tab,
+}
+
+impl Home {
+    /// The active identity's hue: the window frame and every control acting as it.
+    fn accent(&self) -> Color {
+        self.identities
+            .get(self.active)
+            .map_or(t::HUES[0], |i| i.hue)
+    }
 }
 
 /// The rail's tabs (guide 12.2). Communities joins in phase 7.
@@ -95,6 +108,8 @@ enum Tab {
     Discover,
     Relays,
     Settings,
+    /// Opened from the identity switcher; no rail row and no Ctrl+number.
+    Identities,
 }
 
 impl Tab {
@@ -113,6 +128,7 @@ impl Tab {
             Tab::Discover => "Discover",
             Tab::Relays => "Relays",
             Tab::Settings => "Settings",
+            Tab::Identities => "Identities",
         }
     }
 }
@@ -123,6 +139,7 @@ struct Ident {
     label: String,
     fingerprint: String,
     npub: String,
+    hue: Color,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +177,17 @@ enum Message {
     RemoveRelay(String),
     /// An add, change or removal finished; `Some(url)`: an add of what the field held.
     RelaySaved(i64, Option<String>, Result<(), Fail>),
+    IdentityName(String),
+    CreateIdentity,
+    Created(u64, Result<IdentityInfo, Fail>),
+    /// Open an export or delete panel for an identity (`None`: close it).
+    IdentityPanel(Option<(i64, ident::Kind)>),
+    IdentityPass(Typed),
+    /// Export or delete, whichever panel is open.
+    IdentityGo,
+    Exported(u64, i64, Result<ungov_ipc::Exported, Fail>),
+    Deleted(u64, i64, Result<(), Fail>),
+    CopyKey,
 }
 
 /// Passphrase text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -544,39 +572,39 @@ impl App {
             }
             Message::Identities(epoch, _) if epoch != self.epoch => Task::none(),
             Message::Identities(_, Ok(list)) => {
-                let identities: Vec<Ident> = list
-                    .into_iter()
-                    .map(|i| Ident {
-                        id: i.id,
-                        label: i
-                            .label
-                            .map(|l| text::line(&l, NAME_CHARS))
-                            .filter(|l| !l.is_empty())
-                            .unwrap_or_else(|| format!("Identity {}", i.id)),
-                        fingerprint: text::line(&i.fingerprint, 16),
-                        npub: i.npub,
-                    })
-                    .collect();
+                let identities = ident::idents(list);
                 // A late or repeated list never switches away from the identity the user chose.
-                let (chosen, tab, switcher_open, messages, relay_tab, feed_state) =
+                let (chosen, tab, back, switcher_open, messages, relay_tab, feed_state, mut manage) =
                     match &mut self.screen {
                         Screen::Home(h) => (
                             h.identities.get(h.active).map(|i| i.id),
                             h.tab,
+                            h.back,
                             h.switcher_open,
                             std::mem::take(&mut h.messages),
                             std::mem::take(&mut h.relays),
                             std::mem::take(&mut h.feed),
+                            std::mem::take(&mut h.manage),
                         ),
                         _ => (
                             None,
+                            Tab::Home,
                             Tab::Home,
                             false,
                             dm::Messages::default(),
                             relays::Relays::default(),
                             feed::Feed::default(),
+                            ident::Manage::default(),
                         ),
                     };
+                // A panel (and an exported key in it) goes with its identity.
+                if manage
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| !identities.iter().any(|i| i.id == p.id))
+                {
+                    manage.panel = None;
+                }
                 let active = chosen
                     .and_then(|c| identities.iter().position(|i| i.id == c))
                     .unwrap_or(0);
@@ -598,6 +626,8 @@ impl App {
                     switcher_open,
                     messages,
                     relays: relay_tab,
+                    manage,
+                    back,
                 }));
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
@@ -625,6 +655,13 @@ impl App {
             }
             Message::Tab(tab) => {
                 if let Screen::Home(home) = &mut self.screen {
+                    if tab == Tab::Identities && home.tab != Tab::Identities {
+                        home.back = home.tab;
+                    }
+                    if tab != Tab::Identities {
+                        // Leaving the screen drops an open panel and any key shown in it.
+                        home.manage.panel = None;
+                    }
                     home.tab = tab;
                     home.switcher_open = false;
                 }
@@ -641,6 +678,11 @@ impl App {
                 if let Screen::Home(home) = &mut self.screen {
                     if home.switcher_open {
                         home.switcher_open = false;
+                    } else if home.tab == Tab::Identities {
+                        if home.manage.panel.take().is_none() {
+                            home.tab = home.back;
+                            return self.refresh_tab();
+                        }
                     } else if home.tab == Tab::Home && !home.feed.posting() {
                         home.feed.view = feed::View::Feed;
                     }
@@ -903,6 +945,187 @@ impl App {
             // The next poll shows the true vault state.
             Message::Locked(Err(_)) => Task::none(),
             Message::Feed(m) => self.feed_update(m),
+            Message::IdentityName(s) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    if ident::name_ok(&s) {
+                        home.manage.name = s;
+                        home.manage.error = None;
+                    } else {
+                        home.manage.error = Some(format!(
+                            "A name is at most {} characters on one line.",
+                            ident::NAME_CHARS
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            Message::CreateIdentity => {
+                let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+                    return Task::none();
+                };
+                let m = &mut home.manage;
+                if m.creating || !ident::name_ok(&m.name) {
+                    return Task::none();
+                }
+                m.creating = true;
+                m.error = None;
+                let name = m.name.trim();
+                let params = ungov_ipc::IdentityCreate {
+                    label: (!name.is_empty()).then(|| name.to_owned()),
+                };
+                let epoch = self.epoch;
+                Task::perform(call(conn, "identity.create", params), move |r| {
+                    Message::Created(epoch, r)
+                })
+            }
+            Message::Created(epoch, _) if epoch != self.epoch => Task::none(),
+            Message::Created(_, r) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let m = &mut home.manage;
+                m.creating = false;
+                match r {
+                    Ok(info) => {
+                        m.created = Some(info.id);
+                        m.name.clear();
+                        self.load_identities()
+                    }
+                    Err(Fail::Gone(e)) => self.lost(e),
+                    Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
+                    Err(e) => {
+                        m.error = Some(e.to_string());
+                        Task::none()
+                    }
+                }
+            }
+            Message::IdentityPanel(open) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    // Closing one, or opening another, drops the old one's passphrase and key.
+                    home.manage.panel = open.map(|(id, kind)| ident::Panel::new(id, kind));
+                    if home.manage.panel.is_some() {
+                        return operation::focus(ident::PASS_ID);
+                    }
+                }
+                Task::none()
+            }
+            Message::IdentityPass(Typed(s)) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(p) = &mut home.manage.panel
+                {
+                    p.pass = s;
+                    p.error = None;
+                }
+                Task::none()
+            }
+            Message::IdentityGo => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let blocked = home.messages.sending() || home.feed.posting();
+                let Some(p) = &mut home.manage.panel else {
+                    return Task::none();
+                };
+                if p.busy || p.pass.is_empty() || p.key.is_some() {
+                    return Task::none();
+                }
+                if p.kind == ident::Kind::Delete && blocked {
+                    return Task::none();
+                }
+                p.busy = true;
+                p.error = None;
+                let secret = SecretString::from(p.pass.as_str());
+                p.pass = Zeroizing::default();
+                let (id, epoch, socket) = (p.id, self.epoch, self.socket.clone());
+                // scrypt in the daemon: a connection of its own, so polling goes on meanwhile.
+                match p.kind {
+                    ident::Kind::Export => {
+                        let params = ungov_ipc::IdentityExport {
+                            id,
+                            passphrase: Passphrase(secret),
+                        };
+                        Task::perform(alone(socket, "identity.export", params), move |r| {
+                            Message::Exported(epoch, id, r)
+                        })
+                    }
+                    ident::Kind::Delete => {
+                        let params = ungov_ipc::IdentityDelete {
+                            id,
+                            passphrase: Passphrase(secret),
+                        };
+                        Task::perform(alone(socket, "identity.delete", params), move |r| {
+                            Message::Deleted(epoch, id, r)
+                        })
+                    }
+                }
+            }
+            Message::Exported(epoch, ..) | Message::Deleted(epoch, ..) if epoch != self.epoch => {
+                Task::none()
+            }
+            Message::Exported(_, id, r) => {
+                let Some(p) = self.panel_for(id, ident::Kind::Export) else {
+                    // Closed meanwhile: the key is dropped unseen.
+                    return Task::none();
+                };
+                p.busy = false;
+                match r {
+                    Ok(e) => p.key = Some(ident::Secret(Zeroizing::new(e.ncryptsec))),
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) => {
+                        p.error = Some(e.to_string());
+                        return operation::focus(ident::PASS_ID);
+                    }
+                }
+                Task::none()
+            }
+            Message::Deleted(_, id, r) => {
+                let panel = self.panel_for(id, ident::Kind::Delete);
+                match r {
+                    Ok(()) => {
+                        if let Screen::Home(home) = &mut self.screen {
+                            home.manage.panel = None;
+                            if home.manage.created == Some(id) {
+                                home.manage.created = None;
+                            }
+                        }
+                        // The list arrives without it; if it was the active one, the first
+                        // remaining identity becomes active and its screens start afresh.
+                        self.load_identities()
+                    }
+                    Err(Fail::Gone(e)) => self.lost(e),
+                    Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
+                    Err(e) => {
+                        let Some(p) = panel else {
+                            return Task::none();
+                        };
+                        p.busy = false;
+                        p.error = Some(e.to_string());
+                        operation::focus(ident::PASS_ID)
+                    }
+                }
+            }
+            Message::CopyKey => {
+                let Screen::Home(home) = &self.screen else {
+                    return Task::none();
+                };
+                match home.manage.panel.as_ref().and_then(|p| p.key.as_ref()) {
+                    Some(key) => ident::copy(&key.0),
+                    None => Task::none(),
+                }
+            }
+        }
+    }
+
+    /// The open panel, if it is still `kind` for identity `id`.
+    fn panel_for(&mut self, id: i64, kind: ident::Kind) -> Option<&mut ident::Panel> {
+        match &mut self.screen {
+            Screen::Home(home) => home
+                .manage
+                .panel
+                .as_mut()
+                .filter(|p| p.id == id && p.kind == kind),
+            _ => None,
         }
     }
 
@@ -924,7 +1147,7 @@ impl App {
                 label(text::line(why, REASON_CHARS)).size(t::META).color(t::QUIET),
                 button(label("Retry"))
                     .padding([t::S2, t::S3])
-                    .style(t::primary(t::hue(0)))
+                    .style(t::primary(t::HUES[0]))
                     .on_press(Message::Retry),
             ]),
             Screen::NoVault => centred(column![
@@ -940,7 +1163,7 @@ impl App {
                     .on_submit(Message::Unlock)
                     .padding(t::S2 + 2.0)
                     .size(t::BODY)
-                    .style(t::input(t::hue(0)));
+                    .style(t::input(t::HUES[0]));
                 let mut col = column![
                     label("Unlock ungov").size(t::TITLE).font(t::SANS_BOLD),
                     label("Enter the passphrase of your vault.").color(t::QUIET),
@@ -952,7 +1175,7 @@ impl App {
                 col = col.push(
                     button(label(if *busy { "Unlocking…" } else { "Unlock" }))
                         .padding([t::S2, t::S3])
-                        .style(t::primary(t::hue(0)))
+                        .style(t::primary(t::HUES[0]))
                         .on_press_maybe((!*busy && !pass.is_empty()).then_some(Message::Unlock)),
                 );
                 centred(col)
@@ -962,7 +1185,7 @@ impl App {
     }
 
     fn home<'a>(&'a self, home: &'a Home) -> Element<'a, Message> {
-        let accent = t::hue(home.active);
+        let accent = home.accent();
         row![
             container(Space::new())
                 .width(t::BAND)
@@ -984,7 +1207,7 @@ impl App {
 
     /// Shown on every tab: the identity the app acts as is never out of sight.
     fn top_bar<'a>(&'a self, home: &'a Home) -> Element<'a, Message> {
-        let accent = t::hue(home.active);
+        let accent = home.accent();
         let who = home.identities.get(home.active).map_or_else(
             || row![],
             |a| {
@@ -1037,7 +1260,7 @@ impl App {
 /// Identity switcher on top, then the tabs (or, while the switcher is open, the identity list),
 /// then Lock at the bottom.
 fn rail(home: &Home) -> Element<'_, Message> {
-    let accent = t::hue(home.active);
+    let accent = home.accent();
     let mut top = Column::new().spacing(t::S1);
     if let Some(a) = home.identities.get(home.active) {
         top = top.push(
@@ -1056,9 +1279,11 @@ fn rail(home: &Home) -> Element<'_, Message> {
         );
     } else {
         top = top.push(
-            label("No identities. Create one with ungov-cli identity create.")
-                .size(t::META)
-                .color(t::QUIET),
+            button(label("No identities yet. Create one").size(t::META))
+                .width(Length::Fill)
+                .padding(t::S2)
+                .style(t::rail_item(home.tab == Tab::Identities, accent))
+                .on_press(Message::Tab(Tab::Identities)),
         );
     }
     top = top.push(rule::horizontal(1).style(line_rule));
@@ -1067,16 +1292,23 @@ fn rail(home: &Home) -> Element<'_, Message> {
         for (i, ident) in home.identities.iter().enumerate() {
             let is_active = i == home.active;
             top = top.push(
-                button(ident_entry(ident, is_active.then_some(t::hue(i))))
+                button(ident_entry(ident, is_active.then_some(ident.hue)))
                     .width(Length::Fill)
                     .padding(t::S2)
-                    .style(t::rail_item(is_active, t::hue(i)))
+                    .style(t::rail_item(is_active, ident.hue))
                     .on_press_maybe(
                         (!home.messages.sending() && !home.feed.posting())
                             .then_some(Message::Select(i)),
                     ),
             );
         }
+        top = top.push(
+            button(label("Manage identities"))
+                .width(Length::Fill)
+                .padding([t::S2, t::S3])
+                .style(t::rail_item(home.tab == Tab::Identities, accent))
+                .on_press(Message::Tab(Tab::Identities)),
+        );
     } else {
         for (n, tab) in Tab::ALL.into_iter().enumerate() {
             let on = tab == home.tab;
@@ -1138,19 +1370,24 @@ fn ident_entry(ident: &Ident, ring: Option<Color>) -> Element<'_, Message> {
 
 fn body(home: &Home) -> Element<'_, Message> {
     let content: Element<'_, Message> = match (home.tab, ()) {
-        (Tab::Home, _) => return feed::view(home, t::hue(home.active)),
+        (Tab::Home, _) => return feed::view(home, home.accent()),
         (Tab::Messages, _) => match home.identities.get(home.active) {
-            Some(me) => return dm::view(&home.messages, me, t::hue(home.active)),
-            None => hint("Create an identity first: ungov-cli identity create."),
+            Some(me) => return dm::view(&home.messages, me, home.accent()),
+            None => hint(
+                "Create an identity first: open the identity switcher, then Manage identities.",
+            ),
         },
         (Tab::Discover, _) => hint(
             "Browse the recent notes on one relay, from people you don't follow yet. \
              Until then, use ungov-cli feed --relay.",
         ),
         (Tab::Relays, _) => match home.identities.get(home.active) {
-            Some(me) => return relays::view(&home.relays, me, t::hue(home.active)),
-            None => hint("Create an identity first: ungov-cli identity create."),
+            Some(me) => return relays::view(&home.relays, me, home.accent()),
+            None => hint(
+                "Create an identity first: open the identity switcher, then Manage identities.",
+            ),
         },
+        (Tab::Identities, _) => ident::view(home, home.accent()),
         (Tab::Settings, _) => hint(
             "Privacy preset, bridges, retention and wiping all data. \
              Until then, use the daemon's config file.",
@@ -1900,5 +2137,148 @@ mod tests {
             )),
             Some(Message::CloseSwitcher)
         ));
+    }
+
+    fn panel(app: &App) -> Option<&ident::Panel> {
+        home(app).manage.panel.as_ref()
+    }
+
+    fn type_pass(app: &mut App, pass: &str) {
+        let _ = app.update(Message::IdentityPass(Typed(Zeroizing::new(pass.into()))));
+    }
+
+    #[test]
+    fn identities_opens_from_the_switcher_and_esc_returns() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Messages));
+        let _ = app.update(Message::ToggleSwitcher);
+        let _ = app.update(Message::Tab(Tab::Identities));
+        assert_eq!(home(&app).tab, Tab::Identities);
+        assert!(!home(&app).switcher_open);
+        // Esc closes an open panel first, then goes back.
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Export))));
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(panel(&app).is_none());
+        assert_eq!(home(&app).tab, Tab::Identities);
+        let _ = app.update(Message::CloseSwitcher);
+        assert_eq!(home(&app).tab, Tab::Messages);
+    }
+
+    #[test]
+    fn an_exported_key_is_never_printed_and_goes_on_hide_leave_or_lock() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Export))));
+        type_pass(&mut app, "pw");
+        let _ = app.update(Message::IdentityGo);
+        let p = panel(&app).unwrap();
+        assert!(
+            p.busy && p.pass.is_empty(),
+            "the passphrase is cleared once sent"
+        );
+        let done = Message::Exported(
+            0,
+            2,
+            Ok(ungov_ipc::Exported {
+                ncryptsec: "ncryptsec1canary".into(),
+            }),
+        );
+        assert!(!format!("{done:?}").contains("canary"));
+        let _ = app.update(done.clone());
+        let key = panel(&app).unwrap().key.as_ref().unwrap();
+        assert_eq!(key.0.as_str(), "ncryptsec1canary");
+        assert!(!format!("{key:?}").contains("canary"));
+
+        let _ = app.update(Message::IdentityPanel(None));
+        assert!(panel(&app).is_none());
+        // An answer for a panel closed meanwhile is dropped unseen.
+        let _ = app.update(done.clone());
+        assert!(panel(&app).is_none());
+
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Export))));
+        home_mut(&mut app).manage.panel.as_mut().unwrap().busy = true;
+        let _ = app.update(done.clone());
+        let _ = app.update(Message::Tab(Tab::Home));
+        assert!(panel(&app).is_none());
+
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Export))));
+        home_mut(&mut app).manage.panel.as_mut().unwrap().busy = true;
+        let _ = app.update(done);
+        let _ = app.update(Message::Locked(Ok(())));
+        assert!(matches!(app.screen, Screen::Unlock { .. }));
+    }
+
+    #[test]
+    fn a_wrong_passphrase_keeps_the_panel_open_with_the_reason() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Delete))));
+        type_pass(&mut app, "nope");
+        let _ = app.update(Message::IdentityGo);
+        let _ = app.update(Message::Deleted(0, 2, Err(Fail::WrongPassphrase)));
+        let p = panel(&app).unwrap();
+        assert!(!p.busy && p.pass.is_empty());
+        assert_eq!(p.error.as_deref(), Some("Wrong passphrase. Try again."));
+        assert_eq!(home(&app).identities.len(), 2);
+    }
+
+    #[test]
+    fn deleting_the_active_identity_switches_and_starts_afresh() {
+        let mut app = with_chat("nprofile1bob", "half");
+        let hue_of_2 = home(&app).identities[1].hue;
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((1, ident::Kind::Delete))));
+        type_pass(&mut app, "pw");
+        let _ = app.update(Message::IdentityGo);
+        let _ = app.update(Message::Deleted(0, 1, Ok(())));
+        assert!(panel(&app).is_none());
+        let _ = app.update(Message::Identities(0, Ok(vec![info(2)])));
+        let h = home(&app);
+        assert_eq!((h.active, h.identities[0].id), (0, 2));
+        assert!(
+            h.messages.chat.is_none(),
+            "identity 1's conversation and draft are gone"
+        );
+        assert_eq!(h.tab, Tab::Identities);
+        assert_eq!(h.accent(), hue_of_2, "the other identity keeps its colour");
+
+        // Deleting the last one leaves the empty state.
+        let _ = app.update(Message::Identities(0, Ok(vec![])));
+        assert!(home(&app).identities.is_empty());
+    }
+
+    #[test]
+    fn delete_waits_for_a_send_in_flight() {
+        let mut app = with_chat("nprofile1bob", "");
+        let _ = app.update(Message::DraftChanged(dm::Draft("hi".into())));
+        let _ = app.update(Message::Send);
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((1, ident::Kind::Delete))));
+        type_pass(&mut app, "pw");
+        let _ = app.update(Message::IdentityGo);
+        let p = panel(&app).unwrap();
+        assert!(!p.busy);
+        assert_eq!(p.pass.as_str(), "pw");
+    }
+
+    #[test]
+    fn creating_checks_the_name_and_says_where_relays_go() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityName("carol".into()));
+        let _ = app.update(Message::IdentityName("x".repeat(65)));
+        let _ = app.update(Message::IdentityName("car\nol".into()));
+        assert_eq!(home(&app).manage.name, "carol");
+        assert!(home(&app).manage.error.is_some());
+        let _ = app.update(Message::IdentityName("carol".into()));
+        assert!(home(&app).manage.error.is_none());
+        let _ = app.update(Message::Created(0, Ok(info(3))));
+        let m = &home(&app).manage;
+        assert_eq!(
+            (m.created, m.name.as_str(), m.creating),
+            (Some(3), "", false)
+        );
+        assert!(ident::delete_warning("carol").contains("carol"));
     }
 }
