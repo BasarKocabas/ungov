@@ -293,9 +293,18 @@ async fn oneshot_rows_reach_unattached_relays_and_back_off() {
     core.lock().await;
 }
 
-/// Guide 11.2 sending, and the phase 4 harness item for INV-7: each gift wrap travels alone
-/// on a fresh connection that never authenticated, read nothing and carried no
-/// identity-signed event. A reaches B's inbox through B's `nprofile` hint alone.
+/// Guide 11.2 sending and receiving, and the phase 4 harness item for INV-7: each gift wrap
+/// travels alone on a fresh connection that never authenticated, read nothing and carried no
+/// identity-signed event. A reaches B's inbox through B's `nprofile` hint alone; B reads it on
+/// an authenticated inbox connection, and a second vault holding A's key gets the self-copy.
+fn received(
+    core: &Core,
+    me: i64,
+    peer: &nostr::key::PublicKey,
+) -> Vec<ungov_core::store::DmMessage> {
+    core.dm_list(me, peer).unwrap().0
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dm_wraps_travel_alone_on_oneshot_connections() {
     let net = Net::with(2, |cfg| {
@@ -313,7 +322,13 @@ async fn dm_wraps_travel_alone_on_oneshot_connections() {
     b.set_policy(policy);
     a.start_sync(net.transport.clone(), cfg()).unwrap();
     b.start_sync(net.transport.clone(), cfg()).unwrap();
-    let alice = a.identity_create(Some("alice")).unwrap();
+    // Alice's key is made here so a second vault can hold it too.
+    let alice_keys = nostr::key::Keys::generate();
+    let alice = a
+        .store()
+        .unwrap()
+        .identity_add(&alice_keys, Some("alice"), now_ms() / 1000)
+        .unwrap();
     let bob = b.identity_create(Some("bob")).unwrap();
     // Each on its own relay, which is also its inbox.
     a.relay_add(alice.id, &net.relays[0].url, true, true, true)
@@ -358,7 +373,7 @@ async fn dm_wraps_travel_alone_on_oneshot_connections() {
         {
             assert_eq!(c.events.len(), 1, "a wrap travels alone: {c:?}");
             assert!(
-                c.filters.is_empty() && !c.auth,
+                c.filters.is_empty() && c.auth.is_none(),
                 "write-only, unauthenticated"
             );
             let signer = c.events[0].0;
@@ -376,6 +391,120 @@ async fn dm_wraps_travel_alone_on_oneshot_connections() {
             assert!(!(identity && c.events.iter().any(|e| e.1 == 1059)));
         }
     }
+
+    // B reads the message on its authenticated inbox connection.
+    wait_until("bob receives it", || {
+        received(&b, bob.id, &alice.pubkey).len() == 1
+    })
+    .await;
+    let got = &received(&b, bob.id, &alice.pubkey)[0];
+    assert_eq!(
+        (got.rumor_id, got.content.as_str(), got.state.as_str()),
+        (id, "hello bob", "received")
+    );
+
+    // A second vault holding alice's key finds the self-copy on alice's inbox relay.
+    let dir_a2 = tempfile::tempdir().unwrap();
+    let mut a2 = vault_at(dir_a2.path());
+    let alice2 = {
+        let mut s = a2.store().unwrap();
+        let me = s
+            .identity_add(&alice_keys, Some("alice"), now_ms() / 1000)
+            .unwrap();
+        s.relay_add(me.id, &net.relays[0].url, false, false, true)
+            .unwrap();
+        me
+    };
+    a2.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("the second vault has the self-copy", || {
+        received(&a2, alice2.id, &bob.pubkey).len() == 1
+    })
+    .await;
+    let copy = &received(&a2, alice2.id, &bob.pubkey)[0];
+    assert_eq!((copy.rumor_id, copy.state.as_str()), (id, "sent"));
+
+    // A wrap backdated by 47 hours, published while bob is connected, still arrives (live).
+    let dave = nostr::key::Keys::generate();
+    let now = now_ms() / 1000;
+    let r = ungov_core::dm::rumor(&dave.public_key(), &bob.pubkey, "late", now).unwrap();
+    let late = ungov_core::dm::wrap(&dave, &r, &bob.pubkey, 8, now, &mut || 47 * 3600).unwrap();
+    assert_eq!(late.created_at.as_secs(), now - 47 * 3600);
+    let key = ungov_transport::IsolationKey::from_bytes([42; 32]);
+    let mut conn =
+        ungov_core::sync::conn::RelayConn::open(net.transport.as_ref(), &net.relays[1].url, &key)
+            .await
+            .unwrap();
+    assert_eq!(
+        conn.publish(&late.as_json(), &late.id).await.unwrap(),
+        Ok(())
+    );
+    conn.close().await;
+    wait_until("bob gets the backdated wrap", || {
+        received(&b, bob.id, &dave.public_key()).len() == 1
+    })
+    .await;
+
+    // Section 7: only inbox reads authenticated, each as its own identity (INV-6).
+    net.assert_feed_class();
+    net.assert_inv6(&[alice.pubkey, bob.pubkey]);
+    assert!(
+        net.relays[1]
+            .conns()
+            .iter()
+            .any(|c| c.auth == Some(bob.pubkey))
+    );
     a.lock().await;
+    b.lock().await;
+    a2.lock().await;
+}
+
+/// The inbox sync finds a wrap backdated by 47 hours that arrived while its recipient was
+/// offline (guide 10.5 "Inbox", phase 4 acceptance).
+#[tokio::test(flavor = "multi_thread")]
+async fn inbox_sync_finds_a_wrap_backdated_by_47_hours() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = vault_at(dir.path());
+    let bob = b
+        .store()
+        .unwrap()
+        .identity_create(Some("bob"), now_ms() / 1000)
+        .unwrap();
+    b.store()
+        .unwrap()
+        .relay_add(bob.id, &net.relays[0].url, false, false, true)
+        .unwrap();
+
+    let dave = nostr::key::Keys::generate();
+    let now = now_ms() / 1000;
+    let r =
+        ungov_core::dm::rumor(&dave.public_key(), &bob.pubkey, "while you were away", now).unwrap();
+    let late = ungov_core::dm::wrap(&dave, &r, &bob.pubkey, 8, now, &mut || 47 * 3600).unwrap();
+    let key = ungov_transport::IsolationKey::from_bytes([42; 32]);
+    let mut conn =
+        ungov_core::sync::conn::RelayConn::open(net.transport.as_ref(), &net.relays[0].url, &key)
+            .await
+            .unwrap();
+    assert_eq!(
+        conn.publish(&late.as_json(), &late.id).await.unwrap(),
+        Ok(())
+    );
+    conn.close().await;
+
+    b.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("bob's inbox sync finds it", || {
+        b.dm_list(bob.id, &dave.public_key()).unwrap().0.len() == 1
+    })
+    .await;
+    let inbox: Vec<_> = net.relays[0]
+        .conns()
+        .into_iter()
+        .filter(|c| c.auth.is_some())
+        .collect();
+    assert!(!inbox.is_empty() && inbox.iter().all(|c| c.auth == Some(bob.pubkey)));
+    net.assert_feed_class();
     b.lock().await;
 }

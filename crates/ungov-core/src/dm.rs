@@ -232,7 +232,14 @@ pub fn open(me: &Keys, wrap: &Event, now: u64) -> Result<Opened, Dropped> {
 
 /// Ingest step for kind 1059 (guide 10.4: encrypted kinds branch after the signature check).
 /// The wrap itself is not stored; its ID is remembered for deduplication and inbox sync.
-pub(crate) fn ingest_wrap(tx: &Transaction, wrap: &Event, now: u64) -> Result<Ingested, Error> {
+/// `inbox`: the (identity, relay) whose inbox connection delivered the wrap; a wrap naming
+/// another identity is not stored.
+pub(crate) fn ingest_wrap(
+    tx: &Transaction,
+    wrap: &Event,
+    inbox: Option<(i64, i64)>,
+    now: u64,
+) -> Result<Ingested, Error> {
     let mut to = wrap.tags.public_keys();
     let (Some(to), None) = (to.next(), to.next()) else {
         return Ok(Ingested::Unsupported);
@@ -243,7 +250,7 @@ pub(crate) fn ingest_wrap(tx: &Transaction, wrap: &Event, now: u64) -> Result<In
             Ok((r.get(0)?, Zeroizing::new(r.get::<_, Vec<u8>>(1)?)))
         })
         .optional()?;
-    let Some((identity, secret)) = row else {
+    let Some((identity, secret)) = row.filter(|(id, _)| inbox.is_none_or(|(o, _)| o == *id)) else {
         return Ok(Ingested::Unsupported);
     };
     let new = tx
@@ -257,6 +264,10 @@ pub(crate) fn ingest_wrap(tx: &Transaction, wrap: &Event, now: u64) -> Result<In
             wrap.created_at.as_secs() as i64,
             now as i64
         ])?;
+    if let Some((_, relay)) = inbox {
+        tx.prepare_cached("INSERT OR IGNORE INTO dm_wrap_relay (wrap_id, relay_id) VALUES (?, ?)")?
+            .execute(params![wrap.id.as_bytes().as_slice(), relay])?;
+    }
     if new == 0 {
         return Ok(Ingested::Duplicate);
     }
@@ -810,20 +821,54 @@ mod tests {
     }
 
     #[test]
-    fn relay_wraps_wait_for_inbox_sync() {
-        let (a, b) = (Keys::generate(), Keys::generate());
-        let (_d, mut s, _) = vault(&b);
+    fn relay_wraps_count_only_on_their_identitys_inbox() {
+        let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let (_d, mut s, bob) = vault(&b);
+        let carol = s.identity_add(&c, None, NOW).unwrap().id;
+        let (r1, r2) = (
+            s.relay_row(&onion(1)).unwrap().id,
+            s.relay_row(&onion(2)).unwrap().id,
+        );
         let r = rumor(&a.public_key(), &b.public_key(), "hi", NOW).unwrap();
         let w = wrap0(&a, &r, &b.public_key());
+        let seen = |s: &Store| -> i64 {
+            s.conn
+                .query_row("SELECT count(*) FROM dm_wrap", [], |r| r.get(0))
+                .unwrap()
+        };
+        // On a Feed or Oneshot connection, or on carol's inbox connection (INV-6): ignored.
         assert!(matches!(
             ingest(&mut s, &w.as_json(), Some(1), NOW).unwrap(),
             Ingested::Unsupported
         ));
-        let seen: i64 = s
-            .conn
-            .query_row("SELECT count(*) FROM dm_wrap", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!((seen, messages(&s)), (0, 0));
+        assert!(matches!(
+            crate::ingest::ingest_inbox(&mut s, &w.as_json(), carol, r1, NOW).unwrap(),
+            Ingested::Unsupported
+        ));
+        assert_eq!((seen(&s), messages(&s)), (0, 0));
+        // Anything but a wrap on an inbox connection is not stored either.
+        let note = EventBuilder::new(Kind::TextNote, "x").finalize(&a).unwrap();
+        assert!(matches!(
+            crate::ingest::ingest_inbox(&mut s, &note.as_json(), bob, r1, NOW).unwrap(),
+            Ingested::Unsupported
+        ));
+        assert!(s.event(&note.id).unwrap().is_none());
+        // On bob's own inbox connection: opened, and remembered for negentropy.
+        assert!(matches!(
+            crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r1, NOW).unwrap(),
+            Ingested::Message { .. }
+        ));
+        let item = vec![(w.created_at.as_secs(), w.id.to_bytes())];
+        assert_eq!(s.dm_wrap_items(bob, r1).unwrap(), item);
+        assert!(s.dm_wrap_items(carol, r1).unwrap().is_empty());
+        // Offered only to the relay that served it; a local copy is offered nowhere.
+        assert!(s.dm_wrap_items(bob, r2).unwrap().is_empty());
+        let mine = rumor(&b.public_key(), &a.public_key(), "mine", NOW).unwrap();
+        deliver(&mut s, &wrap0(&b, &mine, &b.public_key())).unwrap();
+        assert_eq!(s.dm_wrap_items(bob, r1).unwrap(), item);
+        // Served again by relay 2 (a duplicate): now offered there too.
+        crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r2, NOW).unwrap();
+        assert_eq!(s.dm_wrap_items(bob, r2).unwrap(), item);
     }
 
     fn onion(n: u8) -> OnionUrl {

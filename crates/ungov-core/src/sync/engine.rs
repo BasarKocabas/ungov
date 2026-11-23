@@ -1,7 +1,7 @@
-//! The sync engine: per (identity, relay) an Identity task (publishes the outbox) and a Feed
-//! task (reads; never publishes), each on its own connection and isolation key; and one
-//! Oneshot sender for repair and DM wraps, a fresh connection and key per event (guide 10.5,
-//! section 7).
+//! The sync engine: per (identity, relay) an Identity task (publishes the outbox), an inbox
+//! task on inbox relays (authenticates and reads the identity's gift wraps, same Identity key)
+//! and a Feed task (reads; never publishes, never authenticates); and one Oneshot sender for
+//! repair and DM wraps, a fresh connection and key per event (guide 10.5, section 7).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -87,9 +87,9 @@ fn backoff(failures: u32) -> Duration {
 
 pub struct Engine {
     tasks: JoinSet<()>,
-    /// Running tasks per (identity, relay, read, write), so [`Engine::sync`] touches only
-    /// what changed.
-    running: HashMap<(i64, i64, bool, bool), Vec<AbortHandle>>,
+    /// Running tasks per (identity, relay, read, write, inbox), so [`Engine::sync`] touches
+    /// only what changed.
+    running: HashMap<(i64, i64, bool, bool, bool), Vec<AbortHandle>>,
     ctx: Arc<Ctx>,
 }
 
@@ -158,7 +158,7 @@ impl Engine {
         let store = lock(&self.ctx.store);
         for identity in store.identity_list()? {
             for relay in store.relays(identity.id)? {
-                let key = (identity.id, relay.id, relay.read, relay.write);
+                let key = (identity.id, relay.id, relay.read, relay.write, relay.inbox);
                 want.insert(key, (identity.pubkey, relay));
             }
         }
@@ -180,6 +180,12 @@ impl Engine {
                 handles.push(
                     self.tasks
                         .spawn(send_task(ctx.clone(), id, pubkey, relay.clone())),
+                );
+            }
+            if relay.inbox {
+                handles.push(
+                    self.tasks
+                        .spawn(inbox_task(ctx.clone(), id, pubkey, relay.clone())),
                 );
             }
             if relay.read {
@@ -428,6 +434,98 @@ async fn remine_row(
         _ => {
             let _ = s.outbox_update(row.id, "failed", None, None, Some(reason));
         }
+    }
+}
+
+/// Read this identity's gift wraps on one of its inbox relays (guide 11.2 "Receiving"):
+/// authenticate, reconcile, then follow new wraps. Identity class, as section 7 requires for
+/// the only reads that authenticate; it sends nothing but the `AUTH`.
+async fn inbox_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
+    let key = ctx
+        .iso
+        .key(identity, Class::Identity, &relay.url.to_string());
+    let mut failures = 0;
+    loop {
+        if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
+            let _ = inbox_session(&ctx, &mut conn, identity, pubkey, &relay, &mut failures).await;
+        }
+        sleep(backoff(failures)).await;
+        failures += 1;
+    }
+}
+
+async fn inbox_session(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    identity: i64,
+    pubkey: PublicKey,
+    relay: &RelayRow,
+    failures: &mut u32,
+) -> Result<(), ConnError> {
+    let keys = lock(&ctx.store)
+        .identity_secret(identity)
+        .map(Keys::new)
+        .map_err(|e| ConnError::Protocol(e.to_string()))?;
+    conn.authenticate(&keys, &relay.url).await?;
+    drop(keys);
+    // The relay serves wraps only to a filter naming exactly the authenticated key (9.5).
+    let filter = Filter::new().kind(Kind::GiftWrap).pubkey(pubkey);
+    let ingest = |raw: &str| {
+        let _ = ingest::ingest_inbox(
+            &mut lock(&ctx.store),
+            raw,
+            identity,
+            relay.id,
+            now_ms() / 1000,
+        );
+    };
+    loop {
+        let hash = filter_hash(&filter);
+        let started = now_ms() / 1000;
+        let items = lock(&ctx.store)
+            .dm_wrap_items(identity, relay.id)
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        match conn.reconcile(&filter, items).await? {
+            // What we hold and the relay lacks is not repaired: wraps go out on Oneshot.
+            Some((_, need)) => {
+                for batch in need.chunks(FETCH_BATCH) {
+                    let ids = filter.clone().ids(batch.iter().copied()).limit(batch.len());
+                    conn.fetch(&[ids]).await?.iter().for_each(|raw| ingest(raw));
+                }
+            }
+            None => {
+                // No NIP-77: wraps are backdated up to two days, so ask from three days
+                // before the last sync (guide 10.5 "Inbox").
+                let last = lock(&ctx.store)
+                    .sync_state(identity, relay.id, Class::Identity.as_str(), &hash)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let since = nostr::types::Timestamp::from_secs(last.saturating_sub(3 * 86_400));
+                // shortcut: one page (the relay's limit); page with `until` if inboxes outgrow it.
+                let raws = conn.fetch(&[filter.clone().since(since)]).await?;
+                raws.iter().for_each(|raw| ingest(raw));
+            }
+        }
+        let _ = lock(&ctx.store).set_sync_state(
+            identity,
+            relay.id,
+            Class::Identity.as_str(),
+            &hash,
+            started,
+        );
+        *failures = 0;
+        // `limit: 0`: only new wraps, whatever their backdated `created_at`.
+        let sub = conn.subscribe(&[filter.clone().limit(0)]).await?;
+        let resync = sleep(ctx.cfg.resync);
+        tokio::pin!(resync);
+        loop {
+            tokio::select! {
+                raw = conn.next_event() => ingest(&raw?),
+                _ = &mut resync => break,
+            }
+        }
+        conn.unsubscribe(&sub).await?;
     }
 }
 

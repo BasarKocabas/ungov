@@ -1,15 +1,18 @@
 //! One NIP-01 / NIP-77 client connection to a relay over a `dyn Transport` stream.
 //!
 //! Each connection is driven by one task at a time, so requests are sequential and need no
-//! multiplexing. `AUTH` challenges are never answered (guide section 7 rule 2; NIP-42 on the
-//! Identity class comes in phase 4).
+//! multiplexing. `AUTH` challenges are answered only through [`RelayConn::authenticate`],
+//! which only the Identity class inbox task calls (guide section 7 rule 2).
 
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
-use nostr::event::EventId;
+use nostr::event::{EventId, FinalizeEvent, IntoEventBuilder};
 use nostr::filter::Filter;
+use nostr::key::Keys;
+use nostr::nips::nip42::ClientAuthentication;
+use nostr::types::RelayUrl;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout};
@@ -53,6 +56,8 @@ pub type Items = Vec<(u64, [u8; 32])>;
 pub struct RelayConn {
     ws: WebSocketStream<Box<dyn AnonStream>>,
     next_sub: u64,
+    /// The relay's latest NIP-42 challenge.
+    challenge: Option<String>,
 }
 
 /// One relay message: its type and the remaining array elements, unparsed.
@@ -94,7 +99,11 @@ impl RelayConn {
         )
         .await
         .map_err(|_| ConnError::Timeout)??;
-        Ok(Self { ws, next_sub: 0 })
+        Ok(Self {
+            ws,
+            next_sub: 0,
+            challenge: None,
+        })
     }
 
     fn sub_id(&mut self) -> String {
@@ -133,20 +142,41 @@ impl RelayConn {
             }
             let kind: String = serde_json::from_str(parts.remove(0).get())
                 .map_err(|_| ConnError::Protocol("message type is not a string".into()))?;
-            return Ok(Incoming { kind, rest: parts });
+            let m = Incoming { kind, rest: parts };
+            if m.kind == "AUTH" {
+                // Remembered, never answered here (section 7 rule 2); callers skip it.
+                self.challenge = m.str(0).or(self.challenge.take());
+            }
+            return Ok(m);
         }
     }
 
-    /// Send one event and wait for its `OK`. `Ok(Err(reason))` is a refusal.
-    pub async fn publish(
-        &mut self,
-        raw: &str,
-        id: &EventId,
-    ) -> Result<Result<(), String>, ConnError> {
-        let raw = RawValue::from_string(raw.to_owned())
-            .map_err(|_| ConnError::Protocol("event is not JSON".into()))?;
+    /// NIP-42: prove to the relay at `url` that this connection holds `keys`. Only for the
+    /// Identity class (section 7). Waits for the relay's challenge if it has not come yet.
+    pub async fn authenticate(&mut self, keys: &Keys, url: &OnionUrl) -> Result<(), ConnError> {
         let deadline = Instant::now() + WAIT;
-        self.send(json!(["EVENT", raw])).await?;
+        while self.challenge.is_none() {
+            self.recv_by(deadline).await?;
+        }
+        let relay = RelayUrl::parse(&url.to_string())
+            .map_err(|e| ConnError::Protocol(format!("relay url: {e}")))?;
+        let challenge = self.challenge.clone().unwrap_or_default();
+        let event = ClientAuthentication::new(challenge, relay)
+            .into_event_builder()
+            .finalize(keys)
+            .map_err(|e| ConnError::Protocol(format!("auth event: {e}")))?;
+        self.send(json!(["AUTH", event])).await?;
+        self.ok(&event.id, deadline)
+            .await?
+            .map_err(ConnError::Refused)
+    }
+
+    /// Wait for the `OK` for `id`. `Ok(Err(reason))` is a refusal.
+    async fn ok(
+        &mut self,
+        id: &EventId,
+        deadline: Instant,
+    ) -> Result<Result<(), String>, ConnError> {
         let id = id.to_hex();
         loop {
             let m = self.recv_by(deadline).await?;
@@ -163,6 +193,19 @@ impl RelayConn {
                 });
             }
         }
+    }
+
+    /// Send one event and wait for its `OK`. `Ok(Err(reason))` is a refusal.
+    pub async fn publish(
+        &mut self,
+        raw: &str,
+        id: &EventId,
+    ) -> Result<Result<(), String>, ConnError> {
+        let raw = RawValue::from_string(raw.to_owned())
+            .map_err(|_| ConnError::Protocol("event is not JSON".into()))?;
+        let deadline = Instant::now() + WAIT;
+        self.send(json!(["EVENT", raw])).await?;
+        self.ok(id, deadline).await
     }
 
     /// Stored events matching `filters`, as raw JSON, until `EOSE` (at most [`MAX_FETCH`]).

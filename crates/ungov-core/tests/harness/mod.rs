@@ -29,7 +29,8 @@ pub struct ConnLog {
     pub events: Vec<(PublicKey, u16, EventId)>,
     /// Filters of every `REQ` and `NEG-OPEN`.
     pub filters: Vec<Filter>,
-    pub auth: bool,
+    /// The key of an `AUTH` it sent (NIP-42).
+    pub auth: Option<PublicKey>,
     pub open: bool,
 }
 
@@ -87,9 +88,10 @@ impl Net {
         let mut relays = Vec::new();
         for i in 1..=n {
             let mut cfg = config(&dir.path().join(format!("relay{i}.db")));
+            let addr = OnionV3Addr::from_public_key([i; 32]);
+            cfg.info.onion = Some(addr.to_string());
             tweak(&mut cfg);
             let relay = Relay::open(cfg).unwrap();
-            let addr = OnionV3Addr::from_public_key([i; 32]);
             let url: OnionUrl = format!("ws://{addr}").parse().unwrap();
             let sock = dir.path().join(format!("relay{i}.sock"));
             let listener = UnixListener::bind(&sock).unwrap();
@@ -126,7 +128,7 @@ impl Net {
     pub fn assert_inv6(&self, identities: &[PublicKey]) {
         for (i, r) in self.relays.iter().enumerate() {
             for (n, c) in r.conns().iter().enumerate() {
-                let mut seen = BTreeSet::new();
+                let mut seen: BTreeSet<_> = c.auth.into_iter().collect();
                 for (author, _, _) in &c.events {
                     seen.insert(*author);
                 }
@@ -145,12 +147,33 @@ impl Net {
         }
     }
 
-    /// Section 7: a connection that reads (REQ or NEG-OPEN) never publishes, and nothing
-    /// authenticates (NIP-42 arrives in phase 4).
+    /// Section 7: a connection that reads (REQ or NEG-OPEN) never publishes, and the only
+    /// connections that authenticate are inbox reads: no events, every filter asks for the
+    /// authenticated key's own gift wraps and nothing else (INV-7).
     pub fn assert_feed_class(&self) {
+        let wrap = nostr::event::Kind::GiftWrap;
+        let p = nostr::filter::SingleLetterTag::from_char('p').unwrap();
         for (i, r) in self.relays.iter().enumerate() {
             for (n, c) in r.conns().iter().enumerate() {
-                assert!(!c.auth, "relay {i} connection {n} authenticated");
+                if let Some(key) = c.auth {
+                    assert!(
+                        c.events.is_empty(),
+                        "relay {i} connection {n} authenticated and published: {c:?}"
+                    );
+                    for f in &c.filters {
+                        assert_eq!(
+                            f.kinds.as_ref().map(|k| k.iter().collect::<Vec<_>>()),
+                            Some(vec![&wrap])
+                        );
+                        assert_eq!(
+                            f.generic_tags
+                                .get(&p)
+                                .map(|v| v.iter().cloned().collect::<Vec<_>>()),
+                            Some(vec![key.to_hex()]),
+                            "relay {i} connection {n} reads beyond its own inbox"
+                        );
+                    }
+                }
                 assert!(
                     c.filters.is_empty() || c.events.is_empty(),
                     "relay {i} connection {n} both read and published: {c:?}"
@@ -215,10 +238,11 @@ fn record(
 ) -> Option<EventId> {
     let mut l = log.lock().unwrap();
     let entry = &mut l[idx];
-    if text.starts_with("[\"AUTH\"") {
-        entry.auth = true;
-    }
     match message::parse(text, 1 << 20) {
+        Ok(ClientMessage::Auth(event)) => {
+            entry.auth = Some(event.pubkey);
+            None
+        }
         Ok(ClientMessage::Event { event, .. }) => {
             entry
                 .events

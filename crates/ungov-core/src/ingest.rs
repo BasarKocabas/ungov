@@ -62,10 +62,33 @@ pub struct Change {
 }
 
 /// Check and store one event received from relay `from` (`None` for local events).
+/// Gift wraps from relays are refused here: they arrive through [`ingest_inbox`].
 pub fn ingest(
     store: &mut Store,
     raw: &str,
     from: Option<i64>,
+    now: u64,
+) -> Result<Ingested, Error> {
+    ingest_as(store, raw, from, None, now)
+}
+
+/// A gift wrap received on `identity`'s own inbox connection to relay `from` (guide 11.2).
+/// Anything else, or a wrap naming another identity, is not stored (INV-6).
+pub(crate) fn ingest_inbox(
+    store: &mut Store,
+    raw: &str,
+    identity: i64,
+    from: i64,
+    now: u64,
+) -> Result<Ingested, Error> {
+    ingest_as(store, raw, Some(from), Some(identity), now)
+}
+
+fn ingest_as(
+    store: &mut Store,
+    raw: &str,
+    from: Option<i64>,
+    inbox: Option<i64>,
     now: u64,
 ) -> Result<Ingested, Error> {
     // 1. Size and shape.
@@ -80,6 +103,9 @@ pub fn ingest(
     let kind = event.kind.as_u16();
     if !kind_allowed(kind) {
         return Err(Rejected::KindNotAllowed(kind).into());
+    }
+    if inbox.is_some() && event.kind != Kind::GiftWrap {
+        return Ok(Ingested::Unsupported);
     }
     let tx = store.conn.transaction()?;
     // 3. Known already: only remember where it was seen.
@@ -108,13 +134,12 @@ pub fn ingest(
         return Err(Rejected::InFuture.into());
     }
     if event.kind == Kind::GiftWrap {
-        // INV-6: a wrap arriving on another identity's connection must not be recorded under
-        // the identity it names. shortcut: relay wraps are ignored until task 3's
-        // Identity-class inbox sync passes the connection's identity here.
-        if from.is_some() {
+        // INV-6: a wrap from a relay counts only on the inbox connection of the identity it
+        // names; elsewhere it would tie that connection to the identity.
+        if from.is_some() && inbox.is_none() {
             return Ok(Ingested::Unsupported);
         }
-        let r = crate::dm::ingest_wrap(&tx, &event, now)?;
+        let r = crate::dm::ingest_wrap(&tx, &event, inbox.zip(from), now)?;
         tx.commit()?;
         return Ok(r);
     }

@@ -103,6 +103,13 @@ CREATE TABLE IF NOT EXISTS dm_wrap (
   identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL, received_at INTEGER NOT NULL
 );
+-- Which inbox relay served which wrap: inbox negentropy offers a relay only those, so it never
+-- sees a wrap of ours (the self-copy) before Oneshot delivers it there (INV-7, P-6).
+CREATE TABLE IF NOT EXISTS dm_wrap_relay (
+  wrap_id BLOB NOT NULL REFERENCES dm_wrap(id) ON DELETE CASCADE,
+  relay_id INTEGER NOT NULL REFERENCES relay(id) ON DELETE CASCADE,
+  PRIMARY KEY (wrap_id, relay_id)
+);
 
 -- Derived data, rebuilt from `event` if lost. Rows go with their event (cascade).
 CREATE TABLE IF NOT EXISTS profile (
@@ -198,7 +205,7 @@ impl Store {
     }
 
     /// Store an existing key as an identity (NIP-49 import, phase 4 task 4).
-    pub(crate) fn identity_add(
+    pub fn identity_add(
         &mut self,
         keys: &Keys,
         label: Option<&str>,
@@ -536,6 +543,24 @@ impl Store {
         Ok(nostr::nips::nip17::extract_relay_list(&event)
             .filter_map(|u| u.as_str().trim_end_matches('/').parse().ok())
             .collect())
+    }
+
+    /// `(created_at, id)` of the gift wraps `relay` has served to `identity`, for inbox
+    /// negentropy.
+    pub fn dm_wrap_items(&self, identity: i64, relay: i64) -> Result<Vec<(u64, [u8; 32])>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT w.created_at, w.id FROM dm_wrap w JOIN dm_wrap_relay r ON r.wrap_id = w.id
+             WHERE w.identity_id = ? AND r.relay_id = ?",
+        )?;
+        let rows = stmt.query_map([identity, relay], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (at, id) = row?;
+            out.push((at, id.try_into().map_err(|_| Error::BadDatabase)?));
+        }
+        Ok(out)
     }
 
     /// One conversation, oldest first.
