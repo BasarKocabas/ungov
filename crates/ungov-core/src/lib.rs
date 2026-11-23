@@ -76,6 +76,10 @@ pub enum Error {
     Invalid(&'static str),
     #[error("event not stored: {0}")]
     NotStored(String),
+    /// The new event is the very one this identity deleted earlier (see
+    /// [`sync::outbox::Pending::one_second_later`]).
+    #[error("that event was deleted earlier")]
+    WasDeleted,
     #[error("rejected: {0}")]
     Rejected(#[from] Rejected),
 }

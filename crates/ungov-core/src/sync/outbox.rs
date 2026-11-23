@@ -41,6 +41,7 @@ pub fn publish(
 }
 
 /// An event ready to mine: everything that needs the store is done.
+#[derive(Clone)]
 pub struct Pending {
     identity: i64,
     keys: Keys,
@@ -56,6 +57,15 @@ pub struct Mined {
 }
 
 impl Pending {
+    /// The same event one second later. Mining is deterministic and `created_at` is rounded,
+    /// so redoing something undone within one window (like, unlike, like) would rebuild the
+    /// very event that was deleted, which the store refuses ([`Error::WasDeleted`]). A few
+    /// seconds past the window say no more than "again shortly after".
+    pub fn one_second_later(mut self) -> Self {
+        self.created_at += 1;
+        self
+    }
+
     /// Mine and sign. Blocking and slow at high `pow_bits`; needs no lock.
     pub fn mine(self) -> Result<Mined, Error> {
         let event = sign(&self.keys, self.draft, self.created_at, self.pow_bits)?;
@@ -106,6 +116,7 @@ pub fn finish(
     let Mined { identity, event } = mined;
     match ingest::ingest(store, &event.as_json(), None, now_ms / 1000)? {
         Ingested::Stored(_) | Ingested::Duplicate => {}
+        Ingested::Deleted => return Err(Error::WasDeleted),
         other => return Err(Error::NotStored(format!("{other:?}"))),
     }
     for relay in store.relays(identity)?.into_iter().filter(|r| r.write) {

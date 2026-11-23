@@ -38,6 +38,8 @@ use zeroize::Zeroizing;
 
 /// Longest identity label accepted.
 const MAX_LABEL: usize = 64;
+/// How many seconds `publish` steps past events deleted a moment ago.
+const MAX_REDO: u32 = 16;
 /// `relay.list` counts a relay's refusals over this window, so old ones stop showing.
 const RELAY_FAILURE_WINDOW_MS: u64 = 7 * 86_400 * 1000;
 
@@ -161,6 +163,7 @@ fn rpc(e: Error) -> RpcError {
         | Error::BadVault(_)
         | Error::NoSuchEvent
         | Error::NotYours
+        | Error::WasDeleted
         | Error::Invalid(_) => RpcError::new(code::INVALID, e.to_string()),
         e => {
             tracing::warn!(error = %e, "request failed");
@@ -605,12 +608,24 @@ impl Daemon {
         let Some(pending) = pending else {
             return json(published(None));
         };
-        let mined = tokio::task::spawn_blocking(move || pending.mine())
-            .await
-            .map_err(|_| err(code::INTERNAL, "internal error"))?
-            .map_err(rpc)?;
-        let id = self.state.lock().await.core.finish(mined).map_err(rpc)?;
-        json(published(Some(id)))
+        let mut pending = pending;
+        // Like, unlike, like… within one rounding window rebuilds events deleted a moment
+        // ago: step a second further each time (bounded; each step mines again).
+        for _ in 0..MAX_REDO {
+            let next = pending.clone().one_second_later();
+            let mined = tokio::task::spawn_blocking(move || pending.mine())
+                .await
+                .map_err(|_| err(code::INTERNAL, "internal error"))?
+                .map_err(rpc)?;
+            match self.state.lock().await.core.finish(mined) {
+                Err(Error::WasDeleted) => pending = next,
+                r => return json(published(Some(r.map_err(rpc)?))),
+            }
+        }
+        Err(err(
+            code::INVALID,
+            "undone and redone too often in a short time; try again in a few minutes",
+        ))
     }
 
     async fn relay_view(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {

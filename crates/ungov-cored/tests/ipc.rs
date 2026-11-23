@@ -447,6 +447,16 @@ async fn social_methods_over_ipc() {
     )
     .await;
     assert!(again.unwrap()["id"].is_null(), "liking again is a no-op");
+    // Unlike, then like again within the same rounding window: the rebuilt like would be the
+    // very event just deleted; it must still go through (owner's report, 2026-11-23).
+    for like in [false, true, false, true] {
+        let r = go(
+            "reaction.set",
+            json!({"identity": i1, "target": note, "like": like}),
+        )
+        .await;
+        assert!(r.unwrap()["id"].is_string(), "like = {like}");
+    }
     let reply = go(
         "note.publish",
         json!({"identity": i1, "content": "re", "reply_to": note}),
