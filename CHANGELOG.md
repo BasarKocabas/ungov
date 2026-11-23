@@ -68,6 +68,7 @@
 - Fix: the window froze for up to seconds while daemon calls ran (iced runs a task's first step on the UI thread); typing on Messages and pressing Reply lagged. Every call now runs on its own thread.
 - `identity.delete` (task 6, part A) and `ungov-cli identity delete`: the vault passphrase is asked again; the identity's key, relays, follows, mutes, DMs, unsent posts, sync state and the events it signed are removed from the device (the store now overwrites deleted rows; WAL truncated) and its connections stop. Deleted identity ids are never reused.
 - Identities screen (task 6, part B): create, switch, export (`ncryptsec` behind the passphrase, Copy clears the clipboard after 60 s) and delete (passphrase, a confirmation naming what is lost), opened from the identity switcher. Identity hues follow the identity, so deleting one no longer recolours the others.
+- `feed.author` and `ungov-cli feed --author` (task 7, part A): the notes this device holds by one author, for the Profile screen.
 
 ### Phase 3 — Client daemon and social basics
 

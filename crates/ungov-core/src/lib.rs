@@ -419,6 +419,18 @@ impl Core {
         social::home(&*self.store()?, identity, cursor, limit)
     }
 
+    /// Profile notes: what this device holds by `contact` (npub or nprofile), nothing fetched.
+    pub fn author_page(
+        &self,
+        identity: i64,
+        contact: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<social::Page, Error> {
+        let (pk, _) = social::parse_contact(contact)?;
+        social::author_notes(&*self.store()?, identity, &pk, cursor, limit)
+    }
+
     fn own_relay(&self, identity: i64, url: &OnionUrl) -> Result<store::RelayRow, Error> {
         self.store()?
             .relays(identity)?

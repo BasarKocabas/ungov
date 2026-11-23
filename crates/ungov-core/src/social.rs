@@ -400,7 +400,8 @@ fn page(
     store: &Store,
     identity: i64,
     sql: &str,
-    relay: Option<i64>,
+    // `?6` in `sql`, if any.
+    extra: Option<rusqlite::types::Value>,
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<Page, Error> {
@@ -414,7 +415,7 @@ fn page(
         r.into(),
         (limit as i64).into(),
     ];
-    args.extend(relay.map(Into::into));
+    args.extend(extra);
     let mut stmt = store.conn.prepare_cached(sql)?;
     let rows: Vec<(i64, i64, String)> = stmt
         .query_map(rusqlite::params_from_iter(args), |row| {
@@ -499,7 +500,30 @@ pub fn relay_view(
             AND (e.created_at, e.rowid) < (?3, ?4)
           ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
     );
-    page(store, identity, &sql, Some(relay), cursor, limit)
+    page(store, identity, &sql, Some(relay.into()), cursor, limit)
+}
+
+/// Profile notes: what this device holds by one author, newest first, with the relay view's
+/// rules (muted authors and strangers below the PoW minimum left out). Nothing is fetched.
+/// Another identity of this vault shows none: its unsent notes are in the store too (INV-6).
+// shortcut: local only, nothing fetched; add a Oneshot read of the author's relays (as
+// `fetch_thread`) if profiles look empty in practice.
+pub fn author_notes(
+    store: &Store,
+    identity: i64,
+    author: &PublicKey,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Page, Error> {
+    let sql = format!(
+        "SELECT e.rowid, e.created_at, e.raw FROM event e
+          WHERE e.kind = 1 AND e.pubkey = ?6 AND {NOT_MUTED} AND {TRUSTED}
+            AND (e.pubkey = ?1 OR e.pubkey NOT IN (SELECT pubkey FROM identity))
+            AND (e.created_at, e.rowid) < (?3, ?4)
+          ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
+    );
+    let key = author.as_bytes().to_vec();
+    page(store, identity, &sql, Some(key.into()), cursor, limit)
 }
 
 /// The thread `id` belongs to: its root, then every stored reply under that root.
@@ -852,6 +876,44 @@ mod tests {
 
         t.s.mute_add(alice, &carol.public_key()).unwrap();
         assert_eq!(home(&t.s, alice, None, 100).unwrap().notes.len(), 3);
+    }
+
+    #[test]
+    fn author_notes_follow_the_relay_view_rules_and_page() {
+        let mut t = T::new();
+        let (alice, ak) = t.identity();
+        let (_, other) = t.identity();
+        t.note(&other, "never sent", vec![], LOCAL_MIN_POW);
+        let (stranger, friend) = (Keys::generate(), Keys::generate());
+        t.note(&stranger, "weak", vec![], 0);
+        let strong = t.note(&stranger, "strong", vec![], LOCAL_MIN_POW);
+        let f: Vec<EventId> = (0..3)
+            .map(|i| t.note(&friend, &i.to_string(), vec![], 0))
+            .collect();
+        t.note(&ak, "mine", vec![], 0);
+        let ids = |s: &Store, pk: &PublicKey, cursor: Option<&str>, limit| {
+            let p = author_notes(s, alice, pk, cursor, limit).unwrap();
+            (p.notes.iter().map(|n| n.id).collect::<Vec<_>>(), p.next)
+        };
+        assert_eq!(ids(&t.s, &stranger.public_key(), None, 50).0, [strong]);
+        assert!(
+            ids(&t.s, &friend.public_key(), None, 50).0.is_empty(),
+            "not followed, no PoW"
+        );
+
+        t.s.follow_add(alice, &friend.public_key()).unwrap();
+        let (first, next) = ids(&t.s, &friend.public_key(), None, 2);
+        assert_eq!(first, [f[2], f[1]]);
+        let (rest, end) = ids(&t.s, &friend.public_key(), next.as_deref(), 2);
+        assert_eq!((rest, end), (vec![f[0]], None));
+        assert_eq!(ids(&t.s, &ak.public_key(), None, 50).0.len(), 1);
+        assert!(
+            ids(&t.s, &other.public_key(), None, 50).0.is_empty(),
+            "another identity's"
+        );
+
+        t.s.mute_add(alice, &stranger.public_key()).unwrap();
+        assert!(ids(&t.s, &stranger.public_key(), None, 50).0.is_empty());
     }
 
     #[test]

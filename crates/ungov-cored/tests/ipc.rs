@@ -503,6 +503,30 @@ async fn social_methods_over_ipc() {
         .map(|k| d[*k].as_u64().unwrap())
         .sum();
     assert_eq!(total, 1, "{d}");
+    // feed.author: the same note, with its delivery, among i1's own notes.
+    let ids = go("identity.list", json!({})).await.unwrap();
+    let me = ids
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == json!(i1))
+        .unwrap()["npub"]
+        .clone();
+    let mine = go("feed.author", json!({"identity": i1, "pubkey": me}))
+        .await
+        .unwrap();
+    let found = mine["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == note.as_str())
+        .unwrap();
+    // Its state may have moved on since; that it is there is the point.
+    assert!(found["delivery"].is_object(), "{found}");
+    assert_eq!(
+        go("feed.author", json!({"identity": i1, "pubkey": "nope"})).await,
+        Err(code::INVALID)
+    );
 
     let thread = go("thread.get", json!({"identity": i1, "id": reply}))
         .await

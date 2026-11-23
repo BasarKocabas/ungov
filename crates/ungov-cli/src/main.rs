@@ -15,9 +15,9 @@ use clap::{Parser, Subcommand};
 use secrecy::SecretString;
 use serde_json::Value;
 use ungov_ipc::{
-    ChangePassphrase, Client, Contact, DmRef, DmSend, EventRef, FeedPage, IdentityCreate,
-    IdentityDelete, IdentityExport, IdentityImport, IdentityRef, KeyRef, NoParams, NotePublish,
-    PassParams, Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef,
+    AuthorPage, ChangePassphrase, Client, Contact, DmRef, DmSend, EventRef, FeedPage,
+    IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityRef, KeyRef, NoParams,
+    NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef,
 };
 use zeroize::Zeroizing;
 
@@ -61,11 +61,14 @@ enum Cmd {
         identity: i64,
         id: String,
     },
-    /// Home feed, or one relay's recent notes with `--relay`.
+    /// Home feed, one relay's recent notes with `--relay`, or the notes this device holds
+    /// by one author (npub or nprofile) with `--author`.
     Feed {
         identity: i64,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "author")]
         relay: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
         #[arg(long)]
         cursor: Option<String>,
         #[arg(long)]
@@ -373,9 +376,25 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
         Cmd::Delete { identity, id } => c.call("event.delete", &EventRef { identity, id })?,
         Cmd::Feed {
             identity,
+            author: Some(pubkey),
+            cursor,
+            limit,
+            ..
+        } => c.call(
+            "feed.author",
+            &AuthorPage {
+                identity,
+                pubkey,
+                cursor,
+                limit,
+            },
+        )?,
+        Cmd::Feed {
+            identity,
             relay,
             cursor,
             limit,
+            ..
         } => {
             let method = if relay.is_some() {
                 "feed.relay"

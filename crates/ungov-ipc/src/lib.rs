@@ -268,6 +268,18 @@ pub struct FeedPage {
     pub limit: Option<u32>,
 }
 
+/// `feed.author`: one author's notes held on this device (an npub or nprofile).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorPage {
+    pub identity: i64,
+    pub pubkey: String,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 /// `thread.get`, `event.delete`: an event ID as hex or `note1…`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -410,7 +422,7 @@ pub struct Note {
     pub delivery: Option<Delivery>,
 }
 
-/// `feed.page`, `feed.relay`.
+/// `feed.page`, `feed.relay`, `feed.author`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     pub notes: Vec<Note>,

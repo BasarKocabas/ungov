@@ -25,8 +25,8 @@ use ungov_core::sync::outbox::Pending;
 use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error};
 use ungov_ipc::{
-    Author, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations, Delivery,
-    DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityDelete,
+    Author, AuthorPage, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations,
+    Delivery, DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityDelete,
     IdentityExport, IdentityImport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note,
     NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd,
     RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView, VaultState, code,
@@ -515,6 +515,15 @@ impl Daemon {
                 let page = s
                     .core
                     .home(p.identity, p.cursor.as_deref(), limit)
+                    .map_err(rpc)?;
+                json(page_of(&s.core, p.identity, &page)?)
+            }
+            "feed.author" => {
+                let p: AuthorPage = params(p)?;
+                let limit = p.limit.unwrap_or(50) as usize;
+                let page = s
+                    .core
+                    .author_page(p.identity, &p.pubkey, p.cursor.as_deref(), limit)
                     .map_err(rpc)?;
                 json(page_of(&s.core, p.identity, &page)?)
             }
