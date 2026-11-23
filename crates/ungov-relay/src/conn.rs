@@ -1,7 +1,7 @@
 //! One client connection: HTTP/1.1 request head, then either the NIP-11 document
 //! or a WebSocket session (guide 9.1, 9.2, 9.4, 9.7).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
-use nostr::event::Event;
-use nostr::filter::{Filter, MatchEventOptions};
+use nostr::event::{Event, Kind};
+use nostr::filter::{Filter, MatchEventOptions, SingleLetterTag};
+use nostr::key::PublicKey;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
@@ -19,6 +20,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use ungov_proto::OnionUrl;
 
 use crate::config::Config;
 use crate::message::{self, ClientMessage, ParseError};
@@ -28,6 +30,10 @@ const MAX_HEAD: usize = 8192;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded outbound queue per connection (guide 9.7).
 const OUT_QUEUE: usize = 256;
+/// How far an `AUTH` event's `created_at` may be from the relay clock (NIP-42: ~10 minutes).
+const AUTH_WINDOW_SECS: u64 = 600;
+/// Keys one connection may authenticate as; our client uses one.
+const MAX_AUTH_KEYS: usize = 4;
 
 /// Decrements the connection count when the connection ends.
 struct ConnGuard(Arc<Relay>);
@@ -147,7 +153,7 @@ pub fn nip11(cfg: &Config) -> serde_json::Value {
     json!({
         "name": cfg.info.name,
         "description": cfg.info.description,
-        "supported_nips": [1, 9, 11, 13, 40, 77],
+        "supported_nips": [1, 9, 11, 13, 40, 42, 77],
         "version": env!("CARGO_PKG_VERSION"),
         "limitation": {
             "max_message_length": cfg.limits.max_message_bytes,
@@ -229,6 +235,10 @@ struct Session {
     limits: ConnLimits,
     /// Times the outbound queue overflowed; the second one closes the connection.
     overflows: u8,
+    /// The NIP-42 challenge sent when the connection opened.
+    challenge: String,
+    /// Keys this connection authenticated as (NIP-42 allows several).
+    authed: HashSet<PublicKey>,
 }
 
 async fn session<S>(relay: Arc<Relay>, ws: WebSocketStream<S>)
@@ -257,7 +267,14 @@ where
         negs: HashMap::new(),
         limits: ConnLimits::new(&cfg),
         overflows: 0,
+        challenge: challenge(),
+        authed: HashSet::new(),
     };
+    if !s.send(text(json!(["AUTH", s.challenge]))).await {
+        drop(s);
+        let _ = writer.await;
+        return;
+    }
 
     loop {
         tokio::select! {
@@ -329,6 +346,11 @@ impl Session {
                 self.negs.remove(&sub);
                 true
             }
+            Ok(ClientMessage::Auth(event)) => {
+                let (id, r) = (event.id.to_hex(), self.auth(&cfg, &event));
+                self.send(text_ok(&id, r.is_ok(), r.err().as_deref().unwrap_or("")))
+                    .await
+            }
             Ok(ClientMessage::Count(sub)) => {
                 self.send(closed(&sub, "invalid: COUNT is not supported"))
                     .await
@@ -369,11 +391,108 @@ impl Session {
         }
     }
 
+    /// NIP-42 (guide 9.5): accept `event` as proof that this connection holds its key.
+    fn auth(&mut self, cfg: &Config, event: &Event) -> Result<(), String> {
+        if !self.limits.reqs.take(
+            f64::from(cfg.rate.reqs_per_minute_per_connection) / 60.0,
+            cfg.rate.reqs_per_minute_per_connection,
+        ) {
+            return Err("rate-limited: too many requests".into());
+        }
+        if self.authed.len() >= MAX_AUTH_KEYS {
+            return Err("restricted: too many authenticated keys".into());
+        }
+        let Some(onion) = cfg.info.onion_addr() else {
+            return Err("restricted: relay address not configured".into());
+        };
+        let tag = |name: &str| {
+            event
+                .tags
+                .iter()
+                .find(|t| t.kind() == name)
+                .and_then(|t| t.content())
+        };
+        let now = nostr::types::Timestamp::now().as_secs();
+        if event.kind != Kind::Authentication {
+            Err("invalid: not an AUTH event".into())
+        } else if event.created_at.as_secs().abs_diff(now) > AUTH_WINDOW_SECS {
+            Err("invalid: created_at is too far from now".into())
+        } else if tag("challenge") != Some(self.challenge.as_str()) {
+            Err("invalid: wrong challenge".into())
+        } else if tag("relay")
+            .and_then(|u| u.parse::<OnionUrl>().ok())
+            .is_none_or(|u| *u.addr() != onion)
+        {
+            Err("invalid: wrong relay".into())
+        } else if event.verify().is_err() {
+            Err("invalid: bad id or signature".into())
+        } else {
+            self.authed.insert(event.pubkey);
+            Ok(())
+        }
+    }
+
+    /// Guide 9.5: a filter sees kind 1059 only when its `#p` is exactly one key this
+    /// connection authenticated as. Other filters lose kind 1059; a request left with nothing
+    /// but refused wrap filters is refused (`auth-required:` / `restricted:`).
+    fn scope(&self, cfg: &Config, filters: Vec<Filter>) -> Result<Vec<Filter>, String> {
+        let wrap = Kind::GiftWrap;
+        let mut out = Vec::with_capacity(filters.len());
+        let mut refused = false;
+        for mut f in filters {
+            let kinds = f.kinds.clone().filter(|k| !k.is_empty());
+            if kinds.as_ref().is_some_and(|k| !k.contains(&wrap)) || self.may_see_wraps(&f) {
+                out.push(f);
+                continue;
+            }
+            let others: BTreeSet<Kind> = match kinds {
+                Some(k) => k.into_iter().filter(|k| *k != wrap).collect(),
+                // The relay stores only allowed kinds, so this is "every kind but 1059".
+                None => cfg
+                    .policy
+                    .allowed_kinds
+                    .iter()
+                    .map(|&k| Kind::from(k))
+                    .filter(|k| *k != wrap)
+                    .collect(),
+            };
+            if others.is_empty() {
+                refused = true;
+            } else {
+                f.kinds = Some(others);
+                out.push(f);
+            }
+        }
+        match (out.is_empty() && refused, self.authed.is_empty()) {
+            (false, _) => Ok(out),
+            (true, true) => {
+                Err("auth-required: gift wraps are served only to their recipient".into())
+            }
+            (true, false) => {
+                Err("restricted: gift wraps are served only to their recipient".into())
+            }
+        }
+    }
+
+    fn may_see_wraps(&self, f: &Filter) -> bool {
+        let p = f
+            .generic_tags
+            .get(&SingleLetterTag::from_char('p').expect("p is a letter"));
+        match p.map(|v| v.iter().collect::<Vec<_>>()).as_deref() {
+            Some([key]) => PublicKey::from_hex(key).is_ok_and(|k| self.authed.contains(&k)),
+            _ => false,
+        }
+    }
+
     async fn req(&mut self, cfg: &Config, sub: String, filters: Vec<Filter>) -> bool {
         self.relay.stats.reqs.fetch_add(1, Ordering::Relaxed);
         if let Some(reason) = self.refuse(cfg, &sub, &filters) {
             return self.send(closed(&sub, &reason)).await;
         }
+        let filters = match self.scope(cfg, filters) {
+            Ok(f) => f,
+            Err(reason) => return self.send(closed(&sub, &reason)).await,
+        };
         // Register first so nothing accepted during the query is missed (it may arrive twice).
         self.subs.insert(sub.clone(), filters.clone());
         let events = match self.relay.query(filters).await {
@@ -406,6 +525,10 @@ impl Session {
         if let Some(reason) = self.refuse(cfg, &sub, std::slice::from_ref(&filter)) {
             return self.send(neg_err(&sub, &reason)).await;
         }
+        let filter = match self.scope(cfg, vec![filter]) {
+            Ok(mut f) => f.remove(0),
+            Err(reason) => return self.send(neg_err(&sub, &reason)).await,
+        };
         let items = match self.relay.query_ids(filter).await {
             Ok(Some(items)) => items,
             Ok(None) => {
@@ -497,6 +620,13 @@ impl Session {
     async fn send(&self, msg: Message) -> bool {
         self.out.send(msg).await.is_ok()
     }
+}
+
+/// 32 random bytes, hex: unguessable, so an `AUTH` event cannot be prepared in advance.
+fn challenge() -> String {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("system randomness");
+    message::hex(&b)
 }
 
 fn text_ok(id: &str, accepted: bool, message: &str) -> Message {

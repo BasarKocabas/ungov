@@ -23,10 +23,16 @@ async fn connect(
 ) -> tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream> {
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(conn::serve(relay.clone(), server));
-    tokio_tungstenite::client_async("ws://relay.invalid/", client)
+    let mut ws = tokio_tungstenite::client_async("ws://relay.invalid/", client)
         .await
         .unwrap()
-        .0
+        .0;
+    assert_eq!(
+        next_json(&mut ws).await[0],
+        "AUTH",
+        "the challenge comes first"
+    );
+    ws
 }
 
 /// A syntactically valid event with a random ID and signature: fails at PoW or ID check.

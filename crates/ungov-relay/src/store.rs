@@ -200,6 +200,25 @@ fn apply_deletion(tx: &Transaction, event: &Event) -> Result<(), DbError> {
             "DELETE FROM event WHERE id = ? AND pubkey = ? AND kind != ?",
             params![target, pubkey, Kind::EventDeletion.as_u16()],
         )?;
+        // NIP-59/NIP-17: a wrap's one-time key cannot delete it, so its `p`-tagged recipient
+        // may. Recorded under the wrap's own key so the wrap cannot be re-inserted.
+        let wrap_key: Option<Vec<u8>> = tx
+            .prepare_cached(
+                "SELECT pubkey FROM event WHERE id = ? AND kind = ? AND rowid IN
+                   (SELECT event_rowid FROM tag WHERE name = 'p' AND value = ?)",
+            )?
+            .query_row(
+                params![target, Kind::GiftWrap.as_u16(), event.pubkey.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(wrap_key) = wrap_key {
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted (id, pubkey) VALUES (?, ?)",
+                params![target, wrap_key],
+            )?;
+            tx.execute("DELETE FROM event WHERE id = ?", [target])?;
+        }
     }
     let until = event.created_at.as_secs() as i64;
     for coord in event.tags.coordinates() {
@@ -579,6 +598,24 @@ pub(crate) mod tests {
             put(&mut db, &ev(&k, 30000, 200, vec![Tag::identifier("x")])),
             Inserted::Stored
         );
+    }
+
+    #[test]
+    fn wraps_are_deleted_by_their_recipient_only() {
+        let mut db = mem();
+        let (one_time, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let wrap = ev(
+            &one_time,
+            1059,
+            100,
+            vec![Tag::public_key(bob.public_key())],
+        );
+        put(&mut db, &wrap);
+        put(&mut db, &ev(&carol, 5, 110, vec![Tag::event(wrap.id)]));
+        assert!(exists(&db, &wrap.id).unwrap(), "not carol's to delete");
+        put(&mut db, &ev(&bob, 5, 120, vec![Tag::event(wrap.id)]));
+        assert!(!exists(&db, &wrap.id).unwrap());
+        assert_eq!(put(&mut db, &wrap), Inserted::Deleted, "no re-insert");
     }
 
     #[test]

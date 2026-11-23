@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use ungov_proto::OnionV3Addr;
 use ungov_proto::policy::ALLOWED_KINDS;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -37,6 +38,10 @@ pub struct Storage {
 pub struct Info {
     pub name: String,
     pub description: String,
+    /// This relay's own onion address (`<56 chars>.onion`), which a NIP-42 `relay` tag must
+    /// name. Unset: every `AUTH` is refused, so nobody can read gift wraps here (guide 9.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onion: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +129,7 @@ impl Default for Info {
         Self {
             name: "ungov relay".into(),
             description: String::new(),
+            onion: None,
         }
     }
 }
@@ -203,6 +209,13 @@ impl Default for Policy {
             allowed_kinds: ALLOWED_KINDS.to_vec(),
             reject_unscoped_filters: false,
         }
+    }
+}
+
+impl Info {
+    /// The configured onion address, if it is set and valid.
+    pub fn onion_addr(&self) -> Option<OnionV3Addr> {
+        self.onion.as_deref()?.parse().ok()
     }
 }
 

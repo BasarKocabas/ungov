@@ -18,6 +18,11 @@ use ungov_relay::config::Config;
 use ungov_relay::conn;
 use ungov_relay::relay::Relay;
 
+/// The onion address the test relays believe is theirs.
+fn onion() -> String {
+    ungov_proto::OnionV3Addr::from_public_key([7; 32]).to_string()
+}
+
 const EPHEMERAL: u16 = 20_001;
 
 /// Relaxed limits so tests only hit the limit they are about.
@@ -31,6 +36,7 @@ fn test_config(dir: &tempfile::TempDir) -> Config {
     cfg.rate.reqs_per_minute_per_connection = 60_000;
     cfg.rate.events_per_hour_per_key = 100_000;
     cfg.policy.allowed_kinds.push(EPHEMERAL);
+    cfg.info.onion = Some(onion());
     cfg
 }
 
@@ -60,12 +66,21 @@ impl Harness {
         let (ws, _) = tokio_tungstenite::client_async("ws://relay.invalid/", self.raw())
             .await
             .unwrap();
-        Client { ws }
+        let mut c = Client {
+            ws,
+            challenge: String::new(),
+        };
+        let first = c.recv().await;
+        assert_eq!(first[0], "AUTH", "NIP-42 challenge first: {first}");
+        c.challenge = first[1].as_str().unwrap().to_string();
+        assert_eq!(c.challenge.len(), 64);
+        c
     }
 }
 
 struct Client {
     ws: WebSocketStream<DuplexStream>,
+    challenge: String,
 }
 
 impl Client {
@@ -106,6 +121,30 @@ impl Client {
         )
     }
 
+    /// Send `["AUTH", event]` and return `(accepted, message)` from the `OK`.
+    async fn auth_with(&mut self, e: &Event) -> (bool, String) {
+        self.send_text(format!(r#"["AUTH",{}]"#, e.as_json())).await;
+        let ok = self.recv().await;
+        assert_eq!(
+            (ok[0].as_str(), ok[1].as_str()),
+            (Some("OK"), Some(e.id.to_hex().as_str()))
+        );
+        (
+            ok[2].as_bool().unwrap(),
+            ok[3].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn auth(&mut self, keys: &Keys) {
+        let e = auth_event(
+            keys,
+            &self.challenge,
+            &format!("ws://{}/", onion()),
+            Timestamp::now(),
+        );
+        assert_eq!(self.auth_with(&e).await, (true, String::new()));
+    }
+
     async fn publish_raw(&mut self, raw: Value) -> Value {
         self.send(json!(["EVENT", raw])).await;
         self.recv().await
@@ -139,6 +178,29 @@ fn note_at(keys: &Keys, kind: u16, content: &str, tags: Vec<Tag>, at: Timestamp)
         .custom_created_at(at)
         .finalize(keys)
         .unwrap()
+}
+
+fn auth_event(keys: &Keys, challenge: &str, relay: &str, at: Timestamp) -> Event {
+    note_at(
+        keys,
+        22242,
+        "",
+        vec![
+            Tag::parse(["relay", relay]).unwrap(),
+            Tag::parse(["challenge", challenge]).unwrap(),
+        ],
+        at,
+    )
+}
+
+/// A gift wrap to `to`, signed by a fresh key (its content is not checked by the relay).
+fn wrap_to(to: &Keys) -> Event {
+    note(
+        &Keys::generate(),
+        1059,
+        "x",
+        vec![Tag::public_key(to.public_key())],
+    )
 }
 
 fn ids(events: &[Event]) -> Vec<String> {
@@ -757,4 +819,126 @@ async fn negentropy_sessions_and_memory_are_bounded() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     d.send(open("x")).await;
     assert_eq!(d.recv().await[0], "NEG-MSG");
+}
+
+#[tokio::test]
+async fn auth_checks_challenge_relay_time_kind_and_signature() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let url = format!("ws://{}/", onion());
+    let now = Timestamp::now();
+    let refused = |r: (bool, String)| !r.0 && prefix(&r.1) == "invalid";
+    assert!(refused(
+        c.auth_with(&auth_event(&k, "nope", &url, now)).await
+    ));
+    let other = format!(
+        "ws://{}/",
+        ungov_proto::OnionV3Addr::from_public_key([8; 32])
+    );
+    let ch = c.challenge.clone();
+    assert!(refused(
+        c.auth_with(&auth_event(&k, &ch, &other, now)).await
+    ));
+    let stale = Timestamp::from_secs(now.as_secs() - 700);
+    assert!(refused(
+        c.auth_with(&auth_event(&k, &ch, &url, stale)).await
+    ));
+    let tags = auth_event(&k, &ch, &url, now).tags.to_vec();
+    assert!(refused(c.auth_with(&note(&k, 1, "", tags)).await));
+    let mut forged: Value =
+        serde_json::from_str(&auth_event(&k, &ch, &url, now).as_json()).unwrap();
+    forged["pubkey"] = json!(Keys::generate().public_key().to_hex());
+    c.send(json!(["AUTH", forged])).await;
+    let ok = c.recv().await;
+    assert_eq!(
+        (ok[2].as_bool(), prefix(ok[3].as_str().unwrap())),
+        (Some(false), "invalid")
+    );
+    c.auth(&k).await;
+    // At most four keys per connection.
+    for _ in 0..3 {
+        c.auth(&Keys::generate()).await;
+    }
+    let ch = c.challenge.clone();
+    let (ok, msg) = c
+        .auth_with(&auth_event(&Keys::generate(), &ch, &url, now))
+        .await;
+    assert!(!ok && prefix(&msg) == "restricted", "{msg}");
+
+    // A relay that does not know its own address authenticates nobody.
+    let h = Harness::new(|cfg| cfg.info.onion = None);
+    let mut c = h.client().await;
+    let ch = c.challenge.clone();
+    let (ok, msg) = c.auth_with(&auth_event(&k, &ch, &url, now)).await;
+    assert!(!ok && prefix(&msg) == "restricted", "{msg}");
+}
+
+#[tokio::test]
+async fn wraps_reach_only_their_recipient() {
+    let h = Harness::new(|_| {});
+    let (bob, carol) = (Keys::generate(), Keys::generate());
+    let mut w = h.client().await;
+    let wrap = wrap_to(&bob);
+    let note1 = note(&carol, 1, "public", vec![Tag::public_key(bob.public_key())]);
+    assert!(w.publish(&wrap).await.0, "writing a wrap needs no AUTH");
+    assert!(w.publish(&note1).await.0);
+    let only_wraps = |p: Vec<String>| json!({"kinds": [1059], "#p": p});
+    let b = bob.public_key().to_hex();
+
+    // Unauthenticated.
+    let mut c = h.client().await;
+    let r = c.req("a", vec![only_wraps(vec![b.clone()])]).await;
+    assert_eq!(
+        r.map_err(|m| prefix(&m).to_string()),
+        Err("auth-required".into())
+    );
+    assert_eq!(
+        reconcile(&mut c, only_wraps(vec![b.clone()]), &[])
+            .await
+            .map_err(|m| prefix(&m).to_string()),
+        Err("auth-required".into())
+    );
+    // A mixed request, and one without kinds, simply leave the wrap out.
+    assert_eq!(
+        ids(&c.req("b", vec![json!({"kinds": [1, 1059]})]).await.unwrap()),
+        ids(std::slice::from_ref(&note1))
+    );
+    assert_eq!(
+        ids(&c.req("c", vec![json!({"#p": [b]})]).await.unwrap()),
+        ids(std::slice::from_ref(&note1))
+    );
+
+    // Authenticated as someone else.
+    c.auth(&carol).await;
+    let r = c.req("d", vec![only_wraps(vec![b.clone()])]).await;
+    assert_eq!(
+        r.map_err(|m| prefix(&m).to_string()),
+        Err("restricted".into())
+    );
+
+    // Authenticated as the recipient: only with `#p` exactly that key.
+    let mut r = h.client().await;
+    r.auth(&bob).await;
+    assert_eq!(
+        ids(&r.req("e", vec![only_wraps(vec![b.clone()])]).await.unwrap()),
+        ids(std::slice::from_ref(&wrap))
+    );
+    let both = vec![b.clone(), carol.public_key().to_hex()];
+    assert!(r.req("f", vec![only_wraps(both)]).await.is_err());
+    let (_, need) = reconcile(&mut r, only_wraps(vec![b.clone()]), &[])
+        .await
+        .unwrap();
+    assert_eq!(need, vec![wrap.id]);
+
+    // Live: a new wrap goes to bob's subscription, not to carol's broad one.
+    c.req("live", vec![json!({"kinds": [1, 1059]})])
+        .await
+        .unwrap();
+    r.req("live", vec![only_wraps(vec![b])]).await.unwrap();
+    let second = wrap_to(&bob);
+    assert!(w.publish(&second).await.0);
+    let got = r.recv().await;
+    assert_eq!(got[2]["id"], second.id.to_hex());
+    assert_eq!(c.try_recv(Duration::from_millis(300)).await, None);
 }

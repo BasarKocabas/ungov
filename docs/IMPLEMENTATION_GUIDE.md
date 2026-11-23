@@ -479,7 +479,7 @@ Deletion (NIP-09): a kind 5 event removes the referenced events that have the sa
 
 Authentication exists for one purpose: keeping inbox metadata away from third parties.
 
-- Send an `AUTH` challenge when a connection opens.
+- Send an `AUTH` challenge when a connection opens. The `relay` tag must name the relay's own onion address, `info.onion` in `relay.toml`; without it every `AUTH` is refused.
 - Kind 1059 events are returned only to a connection authenticated as the key named in the `p` tag, and only when the filter's `#p` is exactly that key. This applies to `REQ` and to negentropy.
 - A `REQ` that asks only for kind 1059 without authentication gets `CLOSED` with `auth-required:`. A mixed `REQ` simply omits kind 1059 results.
 - Writing kind 1059 never requires authentication (the sender is anonymous by design) but always requires proof of work.
@@ -1114,6 +1114,7 @@ path = "/var/lib/ungov-relay/relay.db"
 [info]                       # NIP-11
 name = "example relay"
 description = ""
+# onion = "<56 characters>.onion"   # this relay's address; needed for NIP-42 (9.5)
 
 [limits]
 max_message_bytes = 262144

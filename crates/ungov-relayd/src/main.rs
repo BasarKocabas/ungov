@@ -54,6 +54,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.dev_listen.is_some_and(|a| !a.ip().is_loopback()) {
         return Err("--dev-listen must be a loopback address".into());
     }
+    match (&cfg.info.onion, cfg.info.onion_addr()) {
+        (Some(_), None) => return Err("info.onion is not a v3 onion address".into()),
+        (None, _) => {
+            tracing::warn!("info.onion is unset: NIP-42 is refused, no gift wraps are served")
+        }
+        _ => {}
+    }
     let relay = Relay::open(cfg.clone())?;
 
     // Group access is for tor. tor keeps only its primary group, so the deployment puts the socket

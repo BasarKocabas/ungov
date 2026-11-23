@@ -8,6 +8,9 @@ path = "/var/lib/ungov-relay/relay.db"
 [info]                       # NIP-11
 name = "example relay"
 description = ""
+# This relay's onion address (tor's hostname file). Needed for NIP-42: without it nobody
+# can authenticate, so gift wraps are never served.
+# onion = "<56 characters>.onion"
 
 [limits]
 max_message_bytes = 262144

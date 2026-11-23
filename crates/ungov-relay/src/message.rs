@@ -18,6 +18,8 @@ pub enum ClientMessage<'a> {
     },
     Close(String),
     Count(String),
+    /// NIP-42: a signed kind 22242 event (checked by the session).
+    Auth(Box<Event>),
     /// NIP-77: `msg` is the decoded negentropy message.
     NegOpen {
         sub: String,
@@ -88,6 +90,11 @@ fn notice(s: impl Into<String>) -> ParseError {
     ParseError::Notice(s.into())
 }
 
+fn event(raw: &str) -> Result<Event, ParseError> {
+    serde_json::from_str::<Shape>(raw).map_err(|e| notice(format!("invalid: event shape: {e}")))?;
+    serde_json::from_str(raw).map_err(|e| notice(format!("invalid: event: {e}")))
+}
+
 /// Parse one text frame. `max_bytes` is `max_message_bytes` (step 1).
 pub fn parse(text: &str, max_bytes: usize) -> Result<ClientMessage<'_>, ParseError> {
     if text.len() > max_bytes {
@@ -106,15 +113,12 @@ pub fn parse(text: &str, max_bytes: usize) -> Result<ClientMessage<'_>, ParseErr
     match (kind, parts.len()) {
         ("EVENT", 2) => {
             let raw = parts[1].get();
-            serde_json::from_str::<Shape>(raw)
-                .map_err(|e| notice(format!("invalid: event shape: {e}")))?;
-            let event =
-                serde_json::from_str(raw).map_err(|e| notice(format!("invalid: event: {e}")))?;
             Ok(ClientMessage::Event {
                 raw,
-                event: Box::new(event),
+                event: Box::new(event(raw)?),
             })
         }
+        ("AUTH", 2) => Ok(ClientMessage::Auth(Box::new(event(parts[1].get())?))),
         ("REQ", n) if n >= 2 => {
             let sub = string(1)?;
             let mut filters = Vec::with_capacity(n - 2);
@@ -188,6 +192,10 @@ mod tests {
         assert!(is_notice(parse("[]", 100)));
         assert!(is_notice(parse("[1]", 100)));
         assert!(is_notice(parse(r#"["AUTH",{}]"#, 100)));
+        assert!(matches!(
+            parse(&format!(r#"["AUTH",{EVENT}]"#), 1 << 20),
+            Ok(ClientMessage::Auth(_))
+        ));
         assert!(is_notice(parse(r#"["REQ",1,{}]"#, 100)));
         assert_eq!(
             parse(r#"["REQ","s",{"kinds":"x"}]"#, 100).unwrap_err(),
