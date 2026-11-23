@@ -70,6 +70,7 @@
 - Identities screen (task 6, part B): create, switch, export (`ncryptsec` behind the passphrase, Copy clears the clipboard after 60 s) and delete (passphrase, a confirmation naming what is lost), opened from the identity switcher. Identity hues follow the identity, so deleting one no longer recolours the others.
 - `feed.author` and `ungov-cli feed --author` (task 7, part A): the notes this device holds by one author, for the Profile screen.
 - Discover tab (task 7, part B): browse one of the identity's relays (read over Tor only when Read is pressed), with likes, replies, threads, profiles and older notes; profiles list the person's notes held on this device.
+- First run (task 8): create the vault in the app, then "Getting started": Tor progress, the first identity and the first relay.
 
 ### Phase 3 — Client daemon and social basics
 

@@ -7,6 +7,7 @@ mod fonts;
 mod ident;
 mod identicon;
 mod relays;
+mod setup;
 mod text;
 mod theme;
 
@@ -67,7 +68,13 @@ struct App {
 enum Screen {
     Connecting,
     NoDaemon(String),
-    NoVault,
+    /// First run: no vault yet.
+    Create {
+        pass: Zeroizing<String>,
+        again: Zeroizing<String>,
+        error: Option<String>,
+        busy: bool,
+    },
     Unlock {
         pass: Zeroizing<String>,
         error: Option<String>,
@@ -91,6 +98,8 @@ struct Home {
     manage: ident::Manage,
     /// Where Esc returns to from Identities.
     back: Tab,
+    /// "Getting started" instead of the tabs: set when Home first opens with no identity.
+    setup: bool,
 }
 
 impl Home {
@@ -191,6 +200,14 @@ enum Message {
     Exported(u64, i64, Result<ungov_ipc::Exported, Fail>),
     Deleted(u64, i64, Result<(), Fail>),
     CopyKey,
+    CreatePass(Typed),
+    CreateAgain(Typed),
+    CreateVault,
+    VaultCreated(Result<(), Fail>),
+    /// Leave "Getting started" (done or skipped).
+    FinishSetup,
+    /// Tab (`true`) or Shift+Tab between the Create screen's fields.
+    FocusNext(bool),
 }
 
 /// Passphrase text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -359,10 +376,16 @@ impl App {
     /// Moves to the screen the vault state calls for, unless already there.
     fn follow_vault(&mut self, vault: VaultState) -> Task<Message> {
         match (vault, &self.screen) {
-            (VaultState::None, Screen::NoVault) => Task::none(),
+            (VaultState::None, Screen::Create { .. }) => Task::none(),
             (VaultState::None, _) => {
-                self.screen = Screen::NoVault;
-                Task::none()
+                self.epoch += 1;
+                self.screen = Screen::Create {
+                    pass: Zeroizing::default(),
+                    again: Zeroizing::default(),
+                    error: None,
+                    busy: false,
+                };
+                operation::focus(setup::PASS_ID)
             }
             (VaultState::Locked, Screen::Unlock { .. }) => Task::none(),
             (VaultState::Locked, _) => {
@@ -410,11 +433,12 @@ impl App {
         let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
             return Task::none();
         };
-        if home.tab == Tab::Home {
+        if home.tab == Tab::Home && !home.setup {
             return self.load_feed();
         }
-        // Discover picks from the same list; reading it is local and cheap.
-        if matches!(home.tab, Tab::Relays | Tab::Discover) {
+        // Discover picks from the same list, and setup's relay step shows it; reading it is
+        // local and cheap.
+        if home.setup || matches!(home.tab, Tab::Relays | Tab::Discover) {
             let r = &mut home.relays;
             if r.loading {
                 return Task::none();
@@ -588,6 +612,7 @@ impl App {
                     feed_state,
                     discover,
                     mut manage,
+                    setup,
                 ) = match &mut self.screen {
                     Screen::Home(h) => (
                         h.identities.get(h.active).map(|i| i.id),
@@ -599,6 +624,7 @@ impl App {
                         std::mem::take(&mut h.feed),
                         std::mem::replace(&mut h.discover, feed::Feed::discover()),
                         std::mem::take(&mut h.manage),
+                        h.setup,
                     ),
                     _ => (
                         None,
@@ -610,6 +636,7 @@ impl App {
                         feed::Feed::default(),
                         feed::Feed::discover(),
                         ident::Manage::default(),
+                        identities.is_empty(),
                     ),
                 };
                 // A panel (and an exported key in it) goes with its identity.
@@ -649,6 +676,7 @@ impl App {
                     relays: relay_tab,
                     manage,
                     back,
+                    setup,
                 }));
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
@@ -677,6 +705,10 @@ impl App {
             }
             Message::Tab(tab) => {
                 if let Screen::Home(home) = &mut self.screen {
+                    // Nothing opens behind "Getting started".
+                    if home.setup {
+                        return Task::none();
+                    }
                     if tab == Tab::Identities && home.tab != Tab::Identities {
                         home.back = home.tab;
                     }
@@ -698,7 +730,8 @@ impl App {
             // Esc: close the switcher, else leave a thread or profile.
             Message::CloseSwitcher => {
                 if let Screen::Home(home) = &mut self.screen {
-                    if home.switcher_open {
+                    if home.setup {
+                    } else if home.switcher_open {
                         home.switcher_open = false;
                     } else if home.tab == Tab::Identities {
                         if home
@@ -926,7 +959,15 @@ impl App {
                 let Some(url) = relays::relay_url(&r.input) else {
                     return Task::none();
                 };
-                let flags = r.flags;
+                // A first relay also takes direct messages.
+                let flags = if home.setup {
+                    relays::Flags {
+                        inbox: true,
+                        ..relays::Flags::default()
+                    }
+                } else {
+                    r.flags
+                };
                 self.save_relay(url, flags, true)
             }
             Message::SetFlags(url, flags) => self.save_relay(url, flags, false),
@@ -979,6 +1020,68 @@ impl App {
             Message::Locked(Err(Fail::Gone(e))) => self.lost(e),
             // The next poll shows the true vault state.
             Message::Locked(Err(_)) => Task::none(),
+            Message::CreatePass(Typed(s)) => {
+                if let Screen::Create { pass, error, .. } = &mut self.screen {
+                    *pass = s;
+                    *error = None;
+                }
+                Task::none()
+            }
+            Message::CreateAgain(Typed(s)) => {
+                if let Screen::Create { again, error, .. } = &mut self.screen {
+                    *again = s;
+                    *error = None;
+                }
+                Task::none()
+            }
+            Message::CreateVault => {
+                let Screen::Create {
+                    pass, again, busy, ..
+                } = &mut self.screen
+                else {
+                    return Task::none();
+                };
+                if *busy || setup::pass_ok(pass, again).is_err() {
+                    return Task::none();
+                }
+                *busy = true;
+                // As for Unlock: copied into an exact-size box, the typed buffers wiped.
+                let secret = SecretString::from(pass.as_str());
+                *pass = Zeroizing::default();
+                *again = Zeroizing::default();
+                let params = PassParams {
+                    passphrase: Passphrase(secret),
+                };
+                // Argon2id is tuned to about a second: a connection of its own.
+                Task::perform(
+                    alone(self.socket.clone(), "vault.create", params),
+                    Message::VaultCreated,
+                )
+            }
+            // Only the form that sent it: a late answer must not tear down a newer connection.
+            Message::VaultCreated(_)
+                if !matches!(self.screen, Screen::Create { busy: true, .. }) =>
+            {
+                Task::none()
+            }
+            Message::VaultCreated(Ok(())) => self.load_identities(),
+            Message::VaultCreated(Err(Fail::Gone(e))) => self.lost(e),
+            Message::VaultCreated(Err(e)) => {
+                if let Screen::Create { error, busy, .. } = &mut self.screen {
+                    *busy = false;
+                    *error = Some(e.to_string());
+                }
+                // Another client may have created it meanwhile: the next poll follows the vault.
+                operation::focus(setup::PASS_ID)
+            }
+            Message::FocusNext(true) => operation::focus_next(),
+            Message::FocusNext(false) => operation::focus_previous(),
+            Message::FinishSetup => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.setup = false;
+                }
+                Task::batch([self.load_feed(), self.refresh_tab()])
+            }
             Message::Feed(m) => self.feed_update(feed::Pane::Home, m),
             Message::Discover(m) => self.feed_update(feed::Pane::Discover, m),
             Message::IdentityName(s) => {
@@ -1202,11 +1305,12 @@ impl App {
                     .style(t::primary(t::HUES[0]))
                     .on_press(Message::Retry),
             ]),
-            Screen::NoVault => centred(column![
-                label("No vault yet").size(t::TITLE).font(t::SANS_BOLD),
-                label("Create one with ungov-cli vault create. Setting up from the app comes in a later version.")
-                    .line_height(t::LEADING),
-            ]),
+            Screen::Create {
+                pass,
+                again,
+                error,
+                busy,
+            } => setup::create_view(pass, again, error.as_deref(), *busy),
             Screen::Unlock { pass, error, busy } => {
                 let input = text_input("Passphrase", pass)
                     .id(PASS_ID)
@@ -1238,6 +1342,17 @@ impl App {
 
     fn home<'a>(&'a self, home: &'a Home) -> Element<'a, Message> {
         let accent = home.accent();
+        if home.setup {
+            let network = self.status.as_ref().map(|s| &s.network);
+            return row![
+                container(Space::new())
+                    .width(t::BAND)
+                    .height(Length::Fill)
+                    .style(t::fill(accent)),
+                setup::view(home, network, accent),
+            ]
+            .into();
+        }
         row![
             container(Space::new())
                 .width(t::BAND)
@@ -1291,6 +1406,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         match self.screen {
             Screen::Home(_) => keyboard::listen().filter_map(shortcut),
+            Screen::Create { .. } => keyboard::listen().filter_map(tab_key),
             _ => Subscription::none(),
         }
     }
@@ -1474,6 +1590,18 @@ fn shortcut(event: keyboard::Event) -> Option<Message> {
                 Tab::ALL.get(n.checked_sub(1)?).map(|&t| Message::Tab(t))
             }
         },
+        _ => None,
+    }
+}
+
+/// The Create screen's two fields: Tab moves between them.
+fn tab_key(event: keyboard::Event) -> Option<Message> {
+    match event {
+        keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Tab),
+            modifiers,
+            ..
+        } => Some(Message::FocusNext(!modifiers.shift())),
         _ => None,
     }
 }
@@ -2529,5 +2657,103 @@ mod tests {
         assert_eq!(p.notes.len(), 1);
         assert!(p.notes[0].liked_by_me);
         assert_eq!(p.next.as_deref(), Some("c"));
+    }
+
+    fn app_on_create() -> App {
+        let mut app = App {
+            socket: PathBuf::new(),
+            conn: None,
+            status: None,
+            polling: false,
+            screen: Screen::Connecting,
+            epoch: 0,
+            link: 0,
+        };
+        let _ = app.follow_vault(VaultState::None);
+        app
+    }
+
+    fn create_fields(app: &App) -> (&str, &str, Option<&str>, bool) {
+        match &app.screen {
+            Screen::Create {
+                pass,
+                again,
+                error,
+                busy,
+            } => (pass.as_str(), again.as_str(), error.as_deref(), *busy),
+            _ => panic!("not on Create"),
+        }
+    }
+
+    #[test]
+    fn passphrase_rules() {
+        assert!(setup::pass_ok("short", "short").is_err());
+        assert!(setup::pass_ok("twelve chars", "twelve charz").is_err());
+        assert!(setup::pass_ok("twelve chars", "twelve chars").is_ok());
+        // Characters, not bytes.
+        assert!(setup::pass_ok("ééééééééééé", "ééééééééééé").is_err());
+    }
+
+    #[test]
+    fn create_sends_only_a_valid_form_and_wipes_it() {
+        let mut app = app_on_create();
+        let typed = |s: &str| Typed(Zeroizing::new(s.into()));
+        let _ = app.update(Message::CreatePass(typed("correct horse battery")));
+        let _ = app.update(Message::CreateAgain(typed("correct horse batter")));
+        let _ = app.update(Message::CreateVault);
+        assert!(!create_fields(&app).3, "a mismatch sends nothing");
+
+        let _ = app.update(Message::CreateAgain(typed("correct horse battery")));
+        let _ = app.update(Message::CreateVault);
+        assert_eq!(create_fields(&app), ("", "", None, true));
+        // A second press while busy sends nothing either.
+        let _ = app.update(Message::CreateVault);
+
+        let _ = app.update(Message::VaultCreated(Err(Fail::Other("no".into()))));
+        assert_eq!(create_fields(&app), ("", "", Some("no"), false));
+        // A late answer for no form in flight changes nothing (it could tear down a newer
+        // connection).
+        let _ = app.update(Message::VaultCreated(Err(Fail::Gone("old".into()))));
+        assert_eq!(create_fields(&app).2, Some("no"));
+        // A poll that still says "no vault" keeps the form.
+        let _ = app.follow_vault(VaultState::None);
+        assert_eq!(create_fields(&app).2, Some("no"));
+    }
+
+    #[test]
+    fn a_new_vault_opens_getting_started_until_finished() {
+        let mut app = app_on_create();
+        let _ = app.update(Message::VaultCreated(Ok(())));
+        let _ = app.update(Message::Identities(1, Ok(vec![])));
+        assert!(home(&app).setup);
+        // Nothing opens behind it, and Esc has nowhere to go.
+        let _ = app.update(Message::Tab(Tab::Relays));
+        let _ = app.update(Message::CloseSwitcher);
+        assert_eq!(home(&app).tab, Tab::Home);
+
+        let _ = app.update(Message::Created(1, Ok(info(1))));
+        let _ = app.update(Message::Identities(1, Ok(vec![info(1)])));
+        let h = home(&app);
+        assert!(h.setup && h.identities[h.active].id == 1);
+        assert!(!setup::done(h), "no relay yet");
+
+        let _ = app.update(Message::RelaysLoaded(
+            1,
+            Ok(vec![relay("ws://a.onion", true, true, true)]),
+        ));
+        assert!(setup::done(home(&app)));
+        let _ = app.update(Message::FinishSetup);
+        assert!(!home(&app).setup);
+        let _ = app.update(Message::Tab(Tab::Relays));
+        assert_eq!(home(&app).tab, Tab::Relays);
+    }
+
+    #[test]
+    fn identities_already_there_skip_getting_started() {
+        assert!(!home(&app_on_home()).setup);
+        // Deleting the last identity later keeps the tabs.
+        let mut app = app_on_home();
+        let _ = app.update(Message::Identities(0, Ok(vec![])));
+        assert!(!home(&app).setup);
     }
 }
