@@ -1,7 +1,7 @@
 # ungov
 
 Anonymous, censorship-resistant social platform: Rust, Nostr events over onion-service relays,
-embedded Arti, SQLCipher, MLS (Marmot/MDK), GPUI desktop UI.
+embedded Arti, SQLCipher, MLS (Marmot/MDK), iced desktop UI.
 
 **`docs/IMPLEMENTATION_GUIDE.md` is the spec.** Rules R-1…R-10 (section 0), invariants
 INV-1…INV-11 (section 3) and phases 0–9 (section 13) are binding. `docs/DECISIONS.md` records
@@ -12,8 +12,8 @@ for the current task before writing code; don't re-read the whole file each sess
 Phases 0–4 are done (relay behind the system tor as an onion service; Arti and SOCKS
 transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
 feature 11.1; `ungov-cli` is an IPC client; NIP-17 DMs: Oneshot sending, NIP-42 inbox sync,
-the relay's kind-1059 policy, NIP-49 import). Next: phase 5 (desktop UI, GPUI; the
-`frontend-design` skill is installed for it). Check
+the relay's kind-1059 policy, NIP-49 import). Phase 5 (desktop UI, iced) is in progress. For any `ungov-app` design or UI code, invoke the
+`ungov-ui` skill first; it applies the UI safety rules and then `frontend-design`. Check
 `CHANGELOG.md` and `git log` for where things stand.
 
 ## Owner rules (beyond the guide)
@@ -48,6 +48,11 @@ the relay's kind-1059 policy, NIP-49 import). Next: phase 5 (desktop UI, GPUI; t
 - arti-client 0.48: `ArtiTransport` owns a Tokio runtime for Arti and shuts it down on drop (Arti has no shutdown call); `connect` runs inside it. `DataStream` buffers writes, so flush after writing (tokio-tungstenite's
   `send` does). Isolation = one `IsolationToken` per `IsolationKey`. Building the transport crate
   alone needs the `static-sqlite` feature (no system `libsqlite3` on Fedora).
+- iced 0.14 (replaced GPUI, which always links an HTTP client): `default-features = false`, Wayland
+  only, `thread-pool` executor (no `time::every` there: poll by chaining a `Task` that sleeps).
+  `iced::run(update, view)`; views return `Element<'_, Message>`.
+  Fonts: only the bundled ones (`ungov-app/src/fonts.rs`, RUSTSEC-2026-0192 ignore; re-check it at
+  each `/phase-start` together with the rusqlite hold).
 - tokio-tungstenite 0.30 with only `handshake`: server side uses
   `WebSocketStream::from_partially_read`; client side wraps a transport stream with
   `client_async` (`connect_async` is banned by clippy.toml, INV-1).

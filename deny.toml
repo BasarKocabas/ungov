@@ -14,6 +14,9 @@ ignore = [
   # not in the resolved Linux graph, so cargo deny never sees it.
   { id = "RUSTSEC-2024-0436", reason = "paste unmaintained (compile-time proc macro), via tor-error; no advisory" },
   { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, via Arti; no advisory" },
+  # Owner decision 2026-11-23: ttf-parser via iced 0.14 (cosmic-text 0.15 -> fontdb 0.23). The app parses
+  # only its bundled fonts (FONTCONFIG_FILE lock, tests/fonts.rs). Re-check at each phase start.
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained, via iced; no advisory; only our bundled fonts are parsed" },
 ]
 
 [licenses]

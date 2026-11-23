@@ -15,7 +15,7 @@ step "tests";   cargo nextest run --workspace --locked --features dev --no-tests
 
 step "dependency boundary (INV-2, section 4.3)"
 # The UI, the CLI and the IPC crate must not be able to reach the network.
-banned='^(ungov-transport|arti-client|tor-.*|tokio-tungstenite|hyper|reqwest|ureq|isahc|curl|surf|attohttpc|nostr-sdk|nostr-relay-pool) '
+banned='^(ungov-transport|arti-client|tor-.*|tokio-tungstenite|hyper(-.*)?|(.*-)?reqwest|ureq|isahc|curl|surf|attohttpc|http-body|rustls|native-tls|tokio-socks|nostr-sdk|nostr-relay-pool) '
 for p in ungov-app ungov-cli ungov-ipc; do
   tree=$(cargo tree --locked -p "$p" -e normal --prefix none)
   [ -n "$tree" ] || { echo "boundary check broken: empty tree for $p"; exit 1; }

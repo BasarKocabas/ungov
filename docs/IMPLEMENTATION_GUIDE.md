@@ -63,7 +63,7 @@ Do not reopen these without asking.
 | Group encryption | MLS for every group chat from the start, through the Marmot protocol and its Rust kit (MDK). |
 | 1:1 messages | Nostr gift-wrapped private messages (NIP-17). |
 | Process model | A core daemon owns keys, database, and network. The UI is a separate process with no network access. |
-| UI toolkit | GPUI (pure Rust, GPU-rendered, no web engine). Not Tauri, not Electron. |
+| UI toolkit | iced (pure Rust, GPU-rendered, no web engine, no HTTP client in its dependency tree). Not Tauri, not Electron. (GPUI was the first choice; it always links an HTTP client, see DECISIONS.md 2026-11-23.) |
 | First platform | Linux desktop, Fedora 44 KDE on Wayland. Mobile later with native UIs over the same Rust core. |
 | Media | Last phase. Text only until then. |
 
@@ -134,7 +134,7 @@ These hold in every phase. A change that breaks one is a bug, whatever else it a
  CLIENT MACHINE                                         RELAY MACHINE
  ┌──────────────┐  Unix socket   ┌───────────────────┐
  │ ungov-app    │◄──────────────►│ ungov-cored       │
- │ (GPUI UI)    │  JSON-RPC      │  vault            │
+ │ (iced UI)    │  JSON-RPC      │  vault            │
  │ no network   │                │  store (SQLCipher)│
  └──────────────┘                │  ingest · sync    │
  ┌──────────────┐  same socket   │  outbox · ipc     │
@@ -179,7 +179,7 @@ ungov/
 │   ├── ungov-cored/       # client daemon binary + IPC server
 │   ├── ungov-ipc/         # IPC message types and a client; no network deps
 │   ├── ungov-cli/         # command-line client of the IPC API
-│   └── ungov-app/         # GPUI desktop UI (phase 5)
+│   └── ungov-app/         # iced desktop UI (phase 5)
 ├── tests/                 # cross-crate integration tests
 ├── fuzz/                  # cargo-fuzz targets
 └── benches/
@@ -215,7 +215,7 @@ Owner's rule: every dependency is on its newest stable release. Pin the newest o
 | Serialisation | `serde`, `serde_json`, `toml` | |
 | Errors and logs | `thiserror`, `tracing` | |
 | CLI | `clap` | |
-| UI | `gpui` | Published on crates.io, pre-1.0, frequent breaking changes. Pin an exact version. Optional component library: `gpui-component`. **VERIFY** Wayland feature flag names. |
+| UI | `iced` | Published on crates.io, pre-1.0, breaking changes between minor versions. Pin an exact version, `default-features = false`, Wayland backend only. |
 | Tooling | `cargo-deny`, `cargo-audit`, `cargo-nextest`, `cargo-fuzz`, `proptest`, `criterion` | |
 
 ---
@@ -792,7 +792,7 @@ Outline only; write a detailed design and get human approval before starting.
 ### 12.1 Rules
 
 - The UI talks only to `ungov-cored` over the IPC socket. It holds no keys and opens no network connections (INV-2).
-- Do not configure an HTTP client in GPUI. Never give an image element a URL. Images, when they arrive in phase 8, are decoded from bytes handed over by the core.
+- The UI's dependency tree contains no HTTP, TLS or SOCKS crate (checked by `ci.sh`). Never load an image from a URL or a path supplied by the network. Images, when they arrive in phase 8, are decoded from bytes handed over by the core.
 - Render all user-generated text as plain text. No markup interpretation beyond line breaks and, optionally, a small safe subset implemented locally.
 - Lists are virtualised and paged through IPC cursors. The UI never loads a whole feed.
 - At startup the UI applies an operating-system sandbox that removes network access (phase 9), and has a self-test that proves it.
@@ -960,7 +960,7 @@ Write the design document for section 11.5, get human approval, then implement t
 
 Tasks:
 
-1. UI sandbox: at startup, drop the ability to create internet sockets (seccomp filter or Landlock, or launch as a systemd transient unit with a private network namespace). Include a hidden self-test command that tries to open a TCP socket and must fail. **VERIFY** the mechanism against what GPUI needs on Wayland (Unix sockets for the compositor and D-Bus must still work).
+1. UI sandbox: at startup, drop the ability to create internet sockets (seccomp filter or Landlock, or launch as a systemd transient unit with a private network namespace). Include a hidden self-test command that tries to open a TCP socket and must fail. **VERIFY** the mechanism against what iced (winit) needs on Wayland (Unix sockets for the compositor and D-Bus must still work).
 2. systemd units with hardening for `ungov-cored` (user unit) and `ungov-relayd` (system unit): no new privileges, no core dumps, restricted address families, read-only system directories.
 3. Relay: adaptive minimum PoW under load; an index over live subscriptions so matching a new event does not scan every subscription.
 4. Fuzzing campaigns for every parser; a 24-hour soak test with synthetic users.
@@ -1031,14 +1031,13 @@ Build an instrumented in-process relay for tests that records, per connection: w
 
 ## 15. Development environment (Fedora 44)
 
-Starting point; **VERIFY** package names and GPUI's current Linux build requirements.
+Starting point; **VERIFY** package names and iced's current Linux build requirements.
 
 ```bash
 sudo dnf install -y \
   gcc gcc-c++ clang cmake make pkgconf-pkg-config perl-core \
   openssl-devel sqlite-devel \
-  wayland-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel \
-  fontconfig-devel freetype-devel vulkan-loader-devel mesa-vulkan-drivers \
+  libwayland-client libxkbcommon vulkan-loader mesa-vulkan-drivers \
   tor strace tcpdump
 
 # Rust via rustup, then:
@@ -1047,7 +1046,7 @@ cargo install cargo-deny cargo-audit cargo-nextest cargo-fuzz
 
 Notes:
 
-- KDE Plasma on Fedora runs on Wayland. Build GPUI with its Wayland backend; X11 support is optional.
+- KDE Plasma on Fedora runs on Wayland. Build iced with its Wayland backend only (no `x11` feature). The UI needs no `-devel` package to build: winit and wgpu load `libwayland-client`, `libxkbcommon` and the Vulkan loader at runtime, and fonts are parsed in Rust (fontdb). Without a Vulkan driver iced falls back to its software renderer (tiny-skia).
 - SELinux is enforcing by default. See section 8.4 for the relay socket.
 - For local Tor testing, run the relay and the client on the same machine through a real onion address; it works, just slowly.
 - If Tor does not bootstrap on your network, configure bridges before concluding anything is broken.
@@ -1093,7 +1092,7 @@ Keep this list current. The UI's security description must be consistent with it
 5. **Group traffic is groupable.** A relay can tell which group events belong together, and their volume and timing.
 6. **Public relay lists** reveal which relays an identity uses.
 7. **Small network.** A new network with few users and few relays gives each user a small crowd to hide in.
-8. **Young dependencies.** Arti is younger than the C tor client; Marmot and MDK describe themselves as still maturing; GPUI and the `nostr` crate are pre-1.0.
+8. **Young dependencies.** Arti is younger than the C tor client; Marmot and MDK describe themselves as still maturing; iced and the `nostr` crate are pre-1.0.
 9. **Spam.** Proof of work and follow-based filtering raise the cost; they do not stop a determined flooder.
 10. **Device compromise** defeats everything while the vault is unlocked.
 11. **Deletion is a request.** Anyone who already has an event can keep it.
@@ -1207,7 +1206,7 @@ Resolve each before the phase shown.
 | 3 | `negentropy` crate protocol version against NIP-77. |
 | 4 | Gift-wrap deletion rule in NIP-59 / NIP-17. |
 | 4 | Latest NIP-44 version and test vectors. |
-| 5 | GPUI version, Wayland feature flags, Fedora build dependencies, default HTTP client behaviour. |
+| 5 | UI toolkit version, Wayland feature flags, Fedora build dependencies, and that its dependency tree has no network client. |
 | 6 | Current MDK crate layout, API, storage encryption, audit findings and fixes; Marmot kind numbers and MIP status. |
-| 9 | Sandbox mechanism compatible with GPUI on Wayland. |
+| 9 | Sandbox mechanism compatible with iced on Wayland. |
 

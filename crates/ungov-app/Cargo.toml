@@ -1,10 +1,18 @@
 [package]
 name = "ungov-app"
-description = "GPUI desktop UI (phase 5)."
+description = "Desktop UI (phase 5), an IPC client of ungov-cored."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# Wayland only (KDE Plasma). No x11, theme detection, image, svg or a timer runtime (smol/tokio).
+# `advanced` only for the font self-test (reads the font database).
+iced = { workspace = true, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "advanced-shaping", "advanced"] }
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
