@@ -156,6 +156,17 @@ pub struct IdentityExport {
     pub passphrase: Passphrase,
 }
 
+/// `identity.import`: a NIP-49 `ncryptsec` and the passphrase it was encrypted with (not
+/// necessarily the vault's). Both travel as secrets: never printed by `Debug`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityImport {
+    pub ncryptsec: Passphrase,
+    pub passphrase: Passphrase,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
 /// `relay.list`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -541,6 +552,19 @@ mod tests {
             truncated: false,
         };
         assert!(!format!("{send:?}{info:?}").contains("secret"));
+    }
+
+    #[test]
+    fn import_debug_never_shows_the_key_or_passphrase() {
+        let p: IdentityImport = serde_json::from_str(
+            r#"{"ncryptsec":"ncryptsec1secretkey","passphrase":"hunter2","label":"x"}"#,
+        )
+        .unwrap();
+        let shown = format!("{p:?}");
+        assert!(
+            !shown.contains("ncryptsec1") && !shown.contains("hunter2"),
+            "{shown}"
+        );
     }
     use serde_json::{Value, json};
 

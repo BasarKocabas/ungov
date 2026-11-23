@@ -26,9 +26,10 @@ use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error};
 use ungov_ipc::{
     Author, ChangePassphrase, Contact, Conversation, DmInfo, DmRef, DmSend, EventRef, FeedPage,
-    Followed, IdentityCreate, IdentityExport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network,
-    Note, NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd,
-    RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView, VaultState, code,
+    Followed, IdentityCreate, IdentityExport, IdentityImport, IdentityInfo, IdentityRef, KeyRef,
+    MAX_LINE, Network, Note, NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published,
+    ReactionSet, RelayAdd, RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView,
+    VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -337,15 +338,16 @@ impl Daemon {
             }
             "identity.create" => {
                 let p: IdentityCreate = params(p)?;
-                if let Some(l) = &p.label
-                    && (l.chars().count() > MAX_LABEL || l.chars().any(char::is_control))
-                {
-                    return Err(err(
-                        code::INVALID,
-                        "label too long or has control characters",
-                    ));
-                }
+                check_label(p.label.as_deref())?;
                 let id = s.core.identity_create(p.label.as_deref()).map_err(rpc)?;
+                json(info(id))
+            }
+            "identity.import" => {
+                let p: IdentityImport = params(p)?;
+                check_label(p.label.as_deref())?;
+                let (key, pass) = (p.ncryptsec.0.expose_secret(), &p.passphrase.0);
+                let id = block_in_place(|| s.core.import_identity(key, pass, p.label.as_deref()))
+                    .map_err(rpc)?;
                 json(info(id))
             }
             "identity.export" => {
@@ -711,6 +713,16 @@ fn page_of(page: &social::Page) -> Page {
 fn published(id: Option<EventId>) -> Published {
     Published {
         id: id.map(|i| i.to_hex()),
+    }
+}
+
+fn check_label(label: Option<&str>) -> Result<(), RpcError> {
+    match label {
+        Some(l) if l.chars().count() > MAX_LABEL || l.chars().any(char::is_control) => Err(err(
+            code::INVALID,
+            "label too long or has control characters",
+        )),
+        _ => Ok(()),
     }
 }
 

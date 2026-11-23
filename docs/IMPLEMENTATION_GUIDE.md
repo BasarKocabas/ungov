@@ -591,7 +591,7 @@ Directories are mode 0700. Relay lists and identities live in the database, not 
 - The daemon starts **locked**: no database open, no network. `vault.unlock` opens the databases and starts Tor. `vault.lock` closes everything and zeroises keys.
 - Changing the passphrase re-wraps the data key only.
 - Disable core dumps for the process. Use `zeroize` and `secrecy` for every secret. Never pass secrets in arguments or environment variables.
-- Identity secret keys are stored as rows in `main.db`. Export uses NIP-49 and requires the passphrase again.
+- Identity secret keys are stored as rows in `main.db`. Export uses NIP-49 and requires the passphrase again. Import takes an `ncryptsec` and the passphrase it was encrypted with, which need not be the vault's.
 
 ### 10.3 Store schema (starting point)
 

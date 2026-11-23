@@ -205,7 +205,7 @@ impl Store {
     }
 
     /// Store an existing key as an identity (NIP-49 import, phase 4 task 4).
-    pub fn identity_add(
+    pub(crate) fn identity_add(
         &mut self,
         keys: &Keys,
         label: Option<&str>,
@@ -410,6 +410,19 @@ impl Store {
             })
         })
         .collect()
+    }
+
+    /// Whether any identity follows, mutes or has messages with `pubkey`: making that key an
+    /// identity too would tie the two together (INV-6).
+    pub fn is_contact(&self, pubkey: &PublicKey) -> Result<bool, Error> {
+        let k = pubkey.as_bytes().as_slice();
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM follow WHERE pubkey = ?1)
+                 OR EXISTS (SELECT 1 FROM mute WHERE pubkey = ?1)
+                 OR EXISTS (SELECT 1 FROM dm_message WHERE peer = ?1)",
+            [k],
+            |r| r.get(0),
+        )?)
     }
 
     /// Follow `pubkey`. Refuses the vault's own identities: the follow would put both keys in

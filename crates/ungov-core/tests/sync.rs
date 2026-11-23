@@ -322,13 +322,7 @@ async fn dm_wraps_travel_alone_on_oneshot_connections() {
     b.set_policy(policy);
     a.start_sync(net.transport.clone(), cfg()).unwrap();
     b.start_sync(net.transport.clone(), cfg()).unwrap();
-    // Alice's key is made here so a second vault can hold it too.
-    let alice_keys = nostr::key::Keys::generate();
-    let alice = a
-        .store()
-        .unwrap()
-        .identity_add(&alice_keys, Some("alice"), now_ms() / 1000)
-        .unwrap();
+    let alice = a.identity_create(Some("alice")).unwrap();
     let bob = b.identity_create(Some("bob")).unwrap();
     // Each on its own relay, which is also its inbox.
     a.relay_add(alice.id, &net.relays[0].url, true, true, true)
@@ -403,18 +397,19 @@ async fn dm_wraps_travel_alone_on_oneshot_connections() {
         (id, "hello bob", "received")
     );
 
-    // A second vault holding alice's key finds the self-copy on alice's inbox relay.
+    // A second vault holding alice's key (NIP-49 export and import) finds the self-copy on
+    // alice's inbox relay.
     let dir_a2 = tempfile::tempdir().unwrap();
     let mut a2 = vault_at(dir_a2.path());
-    let alice2 = {
-        let mut s = a2.store().unwrap();
-        let me = s
-            .identity_add(&alice_keys, Some("alice"), now_ms() / 1000)
-            .unwrap();
-        s.relay_add(me.id, &net.relays[0].url, false, false, true)
-            .unwrap();
-        me
-    };
+    let ncryptsec = a.export_identity(alice.id, &pass()).unwrap();
+    let alice2 = a2
+        .import_identity(&ncryptsec, &pass(), Some("alice"))
+        .unwrap();
+    assert_eq!(alice2.pubkey, alice.pubkey);
+    a2.store()
+        .unwrap()
+        .relay_add(alice2.id, &net.relays[0].url, false, false, true)
+        .unwrap();
     a2.start_sync(net.transport.clone(), cfg()).unwrap();
     wait_until("the second vault has the self-copy", || {
         received(&a2, alice2.id, &bob.pubkey).len() == 1

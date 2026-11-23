@@ -662,6 +662,44 @@ impl Core {
         .map_err(|_| Error::Export)?;
         encrypted.to_bech32().map_err(|_| Error::Export)
     }
+
+    /// Add the key in a NIP-49 `ncryptsec` as a new identity. `pass` is the passphrase it was
+    /// encrypted with (another client's export need not use this vault's).
+    pub fn import_identity(
+        &mut self,
+        ncryptsec: &str,
+        pass: &SecretString,
+        label: Option<&str>,
+    ) -> Result<Identity, Error> {
+        use nostr::nips::nip19::FromBech32;
+        let encrypted = EncryptedSecretKey::from_bech32(ncryptsec.trim())
+            .map_err(|_| Error::Invalid("not an ncryptsec key"))?;
+        // scrypt memory doubles per step; a hostile string must not make us allocate GiBs.
+        if encrypted.log_n() > EncryptedSecretKey::MAX_LOG_N {
+            return Err(Error::Invalid(
+                "key is encrypted with a scrypt cost above 2^18",
+            ));
+        }
+        drop(self.store()?); // locked: fail before the slow part
+        let secret = encrypted
+            .decrypt(pass.expose_secret())
+            .map_err(|_| Error::WrongPassphrase)?;
+        let keys = nostr::key::Keys::new(secret);
+        let id = {
+            let mut store = self.store()?;
+            if store.identity_by_pubkey(&keys.public_key())?.is_some() {
+                return Err(Error::Invalid(
+                    "this key is already an identity in this vault",
+                ));
+            }
+            if store.is_contact(&keys.public_key())? {
+                return Err(Error::LinksIdentities);
+            }
+            store.identity_add(&keys, label, now_ms() / 1000)?
+        };
+        self.refresh_sync()?;
+        Ok(id)
+    }
 }
 
 #[cfg(test)]
@@ -725,6 +763,79 @@ mod tests {
             .decrypt("pw")
             .unwrap();
         assert_eq!(nostr::key::Keys::new(back).public_key(), id.pubkey);
+    }
+
+    #[test]
+    fn import_takes_an_export_into_another_vault_once() {
+        let pass = SecretString::from("pw");
+        let vault_in = |dir: &tempfile::TempDir| {
+            let mut core = Core::new(dir.path()).unwrap();
+            core.create(&pass, vault::FLOOR).unwrap();
+            core
+        };
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (one, mut two) = (vault_in(&d1), vault_in(&d2));
+        let id = one.store().unwrap().identity_create(None, 1).unwrap();
+        let out = one.export_identity(id.id, &pass).unwrap();
+
+        let wrong = SecretString::from("nope");
+        assert!(matches!(
+            two.import_identity(&out, &wrong, None),
+            Err(Error::WrongPassphrase)
+        ));
+        for junk in ["", "ncryptsec1qqqq", "npub1xyz", &out[..out.len() - 1]] {
+            assert!(matches!(
+                two.import_identity(junk, &pass, None),
+                Err(Error::Invalid(_))
+            ));
+        }
+        let got = two.import_identity(&out, &pass, Some("moved")).unwrap();
+        assert_eq!(
+            (got.pubkey, got.label.as_deref()),
+            (id.pubkey, Some("moved"))
+        );
+        assert!(matches!(
+            two.import_identity(&out, &pass, None),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(two.store().unwrap().identity_list().unwrap().len(), 1);
+        // A key one of the vault's identities follows cannot become an identity too (INV-6).
+        let third = one.store().unwrap().identity_create(None, 1).unwrap();
+        let third_out = one.export_identity(third.id, &pass).unwrap();
+        let npub = nostr::nips::nip19::ToBech32::to_bech32(&third.pubkey).unwrap();
+        two.follow_add(got.id, &npub).unwrap();
+        assert!(matches!(
+            two.import_identity(&third_out, &pass, None),
+            Err(Error::LinksIdentities)
+        ));
+        // The imported key signs.
+        let note = two.post(got.id, "hello", None).unwrap();
+        let stored = two.store().unwrap().event(&note).unwrap().unwrap();
+        assert_eq!(stored.pubkey, id.pubkey);
+        assert!(stored.verify().is_ok());
+    }
+
+    #[test]
+    fn import_refuses_scrypt_costs_above_the_cap_before_deriving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        let pass = SecretString::from("pw");
+        core.create(&pass, vault::FLOOR).unwrap();
+        let key = nostr::key::Keys::generate();
+        let small =
+            EncryptedSecretKey::new(key.secret_key(), "pw", 1, KeySecurity::Medium).unwrap();
+        let mut bytes = small.as_vec();
+        bytes[1] = EncryptedSecretKey::MAX_LOG_N + 1;
+        let costly = EncryptedSecretKey::from_slice(&bytes)
+            .unwrap()
+            .to_bech32()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            core.import_identity(&costly, &pass, None),
+            Err(Error::Invalid(_))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     /// Kind 10050 is published when the identity's inbox set changes, and only then.

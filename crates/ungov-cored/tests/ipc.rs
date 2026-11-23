@@ -269,7 +269,71 @@ async fn session_never_returns_a_secret_key() {
     )
     .await
     .unwrap();
+    // identity.import: another client's export, with its own passphrase.
+    let foreign = nostr::key::Keys::generate();
+    let foreign_enc = nostr::nips::nip49::EncryptedSecretKey::new(
+        foreign.secret_key(),
+        "theirs",
+        4,
+        nostr::nips::nip49::KeySecurity::Medium,
+    )
+    .unwrap();
+    let foreign_sec = nostr::nips::nip19::ToBech32::to_bech32(&foreign_enc).unwrap();
+    let import = |key: &str, pass: &str, label: Value| json!({"ncryptsec": key, "passphrase": pass, "label": label});
+    assert_eq!(
+        go("identity.import", import(&foreign_sec, "pw2", json!(null))).await,
+        Err(code::WRONG_PASSPHRASE)
+    );
+    assert_eq!(
+        go(
+            "identity.import",
+            import(&foreign_sec, "theirs", json!("x".repeat(65)))
+        )
+        .await,
+        Err(code::INVALID)
+    );
+    let imported = go(
+        "identity.import",
+        import(&foreign_sec, "theirs", json!("theirs")),
+    )
+    .await
+    .unwrap();
+    let npub = nostr::nips::nip19::ToBech32::to_bech32(&foreign.public_key()).unwrap();
+    assert_eq!(
+        (&imported["npub"], &imported["label"]),
+        (&json!(npub), &json!("theirs"))
+    );
+    // Already in this vault: the foreign key again, and our own export.
+    assert_eq!(
+        go(
+            "identity.import",
+            import(&foreign_sec, "theirs", json!(null))
+        )
+        .await,
+        Err(code::INVALID)
+    );
+    assert_eq!(
+        go("identity.import", import(&ncryptsec, "pw", json!(null))).await,
+        Err(code::INVALID)
+    );
+    assert_eq!(
+        go(
+            "identity.import",
+            import("ncryptsec1nope", "pw", json!(null))
+        )
+        .await,
+        Err(code::INVALID)
+    );
+
     go("vault.lock", json!({})).await.unwrap();
+    assert_eq!(
+        go(
+            "identity.import",
+            import(&foreign_sec, "theirs", json!(null))
+        )
+        .await,
+        Err(code::LOCKED)
+    );
     assert_eq!(
         go("vault.unlock", json!({"passphrase": "pw"})).await,
         Err(code::WRONG_PASSPHRASE)
