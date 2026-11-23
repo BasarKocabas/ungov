@@ -465,12 +465,23 @@ async fn social_methods_over_ipc() {
     assert_eq!(first["likes_total_unverified"], 1);
     assert_eq!(first["replies_followed"], 1);
     assert_eq!(page["notes"][0]["reply_to"], note.as_str());
+    // Our own note carries its delivery over our one write relay (whatever its state by now).
+    let d = &first["delivery"];
+    let total: u64 = ["queued", "sent", "failed"]
+        .iter()
+        .map(|k| d[*k].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 1, "{d}");
 
     let thread = go("thread.get", json!({"identity": i1, "id": reply}))
         .await
         .unwrap();
     assert_eq!(thread["root"], note.as_str());
     assert_eq!(thread["notes"].as_array().unwrap().len(), 2);
+    assert!(
+        thread["notes"][0]["delivery"].is_object(),
+        "thread notes too"
+    );
     go("event.delete", json!({"identity": i1, "id": reply}))
         .await
         .unwrap();

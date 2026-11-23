@@ -385,6 +385,8 @@ pub struct Note {
     pub liked_by_me: bool,
     /// `content` was cut (notes over 16 KiB).
     pub truncated: bool,
+    /// Our own notes: over our write relays. `None` for others' notes, and ours never queued.
+    pub delivery: Option<Delivery>,
 }
 
 /// `feed.page`, `feed.relay`.
@@ -630,6 +632,7 @@ mod tests {
             replies_total_unverified: 1,
             liked_by_me: true,
             truncated: false,
+            delivery: None,
         }
     }
 

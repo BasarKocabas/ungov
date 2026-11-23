@@ -62,6 +62,7 @@
 - Messages tab (task 3, part B): conversation list, open by npub or nprofile, chat view with "queued / sent to n of m relays" on our messages, the no-forward-secrecy notice, sending on its own daemon connection; a failed send keeps the text.
 - Relay health in `relay.list` (task 4, part A): last sync, events waiting, refusals in the last 7 days with the relay's reason, and failed attempts in a row; local records only, no probes.
 - Relays tab (task 4, part B): add an onion relay with read, write and inbox flags, change flags, remove after a confirmation that names what is lost, and a health line per relay.
+- Delivery state for our own notes (task 5, part A): `feed.page`, `feed.relay` and `thread.get` report queued, sent and failed counts over the identity's write relays.
 
 ### Phase 3 — Client daemon and social basics
 

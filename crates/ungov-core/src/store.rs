@@ -681,23 +681,40 @@ impl Store {
         let Some(wrap) = wrap else {
             return Ok(None);
         };
+        let wrap = EventId::from_slice(&wrap).map_err(|_| Error::BadDatabase)?;
+        Ok(Some(
+            self.event_delivery(identity, &wrap, "oneshot")?
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Delivery of one of the identity's events per relay, from its outbox rows of `class`
+    /// (a note: `identity`; repair copies on Oneshot are not counted). A relay counts once, by
+    /// its best row: sent, else queued, else failed (repair may queue it there again).
+    /// `None`: never queued.
+    pub fn event_delivery(
+        &self,
+        identity: i64,
+        id: &EventId,
+        class: &str,
+    ) -> Result<Option<Delivery>, Error> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT state, count(*) FROM outbox WHERE identity_id = ? AND event_id = ?
-             GROUP BY state",
+            "SELECT max(CASE state WHEN 'sent' THEN 2 WHEN 'pending' THEN 1 ELSE 0 END)
+             FROM outbox WHERE identity_id = ? AND event_id = ? AND class = ?
+             GROUP BY relay_id",
         )?;
-        let mut d = Delivery::default();
-        for row in stmt.query_map(params![identity, wrap], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        let mut d = None::<Delivery>;
+        for best in stmt.query_map(params![identity, id.as_bytes().as_slice(), class], |r| {
+            r.get::<_, i64>(0)
         })? {
-            let (state, n) = row?;
-            let n = u32::try_from(n).unwrap_or(u32::MAX);
-            match state.as_str() {
-                "pending" => d.queued += n,
-                "sent" => d.sent += n,
-                _ => d.failed += n,
+            let d = d.get_or_insert_default();
+            match best? {
+                2 => d.sent += 1,
+                1 => d.queued += 1,
+                _ => d.failed += 1,
             }
         }
-        Ok(Some(d))
+        Ok(d)
     }
 
     /// Peers this identity has messages with, newest conversation first, at most `limit`.
@@ -1339,5 +1356,73 @@ mod tests {
         assert!(stored.len() <= MAX_ERROR && stored.starts_with("blocked: é"));
         s.relay_health(relay, true, 3).unwrap();
         assert_eq!(s.relay_status(a, relay, 0).unwrap().fail_streak, 0);
+    }
+
+    /// A note's "queued / sent to n relays": its Identity rows only, this identity only.
+    #[test]
+    fn event_delivery_counts_one_class_for_one_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let (a, b) = (
+            s.identity_create(None, 1).unwrap().id,
+            s.identity_create(None, 1).unwrap().id,
+        );
+        let relay = |s: &mut Store, n: u8| {
+            let url = format!(
+                "ws://{}",
+                ungov_proto::OnionV3Addr::from_public_key([n; 32])
+            );
+            s.relay_add(a, &url.parse().unwrap(), true, true, false)
+                .unwrap()
+        };
+        let (r1, r2) = (relay(&mut s, 1), relay(&mut s, 2));
+        let e = {
+            use nostr::event::FinalizeEvent;
+            nostr::event::EventBuilder::new(Kind::TextNote, "x")
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        assert_eq!(s.event_delivery(a, &e.id, "identity").unwrap(), None);
+        s.outbox_add(a, "identity", r1, &e, 0).unwrap();
+        s.outbox_add(a, "identity", r2, &e, 0).unwrap();
+        s.outbox_add(a, "oneshot", r2, &e, 0).unwrap(); // a repair copy: not counted
+        s.outbox_add(b, "identity", r1, &e, 0).unwrap(); // another identity's row
+        let d = |s: &Store| s.event_delivery(a, &e.id, "identity").unwrap().unwrap();
+        assert_eq!(
+            d(&s),
+            Delivery {
+                queued: 2,
+                sent: 0,
+                failed: 0
+            }
+        );
+        let row = s.outbox_pending(a, "identity", r1).unwrap()[0].id;
+        s.outbox_update(row, "sent", None, None, None).unwrap();
+        assert_eq!(
+            d(&s),
+            Delivery {
+                queued: 1,
+                sent: 1,
+                failed: 0
+            }
+        );
+        // r2 refuses, then a repair copy reaches it; r1 gets a second (repair) copy: each relay
+        // still counts once, by its best row.
+        let row = s.outbox_pending(a, "identity", r2).unwrap()[0].id;
+        s.outbox_update(row, "failed", None, None, Some("x"))
+            .unwrap();
+        for r in [r1, r2] {
+            s.outbox_add(a, "identity", r, &e, 0).unwrap();
+            let row = s.outbox_pending(a, "identity", r).unwrap()[0].id;
+            s.outbox_update(row, "sent", None, None, None).unwrap();
+        }
+        assert_eq!(
+            d(&s),
+            Delivery {
+                queued: 0,
+                sent: 2,
+                failed: 0
+            }
+        );
     }
 }

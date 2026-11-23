@@ -475,11 +475,7 @@ impl Daemon {
                             created_at: m.created_at,
                             text: m.content,
                             truncated: m.truncated,
-                            delivery: m.delivery.map(|d| Delivery {
-                                queued: d.queued,
-                                sent: d.sent,
-                                failed: d.failed,
-                            }),
+                            delivery: m.delivery.map(delivery),
                         })
                         .collect(),
                     more,
@@ -512,7 +508,7 @@ impl Daemon {
                     .core
                     .home(p.identity, p.cursor.as_deref(), limit)
                     .map_err(rpc)?;
-                json(page_of(&page))
+                json(page_of(&s.core, p.identity, &page)?)
             }
             _ => Err(err(code::METHOD_NOT_FOUND, "method not found")),
         }
@@ -636,7 +632,7 @@ impl Daemon {
             .core
             .relay_page(p.identity, &url, p.cursor.as_deref(), limit)
             .map_err(rpc)?;
-        json(page_of(&page))
+        json(page_of(&s.core, p.identity, &page)?)
     }
 
     async fn thread(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
@@ -650,16 +646,11 @@ impl Daemon {
         if let Some(rx) = rx.map_err(rpc)? {
             let _ = rx.await;
         }
-        let t = self
-            .state
-            .lock()
-            .await
-            .core
-            .thread_local(p.identity, &id)
-            .map_err(rpc)?;
+        let s = self.state.lock().await;
+        let t = s.core.thread_local(p.identity, &id).map_err(rpc)?;
         json(ThreadView {
             root: t.root.to_hex(),
-            notes: t.notes.iter().map(note).collect(),
+            notes: notes(&s.core, p.identity, &t.notes)?,
             more: t.more,
         })
     }
@@ -738,13 +729,40 @@ fn note(n: &social::NoteView) -> Note {
         replies_total_unverified: n.replies_total,
         liked_by_me: n.liked_by_me,
         truncated: n.truncated,
+        delivery: None,
     }
 }
 
-fn page_of(page: &social::Page) -> Page {
-    Page {
-        notes: page.notes.iter().map(note).collect(),
+fn page_of(core: &Core, identity: i64, page: &social::Page) -> Result<Page, RpcError> {
+    Ok(Page {
+        notes: notes(core, identity, &page.notes)?,
         next: page.next.clone(),
+    })
+}
+
+/// Our own notes carry their delivery over our write relays (guide 12.3).
+fn notes(core: &Core, identity: i64, list: &[social::NoteView]) -> Result<Vec<Note>, RpcError> {
+    let store = core.store().map_err(rpc)?;
+    let me = store.identity_pubkey(identity).map_err(rpc)?;
+    list.iter()
+        .map(|n| {
+            let mut out = note(n);
+            if n.author.pubkey == me {
+                out.delivery = store
+                    .event_delivery(identity, &n.id, "identity")
+                    .map_err(rpc)?
+                    .map(delivery);
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+fn delivery(d: ungov_core::store::Delivery) -> Delivery {
+    Delivery {
+        queued: d.queued,
+        sent: d.sent,
+        failed: d.failed,
     }
 }
 
