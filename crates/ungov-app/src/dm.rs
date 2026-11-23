@@ -20,6 +20,8 @@ pub struct Messages {
     pub list: Vec<(Who, u64)>,
     pub more: bool,
     pub list_loading: bool,
+    /// The list has arrived once; refreshes then leave what is shown alone (no flicker).
+    pub loaded: bool,
     /// Typed npub or nprofile of a new conversation.
     pub peer_input: String,
     /// A contact being opened (`dm.list` in flight).
@@ -84,6 +86,12 @@ impl Messages {
     /// A message is on its way to the daemon.
     pub fn sending(&self) -> bool {
         self.chat.as_ref().is_some_and(|c| c.sending.is_some())
+    }
+
+    /// "No conversations yet": once the list is known to be empty, and not beside a
+    /// conversation just opened (it joins the list with its first message).
+    pub fn empty_hint(&self) -> bool {
+        self.loaded && self.list.is_empty() && self.chat.is_none()
     }
 }
 
@@ -193,7 +201,7 @@ pub fn view<'a>(m: &'a Messages, me: &'a Ident, accent: Color) -> Element<'a, Me
         side = side.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
     side = side.push(Space::new().height(t::S2));
-    if m.list.is_empty() && !m.list_loading {
+    if m.empty_hint() {
         side = side.push(
             label("No conversations yet. Paste someone's npub or nprofile above to write to them.")
                 .size(t::META)

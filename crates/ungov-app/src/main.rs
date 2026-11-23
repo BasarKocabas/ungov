@@ -552,7 +552,10 @@ impl App {
                 let m = &mut home.messages;
                 m.list_loading = false;
                 match r {
-                    Ok(c) => (m.list, m.more) = dm::list(c),
+                    Ok(c) => {
+                        (m.list, m.more) = dm::list(c);
+                        m.loaded = true;
+                    }
                     Err(Fail::Gone(e)) => return self.lost(e),
                     Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
                     Err(e) => m.error = Some(e.to_string()),
@@ -1351,6 +1354,25 @@ mod tests {
             "hex could be a secret key"
         );
         assert_eq!(dm::contact("nsec1abc"), None);
+    }
+
+    #[test]
+    fn the_empty_list_hint_does_not_blink_while_refreshing() {
+        let mut app = app_on_home();
+        let empty = || {
+            Ok(Conversations {
+                conversations: vec![],
+                more: false,
+            })
+        };
+        assert!(
+            !home(&app).messages.empty_hint(),
+            "not before the first list"
+        );
+        let _ = app.update(Message::Conversations(1, empty()));
+        assert!(home(&app).messages.empty_hint());
+        home_mut(&mut app).messages.list_loading = true; // a poll's refresh in flight
+        assert!(home(&app).messages.empty_hint());
     }
 
     #[test]
