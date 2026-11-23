@@ -46,6 +46,11 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// A delete is with the daemon.
+    pub fn deleting(&self) -> bool {
+        self.busy && self.kind == Kind::Delete
+    }
+
     pub fn new(id: i64, kind: Kind) -> Self {
         Panel {
             id,
@@ -287,7 +292,7 @@ fn panel<'a>(p: &'a Panel, ident: &'a Ident, busy: bool) -> Element<'a, Message>
                 }))
                 .padding([t::S1, t::S3])
                 .style(t::rail_item(false, ident.hue))
-                .on_press(Message::IdentityPanel(None)),
+                .on_press_maybe((!p.deleting()).then_some(Message::IdentityPanel(None))),
             ]
             .spacing(t::S2),
         );

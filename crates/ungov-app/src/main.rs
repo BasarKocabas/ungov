@@ -679,6 +679,14 @@ impl App {
                     if home.switcher_open {
                         home.switcher_open = false;
                     } else if home.tab == Tab::Identities {
+                        if home
+                            .manage
+                            .panel
+                            .as_ref()
+                            .is_some_and(ident::Panel::deleting)
+                        {
+                            return Task::none();
+                        }
                         if home.manage.panel.take().is_none() {
                             home.tab = home.back;
                             return self.refresh_tab();
@@ -1001,6 +1009,15 @@ impl App {
             }
             Message::IdentityPanel(open) => {
                 if let Screen::Home(home) = &mut self.screen {
+                    // A delete already sent can't be called back: never look as if it were.
+                    if home
+                        .manage
+                        .panel
+                        .as_ref()
+                        .is_some_and(ident::Panel::deleting)
+                    {
+                        return Task::none();
+                    }
                     // Closing one, or opening another, drops the old one's passphrase and key.
                     home.manage.panel = open.map(|(id, kind)| ident::Panel::new(id, kind));
                     if home.manage.panel.is_some() {
@@ -1069,7 +1086,11 @@ impl App {
                 };
                 p.busy = false;
                 match r {
-                    Ok(e) => p.key = Some(ident::Secret(Zeroizing::new(e.ncryptsec))),
+                    Ok(mut e) => {
+                        p.key = Some(ident::Secret(Zeroizing::new(std::mem::take(
+                            &mut e.ncryptsec,
+                        ))));
+                    }
                     Err(Fail::Gone(e)) => return self.lost(e),
                     Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
                     Err(e) => {
@@ -1084,7 +1105,9 @@ impl App {
                 match r {
                     Ok(()) => {
                         if let Screen::Home(home) = &mut self.screen {
-                            home.manage.panel = None;
+                            if home.manage.panel.as_ref().is_some_and(|p| p.id == id) {
+                                home.manage.panel = None;
+                            }
                             if home.manage.created == Some(id) {
                                 home.manage.created = None;
                             }
@@ -1117,14 +1140,15 @@ impl App {
         }
     }
 
-    /// The open panel, if it is still `kind` for identity `id`.
+    /// The open panel, if it still waits for this `kind` of answer for identity `id`. A panel
+    /// closed and opened again meanwhile is not waiting: a late answer is dropped.
     fn panel_for(&mut self, id: i64, kind: ident::Kind) -> Option<&mut ident::Panel> {
         match &mut self.screen {
             Screen::Home(home) => home
                 .manage
                 .panel
                 .as_mut()
-                .filter(|p| p.id == id && p.kind == kind),
+                .filter(|p| p.id == id && p.kind == kind && p.busy),
             _ => None,
         }
     }
@@ -2280,5 +2304,34 @@ mod tests {
             (Some(3), "", false)
         );
         assert!(ident::delete_warning("carol").contains("carol"));
+    }
+
+    #[test]
+    fn a_late_export_never_fills_a_reopened_panel_and_keep_waits_for_a_delete() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Export))));
+        type_pass(&mut app, "pw");
+        let _ = app.update(Message::IdentityGo);
+        let _ = app.update(Message::IdentityPanel(None));
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Export))));
+        let _ = app.update(Message::Exported(
+            0,
+            2,
+            Ok(ungov_ipc::Exported {
+                ncryptsec: "ncryptsec1late".into(),
+            }),
+        ));
+        assert!(panel(&app).unwrap().key.is_none());
+
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Delete))));
+        type_pass(&mut app, "pw");
+        let _ = app.update(Message::IdentityGo);
+        let _ = app.update(Message::IdentityPanel(None));
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(
+            panel(&app).unwrap().deleting(),
+            "a delete underway is not called off"
+        );
     }
 }

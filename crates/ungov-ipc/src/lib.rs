@@ -361,6 +361,13 @@ pub struct Exported {
     pub ncryptsec: String,
 }
 
+// Wiped when dropped, also when a reply nobody looks at any more is discarded.
+impl Drop for Exported {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.ncryptsec);
+    }
+}
+
 impl std::fmt::Debug for Exported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Exported(..)")
