@@ -1023,6 +1023,29 @@ impl Store {
     }
 
     /// What `relay.list` shows. `since_ms`: failures queued before this are left out.
+    /// Retention (guide 12.3): delete cached events by others created before `cutoff` (Unix
+    /// seconds), with their derived rows. Kept: our identities' events and the replies and
+    /// reactions to them (so their counts stay right), the latest replaceable and addressable
+    /// events (profiles, relay lists), DMs, follows, mutes and deletion records.
+    pub fn prune(&mut self, cutoff: u64) -> Result<usize, Error> {
+        const OLD: &str = "created_at < ?1 AND d_tag IS NULL \
+             AND pubkey NOT IN (SELECT pubkey FROM identity) \
+             AND rowid NOT IN (SELECT child_rowid FROM thread_edge WHERE parent_id IN \
+               (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity)) \
+               OR root_id IN (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity))) \
+             AND rowid NOT IN (SELECT event_rowid FROM reaction WHERE target IN \
+               (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity)))";
+        let tx = self.conn.transaction()?;
+        // Keyed by event ID, not rowid, so no cascade; counts for notes not yet here stay.
+        tx.execute(
+            &format!("DELETE FROM note_stat WHERE event_id IN (SELECT id FROM event WHERE {OLD})"),
+            [cutoff as i64],
+        )?;
+        let n = tx.execute(&format!("DELETE FROM event WHERE {OLD}"), [cutoff as i64])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn relay_status(&self, identity: i64, relay: i64, since_ms: u64) -> Result<Health, Error> {
         let fail_streak: i64 = self
             .conn

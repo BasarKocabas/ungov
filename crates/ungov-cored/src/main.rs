@@ -10,7 +10,7 @@ use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use ungov_core::sync::EngineConfig;
 use ungov_cored::{Config, Daemon, Options};
-use ungov_transport::{ArtiConfig, ArtiTransport, PtBinary, Transport};
+use ungov_transport::{ArtiTransport, Transport};
 
 #[derive(Parser)]
 #[command(version, about = "ungov client daemon")]
@@ -21,7 +21,7 @@ struct Args {
     /// IPC socket. Default: `$XDG_RUNTIME_DIR/ungov/core.sock`.
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// Default: `$XDG_CONFIG_HOME/ungov/config.toml` (optional file).
+    /// Default: `$XDG_CONFIG_HOME/ungov/config.toml` (optional file; Settings writes it).
     #[arg(long)]
     config: Option<PathBuf>,
 }
@@ -72,16 +72,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(s) => std::path::absolute(s)?,
         None => ungov_ipc::default_socket().ok_or("XDG_RUNTIME_DIR is not set; pass --socket")?,
     };
-    let config_path = match args.config {
-        Some(c) => Some(c),
-        None => Some(xdg("XDG_CONFIG_HOME", ".config")?.join("ungov/config.toml"))
-            .filter(|p| p.exists()),
+    let config_path = std::path::absolute(match args.config {
+        Some(c) => c,
+        None => xdg("XDG_CONFIG_HOME", ".config")?.join("ungov/config.toml"),
+    })?;
+    let cfg: Config = if config_path.exists() {
+        let text = fs::read_to_string(&config_path)?;
+        // toml's own message quotes the line, which may be a bridge (R-10): its number only.
+        toml::from_str(&text).map_err(|e| {
+            let line = e.span().map_or(0, |r| text[..r.start].lines().count() + 1);
+            format!("config.toml is invalid near line {line}")
+        })?
+    } else {
+        Config::default()
     };
-    let cfg: Config = match config_path {
-        Some(p) => toml::from_str(&fs::read_to_string(p)?)?,
-        None => Config::default(),
-    };
-    let policy = cfg.policy()?;
+    cfg.policy()?;
 
     let sock_dir = socket.parent().ok_or("socket path has no directory")?;
     private_dir(sock_dir)?;
@@ -97,35 +102,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
-    let tor = data_dir.join("tor");
-    private_dir(&tor)?;
-    let arti = ArtiConfig {
-        state_dir: tor.join("state"),
-        cache_dir: tor.join("cache"),
-        bridges: cfg.bridges,
-        transports: cfg
-            .transports
-            .into_iter()
-            .map(|t| PtBinary {
-                protocols: t.protocols,
-                path: t.path,
-            })
-            .collect(),
-    };
+    private_dir(&data_dir.join("tor"))?;
     let daemon = Daemon::new(Options {
         data_dir,
         own_uid: rustix::process::getuid().as_raw(),
         kdf: ungov_core::vault::tuned,
-        make_transport: Box::new(move || {
-            let t = ArtiTransport::new(&arti)?;
+        make_transport: Box::new(|arti| {
+            let t = ArtiTransport::new(arti)?;
             t.start_bootstrap();
             Ok(t as Arc<dyn Transport>)
         }),
-        policy,
-        engine: EngineConfig {
-            preset: policy.preset,
-            ..EngineConfig::default()
-        },
+        engine: EngineConfig::default(),
+        config: cfg,
+        config_path: Some(config_path),
     })?;
     tracing::info!("ungov-cored listening (locked)");
 
@@ -135,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         r = daemon.clone().serve(listener) => r,
         _ = term.recv() => Ok(()),
         _ = int.recv() => Ok(()),
+        () = daemon.exited() => Ok(()),
     };
     daemon.shutdown().await;
     let _ = fs::remove_file(&socket);

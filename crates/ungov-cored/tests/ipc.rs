@@ -11,7 +11,7 @@ use nostr::nips::nip19::FromBech32;
 use nostr::nips::nip49::EncryptedSecretKey;
 use serde_json::{Value, json};
 use ungov_core::sync::EngineConfig;
-use ungov_cored::{Daemon, Options};
+use ungov_cored::{Config, Daemon, Options};
 use ungov_ipc::{Client, MAX_LINE, NoParams, Status, code};
 use ungov_transport::{LoopbackTransport, Transport};
 
@@ -22,6 +22,8 @@ struct Env {
     daemon: Arc<Daemon>,
     /// The transport every unlock gets; no routes unless a test adds one.
     transport: Arc<LoopbackTransport>,
+    /// Set: making a transport fails, as Arti does with a broken bridge setup.
+    tor_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn start(uid: u32) -> Env {
@@ -31,20 +33,28 @@ fn start(uid: u32) -> Env {
     let counter = made.clone();
     let transport = Arc::new(LoopbackTransport::new());
     let shared = transport.clone();
+    let tor_fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fails = tor_fails.clone();
     let daemon = Daemon::new(Options {
         data_dir: dir.path().join("data"),
         own_uid: uid,
         kdf: || Ok(ungov_core::vault::FLOOR),
-        make_transport: Box::new(move || {
+        make_transport: Box::new(move |_| {
+            if fails.load(Ordering::SeqCst) {
+                return Err(ungov_transport::TransportError::Config(
+                    "bridge line 1 needs obfs4: install the obfs4 package".into(),
+                ));
+            }
             counter.fetch_add(1, Ordering::SeqCst);
             Ok(shared.clone() as Arc<dyn Transport>)
         }),
         engine: EngineConfig::default(),
-        policy: ungov_core::Policy {
-            preset: ungov_proto::policy::Preset::Fast,
-            pow_bits: 16,
-            ..ungov_core::Policy::default()
+        config: Config {
+            preset: ungov_ipc::Preset::Fast,
+            pow_bits: Some(16),
+            ..Config::default()
         },
+        config_path: Some(dir.path().join("config/config.toml")),
     })
     .unwrap();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -55,6 +65,7 @@ fn start(uid: u32) -> Env {
         made,
         daemon,
         transport,
+        tor_fails,
     }
 }
 
@@ -701,4 +712,155 @@ async fn ungov_core_wait(mut cond: impl FnMut() -> bool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("the read never reached the relay");
+}
+
+/// A bridge without a pluggable transport: Arti parses it, and no binary is needed.
+const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_are_saved_checked_and_applied() {
+    let env = start(me());
+    let file = env.dir.path().join("config/config.toml");
+    assert_eq!(
+        ok(&env.sock, "settings.get", json!({})).await,
+        json!({"preset": "fast", "bridges": [], "retention_days": null})
+    );
+    // Locked: saved, applied at unlock.
+    let set = json!({"preset": "paranoid", "bridges": [], "retention_days": 90});
+    ok(&env.sock, "settings.set", set.clone()).await;
+    assert_eq!(ok(&env.sock, "settings.get", json!({})).await, set);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("preset = \"paranoid\"") && saved.contains("pow_bits = 16"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Refused whole, without echoing the line; the file stays as it was.
+    let (line, r) = call(
+        &env.sock,
+        "settings.set",
+        json!({"preset": "fast", "bridges": [BRIDGE, "obfs4 198.51.100.9:1 nonsense"], "retention_days": null}),
+    )
+    .await;
+    assert_eq!(r, Err(code::INVALID));
+    assert!(
+        line.contains("bridge line 2 is invalid") && !line.contains("198.51"),
+        "{line}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    let bad_days = json!({"preset": "fast", "bridges": [], "retention_days": 45});
+    assert_eq!(
+        code_of(&env.sock, "settings.set", bad_days).await,
+        code::INVALID
+    );
+
+    ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
+    assert_eq!(env.made.load(Ordering::SeqCst), 1);
+    // A new preset restarts sync on the same Tor client.
+    let fast = json!({"preset": "fast", "bridges": [], "retention_days": 90});
+    ok(&env.sock, "settings.set", fast).await;
+    assert_eq!(env.made.load(Ordering::SeqCst), 1);
+    // New bridges start a new one; blank lines and spaces are dropped.
+    let bridged =
+        json!({"preset": "fast", "bridges": [format!(" {BRIDGE} "), ""], "retention_days": 30});
+    ok(&env.sock, "settings.set", bridged).await;
+    assert_eq!(env.made.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        ok(&env.sock, "settings.get", json!({})).await["bridges"],
+        json!([BRIDGE])
+    );
+    let s: Status = serde_json::from_value(ok(&env.sock, "status.get", json!({})).await).unwrap();
+    assert_eq!(s.vault, ungov_ipc::VaultState::Unlocked);
+
+    // A Tor client that can't be made keeps the vault open and says why, so the bridges can
+    // be fixed; never a direct connection.
+    env.tor_fails.store(true, Ordering::SeqCst);
+    ok(
+        &env.sock,
+        "settings.set",
+        json!({"preset": "fast", "bridges": [], "retention_days": 30}),
+    )
+    .await;
+    let s: Status = serde_json::from_value(ok(&env.sock, "status.get", json!({})).await).unwrap();
+    assert_eq!(s.vault, ungov_ipc::VaultState::Unlocked);
+    assert_eq!(
+        s.network,
+        ungov_ipc::Network::Offline {
+            reason: "bridge line 1 needs obfs4: install the obfs4 package".into()
+        }
+    );
+    ok(&env.sock, "identity.list", json!({})).await;
+    ok(&env.sock, "vault.lock", json!({})).await;
+    ok(&env.sock, "vault.unlock", json!({"passphrase": "pw"})).await;
+    let s: Status = serde_json::from_value(ok(&env.sock, "status.get", json!({})).await).unwrap();
+    assert!(matches!(s.network, ungov_ipc::Network::Offline { .. }));
+    env.tor_fails.store(false, Ordering::SeqCst);
+    ok(
+        &env.sock,
+        "settings.set",
+        json!({"preset": "fast", "bridges": [BRIDGE], "retention_days": 30}),
+    )
+    .await;
+    let s: Status = serde_json::from_value(ok(&env.sock, "status.get", json!({})).await).unwrap();
+    assert!(!matches!(s.network, ungov_ipc::Network::Offline { .. }));
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wipe_needs_the_passphrase_then_deletes_everything_and_exits() {
+    let env = start(me());
+    let data = env.dir.path().join("data");
+    let file = env.dir.path().join("config/config.toml");
+    ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
+    ok(&env.sock, "identity.create", json!({})).await;
+    ok(
+        &env.sock,
+        "settings.set",
+        json!({"preset": "fast", "bridges": [], "retention_days": null}),
+    )
+    .await;
+
+    assert_eq!(
+        code_of(&env.sock, "vault.wipe", json!({"passphrase": "nope"})).await,
+        code::WRONG_PASSPHRASE
+    );
+    assert!(data.join("vault.json").exists() && file.exists());
+    ok(&env.sock, "identity.list", json!({})).await;
+
+    let exited = tokio::spawn({
+        let d = env.daemon.clone();
+        async move { d.exited().await }
+    });
+    ok(&env.sock, "vault.wipe", json!({"passphrase": "pw"})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), exited)
+        .await
+        .expect("the daemon exits after a wipe")
+        .unwrap();
+    assert!(!data.exists() && !file.exists());
+    assert!(env.dir.path().exists());
+    // Until it is gone, nothing can start again on the empty folder.
+    assert_eq!(
+        code_of(&env.sock, "vault.create", json!({"passphrase": "pw"})).await,
+        code::INVALID
+    );
+    assert!(!data.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wipe_leaves_files_it_did_not_make() {
+    let env = start(me());
+    let data = env.dir.path().join("data");
+    ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
+    std::fs::write(data.join("notes.txt"), "mine").unwrap();
+    assert_eq!(
+        code_of(&env.sock, "vault.wipe", json!({"passphrase": "pw"})).await,
+        code::INTERNAL
+    );
+    assert!(!data.join("vault.json").exists() && !data.join("main.db").exists());
+    assert_eq!(
+        std::fs::read_to_string(data.join("notes.txt")).unwrap(),
+        "mine"
+    );
 }

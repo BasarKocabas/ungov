@@ -697,7 +697,8 @@ Initial method set (extend per phase):
 | Group | Methods |
 |---|---|
 | Status | `status.get`, `status.subscribe` |
-| Vault | `vault.create`, `vault.unlock`, `vault.lock`, `vault.change_passphrase` |
+| Vault | `vault.create`, `vault.unlock`, `vault.lock`, `vault.change_passphrase`, `vault.wipe` (needs passphrase; deletes all data, then the daemon exits) |
+| Settings (phase 5) | `settings.get`, `settings.set` (privacy preset, bridges, retention; written to `config.toml`) |
 | Identity | `identity.list`, `identity.create`, `identity.delete`, `identity.export` (needs passphrase), `identity.import` |
 | Relays | `relay.list`, `relay.add`, `relay.remove`, `relay.info` |
 | Profile | `profile.get`, `profile.set` |

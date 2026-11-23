@@ -39,6 +39,9 @@ pub struct EngineConfig {
     /// PoW a gift wrap from an inbox relay needs before we open or record it (P-10); set
     /// from [`crate::Policy::wrap_pow_bits`] by `Core::start_sync`.
     pub wrap_pow_bits: u8,
+    /// Retention: followed authors' events older than this many days are not fetched again
+    /// once pruned. `None`: no limit.
+    pub retention_days: Option<u32>,
 }
 
 impl Default for EngineConfig {
@@ -48,6 +51,7 @@ impl Default for EngineConfig {
             resync: Duration::from_secs(600),
             poll: Duration::from_secs(1),
             wrap_pow_bits: crate::dm::WRAP_POW,
+            retention_days: None,
         }
     }
 }
@@ -583,7 +587,8 @@ async fn feed_session(
 ) -> Result<(), ConnError> {
     loop {
         wake.borrow_and_update();
-        let filters = standing_filters(&lock(&ctx.store), identity, pubkey, relay.id)
+        let keep = ctx.cfg.retention_days.map(retention_cutoff);
+        let filters = standing_filters(&lock(&ctx.store), identity, pubkey, relay.id, keep)
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
         for filter in &filters {
             catch_up(ctx, conn, identity, relay, filter).await?;
@@ -615,24 +620,30 @@ async fn feed_session(
 /// What this identity reads (guide 10.5 "Catch-up"): its own events; profiles, notes and
 /// relay lists of the people it follows; replies and reactions to its own notes.
 /// Own events still queued for `relay` are left out: the relay must not see them named before
-/// it receives them, or it would know this Feed connection is their author's.
+/// it receives them, or it would know this Feed connection is their author's. With retention,
+/// followed authors' events from before `keep_since` are not asked for (they were pruned).
 fn standing_filters(
     store: &Store,
     identity: i64,
     pubkey: PublicKey,
     relay: i64,
+    keep_since: Option<u64>,
 ) -> Result<Vec<Filter>, Error> {
     let mut filters = vec![Filter::new().author(pubkey)];
     // The vault's own identities never appear in another identity's filters (INV-6).
     let mut follows = store.follows(identity)?;
     follows.retain(|k| store.identity_by_pubkey(k).ok().flatten().is_none());
     if !follows.is_empty() {
-        filters.push(Filter::new().authors(follows).kinds([
+        let mut f = Filter::new().authors(follows).kinds([
             Kind::Metadata,
             Kind::TextNote,
             Kind::EventDeletion,
             Kind::RelayList,
-        ]));
+        ]);
+        if let Some(t) = keep_since {
+            f = f.since(nostr::types::Timestamp::from_secs(t));
+        }
+        filters.push(f);
     }
     let pending = store.pending_for(identity, relay)?;
     let mut own = store.events_matching(&Filter::new().author(pubkey).kind(Kind::TextNote))?;
@@ -759,6 +770,13 @@ fn repair(ctx: &Ctx, identity: i64, relay: &RelayRow, have: &[EventId]) {
         let delay = uniform_ms(ctx.cfg.preset.public_delay(), &mut os_rng);
         let _ = s.outbox_add(owner, class.as_str(), relay_id, &event, now + delay);
     }
+}
+
+/// Retention cutoff in Unix seconds, rounded down to a day: the filter (and its sync state)
+/// changes once a day, not on every resync.
+pub fn retention_cutoff(days: u32) -> u64 {
+    let today = now_ms() / 1000 / 86_400;
+    today.saturating_sub(u64::from(days)) * 86_400
 }
 
 fn filter_hash(filter: &Filter) -> Vec<u8> {

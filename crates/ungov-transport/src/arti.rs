@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arti_client::config::pt::TransportConfigBuilder;
-use arti_client::config::{BoolOrAuto, BridgeConfigBuilder, CfgPath, TorClientConfigBuilder};
+use arti_client::config::{
+    BoolOrAuto, BridgeConfigBuilder, CfgPath, TorClientConfig, TorClientConfigBuilder,
+};
 use arti_client::status::{BlockageKind, BootstrapStatus};
 use arti_client::{BootstrapBehavior, ErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
 use futures_util::StreamExt;
@@ -73,27 +75,54 @@ impl Drop for ArtiTransport {
     }
 }
 
-impl ArtiTransport {
-    /// Build the client without touching the network, and start publishing its status.
-    /// Call [`ArtiTransport::start_bootstrap`] when the network may be used (vault unlock).
-    /// Arti gets a runtime of its own, stopped when the transport is dropped.
-    pub fn new(cfg: &ArtiConfig) -> Result<Arc<Self>, TransportError> {
+impl ArtiConfig {
+    /// The checks Arti makes at start, without starting it: a config that passes cannot make
+    /// the next unlock fail.
+    pub fn check(&self) -> Result<(), TransportError> {
+        self.build().map(drop)
+    }
+
+    fn build(&self) -> Result<TorClientConfig, TransportError> {
         // Generic messages: Arti's errors quote bridge addresses and local paths (R-10).
         let bad = |msg: String| TransportError::Config(msg);
         // An empty or relative path would put Tor state wherever the process happens to run.
-        if !cfg.state_dir.is_absolute() || !cfg.cache_dir.is_absolute() {
+        if !self.state_dir.is_absolute() || !self.cache_dir.is_absolute() {
             return Err(bad(
                 "Tor state and cache directories must be absolute paths".into(),
             ));
         }
-        let mut b = TorClientConfigBuilder::from_directories(&cfg.state_dir, &cfg.cache_dir);
-        for (i, line) in cfg.bridges.iter().enumerate() {
+        let mut b = TorClientConfigBuilder::from_directories(&self.state_dir, &self.cache_dir);
+        for (i, line) in self.bridges.iter().enumerate() {
             let bridge: BridgeConfigBuilder = line
                 .parse()
                 .map_err(|_| bad(format!("bridge line {} is invalid", i + 1)))?;
+            // A transport name comes first (after an optional `Bridge`); a plain bridge starts
+            // with its address. Arti's own error would not say which binary is missing.
+            let pt = line
+                .split_whitespace()
+                .find(|w| !w.eq_ignore_ascii_case("bridge"))
+                .filter(|w| !w.contains(':'));
+            if let Some(pt) = pt
+                && !self
+                    .transports
+                    .iter()
+                    .any(|t| t.protocols.iter().any(|p| p == pt))
+            {
+                return Err(bad(if pt == "obfs4" {
+                    format!(
+                        "bridge line {} needs obfs4: install the obfs4 package",
+                        i + 1
+                    )
+                } else {
+                    format!(
+                        "bridge line {} needs a transport not set in config.toml",
+                        i + 1
+                    )
+                }));
+            }
             b.bridges().bridges().push(bridge);
         }
-        for (i, pt) in cfg.transports.iter().enumerate() {
+        for (i, pt) in self.transports.iter().enumerate() {
             let protocols = pt.protocols.iter().map(|p| p.parse());
             let protocols = protocols
                 .collect::<Result<_, _>>()
@@ -105,6 +134,16 @@ impl ArtiTransport {
         let config = b.build().map_err(|_| {
             bad("invalid Tor configuration (bridges, transports or directories)".into())
         })?;
+        Ok(config)
+    }
+}
+
+impl ArtiTransport {
+    /// Build the client without touching the network, and start publishing its status.
+    /// Call [`ArtiTransport::start_bootstrap`] when the network may be used (vault unlock).
+    /// Arti gets a runtime of its own, stopped when the transport is dropped.
+    pub fn new(cfg: &ArtiConfig) -> Result<Arc<Self>, TransportError> {
+        let config = cfg.build()?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("arti")
@@ -115,7 +154,7 @@ impl ArtiTransport {
             .config(config)
             .bootstrap_behavior(BootstrapBehavior::Manual)
             .create_unbootstrapped()
-            .map_err(|e| bad(format!("cannot start Tor: {}", e.kind())))?;
+            .map_err(|e| TransportError::Config(format!("cannot start Tor: {}", e.kind())))?;
 
         let status = watch::Sender::new(TransportStatus::Bootstrapping { percent: 0 });
         let mut events = tor.bootstrap_events();
@@ -314,6 +353,21 @@ mod tests {
             !format!("{c:?}").contains("192.0.2.55"),
             "Debug hides bridges"
         );
+        assert!(matches!(c.check(), Err(TransportError::Config(m)) if m == msg));
+        c.bridges = vec![
+            "obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AA iat-mode=0"
+                .into(),
+        ];
+        assert!(
+            matches!(c.check(), Err(TransportError::Config(m)) if m == "bridge line 1 needs obfs4: install the obfs4 package")
+        );
+        c.transports.push(PtBinary {
+            protocols: vec!["obfs4".into()],
+            path: "/usr/bin/obfs4proxy".into(),
+        });
+        c.check().unwrap();
+        c.bridges = vec!["Bridge 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567".into()];
+        c.check().unwrap();
     }
 
     #[tokio::test]

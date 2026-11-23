@@ -561,4 +561,71 @@ mod tests {
         .unwrap();
         assert_eq!(stats(&s, &ghost), (0, 1));
     }
+
+    #[test]
+    fn prune_drops_old_events_by_others_only() {
+        let (_d, mut s) = store();
+        let me = s.identity_create(None, 1).unwrap();
+        let mine = Keys::new(s.identity_secret(me.id).unwrap());
+        let other = Keys::generate();
+        let old = NOW - 100 * 86_400;
+        let note = |k: &Keys, at| ev(k, Kind::TextNote, "n", vec![], at, LOCAL_MIN_POW);
+        let (their_old, their_new, my_old) =
+            (note(&other, old), note(&other, NOW), note(&mine, old));
+        let like = ev(
+            &other,
+            Kind::Reaction,
+            "+",
+            vec![Tag::event(their_old.id)],
+            old,
+            LOCAL_MIN_POW,
+        );
+        let profile = ev(
+            &other,
+            Kind::Metadata,
+            "{\"name\":\"x\"}",
+            vec![],
+            old,
+            LOCAL_MIN_POW,
+        );
+        let reply = ev(
+            &other,
+            Kind::TextNote,
+            "r",
+            vec![Tag::parse(["e", &my_old.id.to_hex(), "", "root"]).unwrap()],
+            old,
+            LOCAL_MIN_POW,
+        );
+        let liked = ev(
+            &other,
+            Kind::Reaction,
+            "+",
+            vec![Tag::event(my_old.id)],
+            old,
+            LOCAL_MIN_POW,
+        );
+        for e in [
+            &their_old, &their_new, &my_old, &like, &profile, &reply, &liked,
+        ] {
+            put(&mut s, e).unwrap();
+        }
+        assert_eq!(stats(&s, &their_old.id), (0, 1));
+
+        assert_eq!(s.prune(NOW - 90 * 86_400).unwrap(), 2);
+        assert!(!stored(&s, &their_old.id) && !stored(&s, &like.id));
+        assert_eq!(stats(&s, &their_old.id), (0, 0), "its count went with it");
+        assert!(stored(&s, &their_new.id) && stored(&s, &my_old.id) && stored(&s, &profile.id));
+        // Replies and likes to our own notes stay, with their counts.
+        assert!(stored(&s, &reply.id) && stored(&s, &liked.id));
+        assert_eq!(stats(&s, &my_old.id), (1, 1));
+        let orphans: i64 = s
+            .conn
+            .query_row(
+                "SELECT count(*) FROM tag WHERE event_rowid NOT IN (SELECT rowid FROM event)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0);
+    }
 }

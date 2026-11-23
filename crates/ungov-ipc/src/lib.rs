@@ -125,7 +125,7 @@ impl<'de> Deserialize<'de> for Passphrase {
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
-/// `vault.create`, `vault.unlock`.
+/// `vault.create`, `vault.unlock`, `vault.wipe`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PassParams {
@@ -306,6 +306,43 @@ pub struct ReactionSet {
     pub target: String,
     pub like: bool,
 }
+
+/// `settings.get` result and `settings.set` params: what `config.toml` holds that the UI may
+/// change. `settings.set` replaces all three at once.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub preset: Preset,
+    /// Bridge lines, with or without the leading `Bridge`. Empty: connect to Tor directly.
+    pub bridges: Vec<String>,
+    /// Cached events by others older than this are pruned; one of [`RETENTION_DAYS`].
+    /// `None`: keep everything.
+    pub retention_days: Option<u32>,
+}
+
+// Not derived: a censor who learns a bridge line blocks it, so it stays out of logs.
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("preset", &self.preset)
+            .field("bridges", &self.bridges.len())
+            .field("retention_days", &self.retention_days)
+            .finish()
+    }
+}
+
+/// Privacy preset (guide 6.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    Fast,
+    #[default]
+    Balanced,
+    Paranoid,
+}
+
+/// The retention limits `settings.set` accepts, longest first.
+pub const RETENTION_DAYS: [u32; 3] = [365, 90, 30];
 
 // ---- results ----
 

@@ -186,6 +186,25 @@ impl Core {
         Ok(())
     }
 
+    /// Retention: drop cached events by others older than `days` (see [`Store::prune`]).
+    pub fn prune(&self, days: u32) -> Result<usize, Error> {
+        self.store()?.prune(sync::engine::retention_cutoff(days))
+    }
+
+    /// Stop sync and wait until its tasks are gone; the vault stays unlocked. Lets the caller
+    /// drop the transport and start again with another one.
+    pub async fn stop_sync(&mut self) {
+        let engine = self.session.as_mut().and_then(|s| s.engine.take());
+        if let Some(engine) = engine {
+            engine.shutdown().await;
+        }
+    }
+
+    /// Check the vault passphrase without changing anything.
+    pub fn check_passphrase(&self, pass: &SecretString) -> Result<(), Error> {
+        vault::unlock(&self.vault_path(), pass).map(drop)
+    }
+
     pub fn set_policy(&mut self, policy: Policy) {
         self.policy = policy;
     }

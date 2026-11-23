@@ -4,20 +4,24 @@
 //! the transport; `vault.lock` stops sync, closes the database and drops the transport, so a
 //! locked daemon has no Tor client and no relay connection (guide 10.2).
 
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nostr::event::EventId;
 use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
 use secrecy::ExposeSecret;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::block_in_place;
 use ungov_core::social;
 use ungov_core::sync::EngineConfig;
@@ -28,12 +32,13 @@ use ungov_ipc::{
     Author, AuthorPage, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations,
     Delivery, DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityDelete,
     IdentityExport, IdentityImport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note,
-    NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd,
-    RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView, VaultState, code,
+    NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, RETENTION_DAYS, ReactionSet,
+    RelayAdd, RelayInfo, RelayRef, Request, RpcError, Settings, Shared, Status, ThreadView,
+    VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
-use ungov_transport::{Transport, TransportError, TransportStatus};
+use ungov_transport::{ArtiConfig, PtBinary, Transport, TransportError, TransportStatus};
 use zeroize::Zeroizing;
 
 /// Longest identity label accepted.
@@ -49,7 +54,12 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-pub type MakeTransport = Box<dyn Fn() -> Result<Arc<dyn Transport>, TransportError> + Send + Sync>;
+/// Fedora's obfs4 client (package `obfs4`), used for obfs4 bridges when `config.toml` names
+/// no transport of its own.
+const OBFS4PROXY: &str = "/usr/bin/obfs4proxy";
+
+pub type MakeTransport =
+    Box<dyn Fn(&ArtiConfig) -> Result<Arc<dyn Transport>, TransportError> + Send + Sync>;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -57,15 +67,24 @@ pub struct Options {
     pub own_uid: u32,
     /// Argon2 parameters for a new vault (production: [`ungov_core::vault::tuned`]).
     pub kdf: fn() -> Result<KdfParams, Error>,
-    /// Called on every unlock; the transport is dropped again on lock.
+    /// Called on every unlock, and when the bridges change, with the Tor configuration of
+    /// the current settings; the transport is dropped again on lock.
     pub make_transport: MakeTransport,
+    /// The preset is taken from the settings.
     pub engine: EngineConfig,
-    pub policy: ungov_core::Policy,
+    /// `config.toml` as read at start; must pass [`Config::policy`].
+    pub config: Config,
+    /// Where `settings.set` writes and `vault.wipe` deletes. `None`: settings can't be saved.
+    pub config_path: Option<PathBuf>,
 }
 
 pub struct Daemon {
     opts: Options,
     state: Mutex<State>,
+    /// Set by `vault.wipe`: every later request is refused, and the daemon exits once the
+    /// reply has been written.
+    wiped: AtomicBool,
+    exit: Notify,
 }
 
 /// All requests go through this one lock, so they run one at a time; that also keeps two
@@ -73,26 +92,56 @@ pub struct Daemon {
 struct State {
     core: Core,
     transport: Option<Arc<dyn Transport>>,
+    /// The settings in force; `settings.set` changes them.
+    config: Config,
+    /// Unlocked, but the Tor client could not be made (say, an obfs4 bridge whose binary was
+    /// uninstalled): shown as offline, so the bridges can be fixed in Settings.
+    tor_error: Option<String>,
 }
 
-/// `config.toml` (guide 10.1): no identities or relays, only how to reach the network.
-#[derive(Debug, Default, Deserialize)]
+/// `config.toml` (guide 10.1): no identities or relays, only how to reach the network and
+/// how long to keep cached events. `settings.set` rewrites it (comments are not kept).
+#[derive(Default, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
-    pub preset: PresetName,
+    pub preset: ungov_ipc::Preset,
     /// Bridge lines, as `Bridge obfs4 <addr> <fingerprint> cert=… iat-mode=…`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bridges: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transports: Vec<PtConfig>,
     /// NIP-13 bits mined on every event: 16 (default, the local minimum) to 24.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pow_bits: Option<u8>,
+    /// Cached events by others older than this many days are pruned (30, 90 or 365).
+    /// Unset: keep everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
+}
+
+// Not derived: a censor who learns a bridge line blocks it, so it stays out of logs.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("preset", &self.preset)
+            .field("bridges", &self.bridges.len())
+            .field("transports", &self.transports)
+            .field("pow_bits", &self.pow_bits)
+            .field("retention_days", &self.retention_days)
+            .finish()
+    }
 }
 
 impl Config {
+    /// The publishing policy; also refuses a retention the UI could not show.
     pub fn policy(&self) -> Result<ungov_core::Policy, String> {
+        if self
+            .retention_days
+            .is_some_and(|d| !RETENTION_DAYS.contains(&d))
+        {
+            return Err("retention_days must be 30, 90 or 365".into());
+        }
         let min = ungov_core::ingest::LOCAL_MIN_POW;
         let pow_bits = self.pow_bits.unwrap_or(min);
         // Below the local minimum our events would not count for others; above 24, mining one
@@ -101,33 +150,41 @@ impl Config {
             return Err(format!("pow_bits must be between {min} and 24"));
         }
         Ok(ungov_core::Policy {
-            preset: self.preset.into(),
+            preset: preset(self.preset),
             pow_bits,
             wrap_pow_bits: ungov_core::dm::WRAP_POW,
         })
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PresetName {
-    Fast,
-    #[default]
-    Balanced,
-    Paranoid,
-}
-
-impl From<PresetName> for Preset {
-    fn from(p: PresetName) -> Self {
-        match p {
-            PresetName::Fast => Preset::Fast,
-            PresetName::Balanced => Preset::Balanced,
-            PresetName::Paranoid => Preset::Paranoid,
-        }
+fn preset(p: ungov_ipc::Preset) -> Preset {
+    match p {
+        ungov_ipc::Preset::Fast => Preset::Fast,
+        ungov_ipc::Preset::Balanced => Preset::Balanced,
+        ungov_ipc::Preset::Paranoid => Preset::Paranoid,
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Replace `path` atomically with `cfg`: a 0600 file written and synced next to it, then
+/// renamed over it. A missing directory is created 0700.
+fn write_config(path: &Path, cfg: &Config) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let text = toml::to_string(cfg).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("toml.new");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PtConfig {
     pub protocols: Vec<String>,
@@ -184,14 +241,61 @@ fn json<T: serde::Serialize>(v: T) -> Result<Value, RpcError> {
 impl Daemon {
     pub fn new(opts: Options) -> Result<Arc<Self>, Error> {
         let mut core = Core::new(&opts.data_dir)?;
-        core.set_policy(opts.policy);
+        core.set_policy(
+            opts.config
+                .policy()
+                .map_err(|_| Error::Invalid("invalid config"))?,
+        );
+        let config = opts.config.clone();
         Ok(Arc::new(Self {
             opts,
             state: Mutex::new(State {
                 core,
                 transport: None,
+                config,
+                tor_error: None,
             }),
+            wiped: AtomicBool::new(false),
+            exit: Notify::new(),
         }))
+    }
+
+    /// Resolves once `vault.wipe` has deleted everything and answered: time to exit.
+    pub async fn exited(&self) {
+        self.exit.notified().await;
+    }
+
+    /// The Tor configuration for `cfg`. Tor state lives in the data directory.
+    fn arti(&self, cfg: &Config) -> ArtiConfig {
+        let tor = self.opts.data_dir.join("tor");
+        let mut transports: Vec<PtBinary> = cfg
+            .transports
+            .iter()
+            .map(|t| PtBinary {
+                protocols: t.protocols.clone(),
+                path: t.path.clone(),
+            })
+            .collect();
+        if transports.is_empty() && !cfg.bridges.is_empty() && Path::new(OBFS4PROXY).exists() {
+            transports.push(PtBinary {
+                protocols: vec!["obfs4".into()],
+                path: OBFS4PROXY.into(),
+            });
+        }
+        ArtiConfig {
+            state_dir: tor.join("state"),
+            cache_dir: tor.join("cache"),
+            bridges: cfg.bridges.clone(),
+            transports,
+        }
+    }
+
+    fn engine(&self, cfg: &Config) -> EngineConfig {
+        EngineConfig {
+            preset: preset(cfg.preset),
+            retention_days: cfg.retention_days,
+            ..self.opts.engine.clone()
+        }
     }
 
     /// Accept connections until the listener fails.
@@ -243,15 +347,22 @@ impl Daemon {
             let line = Zeroizing::new(pending[..pos].to_vec());
             // Shifts the rest down in place; the spare capacity is wiped when `pending` drops.
             pending.drain(..=pos);
-            let reply = self.handle(&line).await;
-            if w.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+            let mut exit = false;
+            let reply = self.handle(&line, &mut exit).await;
+            let sent = w.write_all(format!("{reply}\n").as_bytes()).await;
+            // Only the connection that wiped: its reply is written before the daemon exits.
+            if exit {
+                self.exit.notify_one();
+                return;
+            }
+            if sent.is_err() {
                 return;
             }
         }
     }
 
     /// One request line to one response line.
-    async fn handle(&self, line: &[u8]) -> String {
+    async fn handle(&self, line: &[u8], exit: &mut bool) -> String {
         let Ok(text) = std::str::from_utf8(line) else {
             return ungov_ipc::response_line::<()>(None, Err(err(code::PARSE, "not UTF-8")));
         };
@@ -268,7 +379,7 @@ impl Daemon {
         let result = if req.jsonrpc != "2.0" {
             Err(err(code::INVALID_REQUEST, "jsonrpc must be 2.0"))
         } else {
-            self.call(req.method, req.params).await
+            self.call(req.method, req.params, exit).await
         };
         let line = ungov_ipc::response_line(Some(req.id), result);
         if line.len() > MAX_LINE {
@@ -278,12 +389,30 @@ impl Daemon {
         line
     }
 
-    async fn call(&self, method: &str, p: Option<&RawValue>) -> Result<Value, RpcError> {
+    async fn call(
+        &self,
+        method: &str,
+        p: Option<&RawValue>,
+        exit: &mut bool,
+    ) -> Result<Value, RpcError> {
+        if self.wiped.load(Ordering::SeqCst) {
+            return Err(err(
+                code::INVALID,
+                "all data was deleted; the daemon is exiting",
+            ));
+        }
         if let Some(r) = self.call_unlocked(method, p).await {
             return r;
         }
         let mut s = self.state.lock().await;
         let s = &mut *s;
+        // `vault.wipe` may have finished while this request waited for the lock.
+        if self.wiped.load(Ordering::SeqCst) {
+            return Err(err(
+                code::INVALID,
+                "all data was deleted; the daemon is exiting",
+            ));
+        }
         match method {
             "status.get" => {
                 let vault = if !s.core.is_locked() {
@@ -294,7 +423,12 @@ impl Daemon {
                     VaultState::None
                 };
                 let network = match &s.transport {
-                    None => Network::Off,
+                    None => match &s.tor_error {
+                        Some(reason) if !s.core.is_locked() => Network::Offline {
+                            reason: reason.clone(),
+                        },
+                        _ => Network::Off,
+                    },
                     Some(t) => match t.status().borrow().clone() {
                         TransportStatus::Bootstrapping { percent } => {
                             Network::Bootstrapping { percent }
@@ -333,6 +467,40 @@ impl Daemon {
             "vault.lock" => {
                 s.core.lock().await;
                 s.transport = None;
+                s.tor_error = None;
+                json(())
+            }
+            "vault.wipe" => {
+                let p: PassParams = params(p)?;
+                block_in_place(|| s.core.check_passphrase(&p.passphrase.0)).map_err(rpc)?;
+                s.core.lock().await;
+                s.transport = None;
+                // From here on nothing this daemon holds is valid: it exits after replying,
+                // even if a file could not be deleted.
+                self.wiped.store(true, Ordering::SeqCst);
+                *exit = true;
+                // Arti's runtime stops in the background: a state write still in flight can
+                // put a file back in `tor/`. One more pass after it has settled.
+                let gone = block_in_place(|| {
+                    self.wipe_files().or_else(|_| {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        self.wipe_files()
+                    })
+                });
+                gone.map_err(|e| {
+                    tracing::warn!(error = %e.kind(), "wipe incomplete");
+                    err(code::INTERNAL, "some files could not be deleted")
+                })?;
+                json(())
+            }
+            "settings.get" => json(Settings {
+                preset: s.config.preset,
+                bridges: s.config.bridges.clone(),
+                retention_days: s.config.retention_days,
+            }),
+            "settings.set" => {
+                let p: Settings = params(p)?;
+                self.settings_set(s, p).await?;
                 json(())
             }
             "vault.change_passphrase" => {
@@ -684,29 +852,126 @@ impl Daemon {
         })
     }
 
-    /// After unlock: create the transport and start sync. On failure, lock again.
-    async fn start(&self, s: &mut State) -> Result<(), RpcError> {
-        let started = (self.opts.make_transport)()
-            .map_err(|e| {
-                tracing::warn!(error = %e, "transport did not start");
-                err(code::INTERNAL, "the anonymity network could not start")
-            })
-            .and_then(|t| {
-                s.core
-                    .start_sync(t.clone(), self.opts.engine.clone())
-                    .map_err(rpc)?;
-                Ok(t)
-            });
-        match started {
-            Ok(t) => {
-                s.transport = Some(t);
-                Ok(())
-            }
-            Err(e) => {
-                s.core.lock().await;
-                Err(e)
+    /// Check, save, then apply: a new preset restarts sync, new bridges restart Tor too, a
+    /// new retention prunes. While locked, they apply at the next unlock.
+    async fn settings_set(&self, s: &mut State, p: Settings) -> Result<(), RpcError> {
+        let mut next = s.config.clone();
+        next.preset = p.preset;
+        next.bridges = p
+            .bridges
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        next.retention_days = p.retention_days;
+        next.policy().map_err(|m| err(code::INVALID, &m))?;
+        // The checks Arti makes at start: a saved config must never make unlock fail.
+        self.arti(&next).check().map_err(|e| match e {
+            TransportError::Config(m) => err(code::INVALID, &m),
+            _ => err(code::INTERNAL, "internal error"),
+        })?;
+        let path = self
+            .opts
+            .config_path
+            .as_deref()
+            .ok_or(err(code::INVALID, "no config file to save to"))?;
+        write_config(path, &next).map_err(|e| {
+            tracing::warn!(error = %e.kind(), "settings not saved");
+            err(code::INTERNAL, "settings could not be saved")
+        })?;
+        let old = std::mem::replace(&mut s.config, next);
+        s.core
+            .set_policy(s.config.policy().map_err(|m| err(code::INVALID, &m))?);
+        if s.core.is_locked() {
+            return Ok(());
+        }
+        if old.bridges != s.config.bridges {
+            // As lock then unlock: the old Tor client is gone before the new one starts.
+            s.core.stop_sync().await;
+            s.transport = None;
+            self.start(s).await?;
+        } else if (old.preset != s.config.preset || old.retention_days != s.config.retention_days)
+            && let Some(t) = s.transport.clone()
+        {
+            // Sync filters skip what retention prunes, so they change with it.
+            s.core.stop_sync().await;
+            s.core.start_sync(t, self.engine(&s.config)).map_err(rpc)?;
+        }
+        if old.retention_days != s.config.retention_days {
+            self.prune(s);
+        }
+        Ok(())
+    }
+
+    /// Delete what ungov keeps: the known files in the data directory, then the directory
+    /// (or the link to it), then `config.toml`. Anything else in there is left alone, and
+    /// the directory stays with it (an error): a wrong `--data-dir` is never emptied.
+    /// shortcut: files are unlinked, not overwritten; all but Tor state and the config are
+    /// encrypted, and SSDs can't be shredded reliably anyway.
+    fn wipe_files(&self) -> std::io::Result<()> {
+        let gone = |r: std::io::Result<()>| match r {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let dir = &self.opts.data_dir;
+        for db in ["main.db", "mls.db"] {
+            for end in ["", "-wal", "-shm", "-journal"] {
+                gone(fs::remove_file(dir.join(format!("{db}{end}"))))?;
             }
         }
+        for name in ["vault.json", "vault.json.tmp", "core.lock"] {
+            gone(fs::remove_file(dir.join(name)))?;
+        }
+        gone(fs::remove_dir_all(dir.join("tor")))?;
+        let link = fs::symlink_metadata(dir).map(|m| m.is_symlink());
+        gone(match link {
+            Ok(true) => fs::remove_file(dir),
+            Ok(false) => fs::remove_dir(dir),
+            Err(e) => Err(e),
+        })?;
+        match self.opts.config_path.as_deref() {
+            Some(c) => gone(fs::remove_file(c)),
+            None => Ok(()),
+        }
+    }
+
+    fn prune(&self, s: &State) {
+        if let Some(days) = s.config.retention_days {
+            // shortcut: runs at unlock and on change only; a daemon unlocked for weeks
+            // prunes late. Add a daily timer if databases grow.
+            if let Err(e) = block_in_place(|| s.core.prune(days)) {
+                tracing::warn!(error = %e, "retention prune failed");
+            }
+        }
+    }
+
+    /// After unlock or new bridges: create the transport and start sync. A Tor client that
+    /// can't be made leaves the vault unlocked and offline, with the reason in `status.get`,
+    /// so the bridges can be fixed in Settings (never a direct connection, INV-1). A sync that
+    /// can't start locks again.
+    async fn start(&self, s: &mut State) -> Result<(), RpcError> {
+        s.tor_error = None;
+        let t = match (self.opts.make_transport)(&self.arti(&s.config)) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "transport did not start");
+                // Config messages name a line number at most, never its text (R-10).
+                s.tor_error = Some(match e {
+                    TransportError::Config(m) => m,
+                    _ => "Tor could not start".into(),
+                });
+                self.prune(s);
+                return Ok(());
+            }
+        };
+        if let Err(e) = s.core.start_sync(t.clone(), self.engine(&s.config)) {
+            s.core.lock().await;
+            return Err(rpc(e));
+        }
+        s.transport = Some(t);
+        self.prune(s);
+        Ok(())
     }
 }
 
@@ -854,13 +1119,28 @@ mod tests {
     #[test]
     fn config_refuses_unknown_keys() {
         let c: Config = toml::from_str("preset = \"fast\"\nbridges = [\"Bridge x\"]").unwrap();
-        assert!(matches!(c.preset, PresetName::Fast));
+        assert_eq!(c.preset, ungov_ipc::Preset::Fast);
+        assert_eq!(
+            toml::from_str::<Config>(&toml::to_string(&c).unwrap()).unwrap(),
+            c
+        );
+        let c: Config = toml::from_str("retention_days = 90\npow_bits = 18").unwrap();
+        assert_eq!(
+            toml::from_str::<Config>(&toml::to_string(&c).unwrap()).unwrap(),
+            c
+        );
+        assert!(c.policy().is_ok());
         assert!(toml::from_str::<Config>("relays = []").is_err());
         assert!(toml::from_str::<Config>("preset = \"turbo\"").is_err());
         let c: Config = toml::from_str("pow_bits = 20").unwrap();
         assert_eq!(c.policy().unwrap().pow_bits, 20);
         assert_eq!(Config::default().policy().unwrap().pow_bits, 16);
-        for bad in ["pow_bits = 40", "pow_bits = 25", "pow_bits = 0"] {
+        for bad in [
+            "pow_bits = 40",
+            "pow_bits = 25",
+            "pow_bits = 0",
+            "retention_days = 45",
+        ] {
             assert!(
                 toml::from_str::<Config>(bad).unwrap().policy().is_err(),
                 "{bad}"
