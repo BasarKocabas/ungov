@@ -1,5 +1,6 @@
-//! Home tab: the feed, writing notes and replies, likes, deletion, threads and profiles
-//! (guide 11.1, 12.2). Outside text is sanitised once, when it arrives.
+//! Home and Discover tabs: the feed or one relay's recent notes, writing notes and replies,
+//! likes, deletion, threads and profiles (guide 11.1, 12.2). Each tab is a [`Pane`] with its
+//! own list, thread and profile, so Back returns to where they were opened. Outside text is sanitised once, when it arrives.
 
 use std::collections::HashSet;
 
@@ -10,8 +11,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use ungov_ipc::{
-    Author, Contact, Delivery, EventRef, FeedPage, IdentityRef, KeyRef, NotePublish, Page,
-    ProfileInfo, Published, ReactionSet, ThreadView,
+    Author, AuthorPage, Contact, Delivery, EventRef, FeedPage, IdentityRef, KeyRef, NotePublish,
+    Page, ProfileInfo, Published, ReactionSet, ThreadView,
 };
 
 use crate::theme as t;
@@ -29,8 +30,17 @@ const FEED_LIMIT: u32 = 50;
 /// Deeper replies are drawn at this depth.
 const MAX_DEPTH: usize = 6;
 
+/// Which tab a feed belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pane {
+    #[default]
+    Home,
+    Discover,
+}
+
 #[derive(Default)]
 pub struct Feed {
+    pub pane: Pane,
     pub notes: Notes,
     pub loading: bool,
     pub compose: Compose,
@@ -41,6 +51,11 @@ pub struct Feed {
     pub find: String,
     pub error: Option<String>,
     pub view: View,
+    /// Discover: the relay being browsed, its next page, and reads in flight.
+    pub relay: Option<String>,
+    pub next: Option<String>,
+    pub reading: bool,
+    pub older: bool,
 }
 
 #[derive(Default)]
@@ -90,6 +105,10 @@ pub struct Profile {
     pub loading: bool,
     pub busy: bool,
     pub error: Option<String>,
+    /// What this device holds by them, newest first.
+    pub notes: Vec<NoteView>,
+    pub next: Option<String>,
+    pub older: bool,
 }
 
 /// A note, sanitised.
@@ -152,9 +171,26 @@ pub enum FeedMsg {
     ProfileSaved(i64, String, Result<(), Fail>),
     FindInput(String),
     Back,
+    /// Discover: choose a relay (nothing is read yet).
+    Browse(String),
+    /// Discover: read the chosen relay over Tor.
+    Refresh,
+    /// The next page: of the relay in Discover, or of the open profile's notes.
+    Older,
+    /// identity, relay, whether it is a next page.
+    RelayLoaded(i64, String, bool, Result<Page, Fail>),
+    /// identity, profile contact, whether it is a next page.
+    AuthorLoaded(i64, String, bool, Result<Page, Fail>),
 }
 
 impl Feed {
+    pub fn discover() -> Self {
+        Feed {
+            pane: Pane::Discover,
+            ..Feed::default()
+        }
+    }
+
     /// A note or reply is with the daemon. Until it returns, its box, its thread and the
     /// identity stay put, so the result lands where it was written (as for DMs).
     pub fn posting(&self) -> bool {
@@ -162,8 +198,32 @@ impl Feed {
     }
 }
 
-fn msg(m: FeedMsg) -> Message {
-    Message::Feed(m)
+fn msg(pane: Pane, m: FeedMsg) -> Message {
+    match pane {
+        Pane::Home => Message::Feed(m),
+        Pane::Discover => Message::Discover(m),
+    }
+}
+
+impl Home {
+    pub fn pane(&self, p: Pane) -> &Feed {
+        match p {
+            Pane::Home => &self.feed,
+            Pane::Discover => &self.discover,
+        }
+    }
+
+    pub fn pane_mut(&mut self, p: Pane) -> &mut Feed {
+        match p {
+            Pane::Home => &mut self.feed,
+            Pane::Discover => &mut self.discover,
+        }
+    }
+
+    /// A note or reply is with the daemon in either pane.
+    pub fn posting(&self) -> bool {
+        self.feed.posting() || self.discover.posting()
+    }
 }
 
 pub fn note_view(n: ungov_ipc::Note, me: &str) -> NoteView {
@@ -281,18 +341,18 @@ impl App {
             limit: Some(FEED_LIMIT),
         };
         Task::perform(call(conn, "feed.page", params), move |r| {
-            msg(FeedMsg::Loaded(id, r))
+            msg(Pane::Home, FeedMsg::Loaded(id, r))
         })
     }
 
-    fn load_thread(&mut self, id: String) -> Task<Message> {
+    fn load_thread(&mut self, pane: Pane, id: String) -> Task<Message> {
         let Screen::Home(home) = &mut self.screen else {
             return Task::none();
         };
         let Some((identity, _)) = active(home) else {
             return Task::none();
         };
-        if let View::Thread(th) = &mut home.feed.view {
+        if let View::Thread(th) = &mut home.pane_mut(pane).view {
             th.loading = true;
         }
         // May fetch missing notes over Tor: on a connection of its own.
@@ -301,11 +361,11 @@ impl App {
             id: id.clone(),
         };
         Task::perform(alone(self.socket.clone(), "thread.get", params), move |r| {
-            msg(FeedMsg::ThreadLoaded(identity, id.clone(), r))
+            msg(pane, FeedMsg::ThreadLoaded(identity, id.clone(), r))
         })
     }
 
-    fn load_profile(&mut self, contact: String) -> Task<Message> {
+    fn load_profile(&mut self, pane: Pane, contact: String) -> Task<Message> {
         let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
             return Task::none();
         };
@@ -323,7 +383,17 @@ impl App {
             call::<_, Vec<Author>>(conn, "follow.list", IdentityRef { identity }),
             call::<_, Vec<Author>>(conn, "mute.list", IdentityRef { identity }),
         );
-        Task::perform(
+        let params = AuthorPage {
+            identity,
+            pubkey: contact.clone(),
+            cursor: None,
+            limit: Some(FEED_LIMIT),
+        };
+        let c = contact.clone();
+        let notes = Task::perform(call(conn, "feed.author", params), move |r| {
+            msg(pane, FeedMsg::AuthorLoaded(identity, c.clone(), false, r))
+        });
+        let info = Task::perform(
             async move {
                 let p = profile.await?;
                 let has = |list: &[Author]| list.iter().any(|a| a.npub == p.author.npub);
@@ -331,11 +401,41 @@ impl App {
                 let muted = has(&mutes.await?);
                 Ok((p, followed, muted))
             },
-            move |r| msg(FeedMsg::ProfileLoaded(identity, contact.clone(), r)),
-        )
+            move |r| msg(pane, FeedMsg::ProfileLoaded(identity, contact.clone(), r)),
+        );
+        Task::batch([info, notes])
     }
 
-    pub(crate) fn feed_update(&mut self, m: FeedMsg) -> Task<Message> {
+    /// Discover: read `url` over Tor (on a connection of its own), then show its notes. Only
+    /// ever after a click: polling never reads a relay.
+    fn read_relay(&mut self, url: String) -> Task<Message> {
+        let Screen::Home(home) = &mut self.screen else {
+            return Task::none();
+        };
+        let Some((identity, _)) = active(home) else {
+            return Task::none();
+        };
+        let f = &mut home.discover;
+        if f.reading {
+            return Task::none();
+        }
+        f.reading = true;
+        f.error = None;
+        let params = FeedPage {
+            identity,
+            url: Some(url.clone()),
+            cursor: None,
+            limit: Some(FEED_LIMIT),
+        };
+        Task::perform(alone(self.socket.clone(), "feed.relay", params), move |r| {
+            msg(
+                Pane::Discover,
+                FeedMsg::RelayLoaded(identity, url.clone(), false, r),
+            )
+        })
+    }
+
+    pub(crate) fn feed_update(&mut self, pane: Pane, m: FeedMsg) -> Task<Message> {
         // Replies for an identity that is no longer active are dropped.
         let for_active = |app: &mut App, identity: i64| app.home_for(identity).is_some();
         match m {
@@ -347,8 +447,8 @@ impl App {
                     return Task::none();
                 };
                 let me = identity_npub(home);
-                home.feed.loading = false;
-                home.feed.notes = match r {
+                home.pane_mut(pane).loading = false;
+                home.pane_mut(pane).notes = match r {
                     Ok(page) => {
                         Notes::Loaded(page.notes.into_iter().map(|n| note_view(n, &me)).collect())
                     }
@@ -359,7 +459,7 @@ impl App {
                 Task::none()
             }
             FeedMsg::Edit(target, EditAction(a)) => {
-                if let Some(c) = self.composer(target) {
+                if let Some(c) = self.composer(pane, target) {
                     // Read-only while posting: the result clears exactly what was sent.
                     if !c.posting || !a.is_edit() {
                         edit(c, a);
@@ -374,12 +474,12 @@ impl App {
                 let Some((identity, _)) = active(home) else {
                     return Task::none();
                 };
-                let reply_to = match (&home.feed.view, target) {
+                let reply_to = match (&home.pane_mut(pane).view, target) {
                     (View::Thread(th), Target::Reply) => Some(th.reply_to.clone()),
                     (_, Target::Reply) => return Task::none(),
                     (_, Target::Note) => None,
                 };
-                let Some(c) = self.composer(target) else {
+                let Some(c) = self.composer(pane, target) else {
                     return Task::none();
                 };
                 let content = c.content.text();
@@ -396,14 +496,14 @@ impl App {
                 // Proof of work: on a connection of its own.
                 Task::perform(
                     alone(self.socket.clone(), "note.publish", params),
-                    move |r| msg(FeedMsg::Posted(identity, target, r)),
+                    move |r| msg(pane, FeedMsg::Posted(identity, target, r)),
                 )
             }
             FeedMsg::Posted(identity, target, r) => {
                 if !for_active(self, identity) {
                     return Task::none();
                 }
-                let Some(c) = self.composer(target) else {
+                let Some(c) = self.composer(pane, target) else {
                     return Task::none();
                 };
                 c.posting = false;
@@ -411,14 +511,14 @@ impl App {
                     Ok(_) => {
                         c.content = text_editor::Content::new();
                         let thread = match &self.screen {
-                            Screen::Home(h) => match &h.feed.view {
+                            Screen::Home(h) => match &h.pane(pane).view {
                                 View::Thread(th) if target == Target::Reply => Some(th.id.clone()),
                                 _ => None,
                             },
                             _ => None,
                         };
                         let feed = self.load_feed();
-                        let thread = thread.map_or(Task::none(), |id| self.load_thread(id));
+                        let thread = thread.map_or(Task::none(), |id| self.load_thread(pane, id));
                         Task::batch([feed, thread])
                     }
                     Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
@@ -436,7 +536,7 @@ impl App {
                 let Some((identity, _)) = active(home) else {
                     return Task::none();
                 };
-                if !home.feed.busy.insert(id.clone()) {
+                if !home.pane_mut(pane).busy.insert(id.clone()) {
                     return Task::none();
                 }
                 let params = ReactionSet {
@@ -446,7 +546,7 @@ impl App {
                 };
                 Task::perform(
                     alone(self.socket.clone(), "reaction.set", params),
-                    move |r| msg(FeedMsg::Liked(identity, id.clone(), like, r)),
+                    move |r| msg(pane, FeedMsg::Liked(identity, id.clone(), like, r)),
                 )
             }
             FeedMsg::Liked(identity, id, like, r) => {
@@ -456,24 +556,24 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                home.feed.busy.remove(&id);
+                home.pane_mut(pane).busy.remove(&id);
                 match r {
                     Ok(_) => {
-                        for n in notes_mut(&mut home.feed).filter(|n| n.id == id) {
+                        for n in notes_mut(home.pane_mut(pane)).filter(|n| n.id == id) {
                             n.liked_by_me = like;
                         }
                         self.load_feed()
                     }
                     Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
                     Err(e) => {
-                        home.feed.error = Some(e.to_string());
+                        home.pane_mut(pane).error = Some(e.to_string());
                         Task::none()
                     }
                 }
             }
             FeedMsg::AskDelete(id) => {
                 if let Screen::Home(home) = &mut self.screen {
-                    home.feed.confirm = id;
+                    home.pane_mut(pane).confirm = id;
                 }
                 Task::none()
             }
@@ -484,8 +584,8 @@ impl App {
                 let Some((identity, _)) = active(home) else {
                     return Task::none();
                 };
-                if home.feed.confirm.as_deref() != Some(id.as_str())
-                    || !home.feed.busy.insert(id.clone())
+                if home.pane_mut(pane).confirm.as_deref() != Some(id.as_str())
+                    || !home.pane_mut(pane).busy.insert(id.clone())
                 {
                     return Task::none();
                 }
@@ -495,7 +595,7 @@ impl App {
                 };
                 Task::perform(
                     alone(self.socket.clone(), "event.delete", params),
-                    move |r| msg(FeedMsg::Deleted(identity, id.clone(), r)),
+                    move |r| msg(pane, FeedMsg::Deleted(identity, id.clone(), r)),
                 )
             }
             FeedMsg::Deleted(identity, id, r) => {
@@ -505,21 +605,23 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                home.feed.busy.remove(&id);
+                home.pane_mut(pane).busy.remove(&id);
                 match r {
                     Ok(_) => {
-                        home.feed.confirm = None;
-                        if let Notes::Loaded(list) = &mut home.feed.notes {
+                        home.pane_mut(pane).confirm = None;
+                        if let Notes::Loaded(list) = &mut home.pane_mut(pane).notes {
                             list.retain(|n| n.id != id);
                         }
-                        if let View::Thread(th) = &mut home.feed.view {
-                            th.notes.retain(|(_, n)| n.id != id);
+                        match &mut home.pane_mut(pane).view {
+                            View::Thread(th) => th.notes.retain(|(_, n)| n.id != id),
+                            View::Profile(p) => p.notes.retain(|n| n.id != id),
+                            View::Feed => {}
                         }
                         self.load_feed()
                     }
                     Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
                     Err(e) => {
-                        home.feed.error = Some(e.to_string());
+                        home.pane_mut(pane).error = Some(e.to_string());
                         Task::none()
                     }
                 }
@@ -528,10 +630,10 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                if home.feed.posting() {
+                if home.pane_mut(pane).posting() {
                     return Task::none();
                 }
-                home.feed.view = View::Thread(Thread {
+                home.pane_mut(pane).view = View::Thread(Thread {
                     id: id.clone(),
                     notes: Vec::new(),
                     more: false,
@@ -540,7 +642,7 @@ impl App {
                     reply_to: id.clone(),
                     reply: Compose::default(),
                 });
-                let load = self.load_thread(id);
+                let load = self.load_thread(pane, id);
                 if reply {
                     Task::batch([load, iced::widget::operation::focus(REPLY_ID)])
                 } else {
@@ -555,7 +657,7 @@ impl App {
                     return Task::none();
                 };
                 let me = identity_npub(home);
-                let View::Thread(th) = &mut home.feed.view else {
+                let View::Thread(th) = &mut home.pane_mut(pane).view else {
                     return Task::none();
                 };
                 if th.id != id {
@@ -576,7 +678,7 @@ impl App {
             }
             FeedMsg::ReplyTo(id) => {
                 if let Screen::Home(home) = &mut self.screen
-                    && let View::Thread(th) = &mut home.feed.view
+                    && let View::Thread(th) = &mut home.pane_mut(pane).view
                 {
                     th.reply_to = id;
                 }
@@ -586,14 +688,14 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                if home.feed.posting() {
+                if home.pane_mut(pane).posting() {
                     return Task::none();
                 }
                 let Some(contact) = dm::contact(&contact) else {
                     return Task::none();
                 };
                 let mine = home.identities.iter().any(|i| i.npub == contact);
-                home.feed.view = View::Profile(Profile {
+                home.pane_mut(pane).view = View::Profile(Profile {
                     contact: contact.clone(),
                     who: None,
                     about: None,
@@ -603,11 +705,14 @@ impl App {
                     loading: true,
                     busy: false,
                     error: None,
+                    notes: Vec::new(),
+                    next: None,
+                    older: false,
                 });
-                if home.feed.find.trim() == contact {
-                    home.feed.find.clear();
+                if home.pane_mut(pane).find.trim() == contact {
+                    home.pane_mut(pane).find.clear();
                 }
-                self.load_profile(contact)
+                self.load_profile(pane, contact)
             }
             FeedMsg::ProfileLoaded(identity, contact, r) => {
                 if !for_active(self, identity) {
@@ -617,7 +722,7 @@ impl App {
                     return Task::none();
                 };
                 let own: Vec<String> = home.identities.iter().map(|i| i.npub.clone()).collect();
-                let View::Profile(p) = &mut home.feed.view else {
+                let View::Profile(p) = &mut home.pane_mut(pane).view else {
                     return Task::none();
                 };
                 if p.contact != contact {
@@ -654,7 +759,7 @@ impl App {
                 let Some((identity, _)) = active(home) else {
                     return Task::none();
                 };
-                let View::Profile(p) = &mut home.feed.view else {
+                let View::Profile(p) = &mut home.pane_mut(pane).view else {
                     return Task::none();
                 };
                 if p.busy || p.mine || p.who.is_none() {
@@ -668,11 +773,10 @@ impl App {
                     contact: contact.clone(),
                 };
                 let done = move |r: Result<serde::de::IgnoredAny, Fail>| {
-                    msg(FeedMsg::ProfileSaved(
-                        identity,
-                        contact.clone(),
-                        r.map(|_| ()),
-                    ))
+                    msg(
+                        pane,
+                        FeedMsg::ProfileSaved(identity, contact.clone(), r.map(|_| ())),
+                    )
                 };
                 Task::perform(call(conn, method, params), done)
             }
@@ -683,7 +787,7 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                let View::Profile(p) = &mut home.feed.view else {
+                let View::Profile(p) = &mut home.pane_mut(pane).view else {
                     return Task::none();
                 };
                 if p.contact != contact {
@@ -691,7 +795,7 @@ impl App {
                 }
                 p.busy = false;
                 match r {
-                    Ok(()) => Task::batch([self.load_profile(contact), self.load_feed()]),
+                    Ok(()) => Task::batch([self.load_profile(pane, contact), self.load_feed()]),
                     Err(Fail::Gone(e)) => self.lost(e),
                     Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
                     Err(e) => {
@@ -703,31 +807,176 @@ impl App {
             FeedMsg::FindInput(s) => {
                 if let Screen::Home(home) = &mut self.screen {
                     if s.chars().count() > FIND_CHARS {
-                        home.feed.error = Some("That's too long for an npub or nprofile.".into());
+                        home.pane_mut(pane).error =
+                            Some("That's too long for an npub or nprofile.".into());
                     } else {
-                        home.feed.find = s;
-                        home.feed.error = None;
+                        home.pane_mut(pane).find = s;
+                        home.pane_mut(pane).error = None;
                     }
+                }
+                Task::none()
+            }
+            FeedMsg::Browse(url) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let f = &mut home.discover;
+                if pane != Pane::Discover || f.reading || f.posting() {
+                    return Task::none();
+                }
+                // Choosing only selects: the pick list also changes on Ctrl+wheel, so reading
+                // waits for the Read button.
+                if f.relay.as_deref() != Some(url.as_str()) {
+                    f.relay = Some(url);
+                    f.notes = Notes::Loading;
+                    f.next = None;
+                    f.older = false;
+                    f.error = None;
+                }
+                Task::none()
+            }
+            FeedMsg::Refresh => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                match home.discover.relay.clone() {
+                    Some(url) if pane == Pane::Discover => self.read_relay(url),
+                    _ => Task::none(),
+                }
+            }
+            FeedMsg::Older => {
+                let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+                    return Task::none();
+                };
+                let Some((identity, _)) = active(home) else {
+                    return Task::none();
+                };
+                let f = home.pane_mut(pane);
+                if let View::Profile(p) = &mut f.view {
+                    let Some(cursor) = p.next.clone().filter(|_| !p.older) else {
+                        return Task::none();
+                    };
+                    p.older = true;
+                    let contact = p.contact.clone();
+                    let params = AuthorPage {
+                        identity,
+                        pubkey: contact.clone(),
+                        cursor: Some(cursor),
+                        limit: Some(FEED_LIMIT),
+                    };
+                    return Task::perform(call(conn, "feed.author", params), move |r| {
+                        msg(
+                            pane,
+                            FeedMsg::AuthorLoaded(identity, contact.clone(), true, r),
+                        )
+                    });
+                }
+                // Home's list is refreshed on every poll; its paging comes later.
+                if pane != Pane::Discover || f.older {
+                    return Task::none();
+                }
+                let (Some(url), Some(cursor)) = (f.relay.clone(), f.next.clone()) else {
+                    return Task::none();
+                };
+                f.older = true;
+                // With a cursor the daemon reads only what is stored: no relay read.
+                let params = FeedPage {
+                    identity,
+                    url: Some(url.clone()),
+                    cursor: Some(cursor),
+                    limit: Some(FEED_LIMIT),
+                };
+                Task::perform(call(conn, "feed.relay", params), move |r| {
+                    msg(pane, FeedMsg::RelayLoaded(identity, url.clone(), true, r))
+                })
+            }
+            FeedMsg::RelayLoaded(identity, url, more, r) => {
+                if !for_active(self, identity) {
+                    return Task::none();
+                }
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let me = identity_npub(home);
+                let f = &mut home.discover;
+                // An answer for a relay no longer browsed is dropped.
+                if f.relay.as_deref() != Some(url.as_str()) {
+                    return Task::none();
+                }
+                if more {
+                    f.older = false;
+                } else {
+                    f.reading = false;
+                }
+                match r {
+                    Ok(page) => {
+                        let new = page.notes.into_iter().map(|n| note_view(n, &me));
+                        match (&mut f.notes, more) {
+                            (Notes::Loaded(list), true) => append(list, new),
+                            (notes, _) => *notes = Notes::Loaded(new.collect()),
+                        }
+                        f.next = page.next;
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) if matches!(f.notes, Notes::Loading) => {
+                        f.notes = Notes::Failed(e.to_string());
+                    }
+                    Err(e) => f.error = Some(e.to_string()),
+                }
+                Task::none()
+            }
+            FeedMsg::AuthorLoaded(identity, contact, more, r) => {
+                if !for_active(self, identity) {
+                    return Task::none();
+                }
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let me = identity_npub(home);
+                let View::Profile(p) = &mut home.pane_mut(pane).view else {
+                    return Task::none();
+                };
+                if p.contact != contact {
+                    return Task::none();
+                }
+                if more {
+                    p.older = false;
+                }
+                match r {
+                    Ok(page) => {
+                        let new = page.notes.into_iter().map(|n| note_view(n, &me));
+                        if more {
+                            append(&mut p.notes, new);
+                        } else {
+                            p.notes = new.collect();
+                        }
+                        p.next = page.next;
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) => p.error = Some(e.to_string()),
                 }
                 Task::none()
             }
             FeedMsg::Back => {
                 if let Screen::Home(home) = &mut self.screen
-                    && !home.feed.posting()
+                    && !home.pane_mut(pane).posting()
                 {
-                    home.feed.view = View::Feed;
+                    home.pane_mut(pane).view = View::Feed;
                 }
                 Task::none()
             }
         }
     }
 
-    fn composer(&mut self, target: Target) -> Option<&mut Compose> {
+    fn composer(&mut self, pane: Pane, target: Target) -> Option<&mut Compose> {
         let Screen::Home(home) = &mut self.screen else {
             return None;
         };
-        match (target, &mut home.feed.view) {
-            (Target::Note, _) => Some(&mut home.feed.compose),
+        let f = home.pane_mut(pane);
+        match (target, &mut f.view) {
+            (Target::Note, _) => Some(&mut f.compose),
             (Target::Reply, View::Thread(th)) => Some(&mut th.reply),
             (Target::Reply, _) => None,
         }
@@ -759,18 +1008,25 @@ fn notes_mut(f: &mut Feed) -> impl Iterator<Item = &mut NoteView> {
         Notes::Loaded(l) => l.iter_mut(),
         _ => Default::default(),
     };
-    let thread = match &mut f.view {
+    let open = match &mut f.view {
         View::Thread(th) => th.notes.iter_mut().map(|(_, n)| n).collect::<Vec<_>>(),
-        _ => Vec::new(),
+        View::Profile(p) => p.notes.iter_mut().collect(),
+        View::Feed => Vec::new(),
     };
-    list.chain(thread)
+    list.chain(open)
+}
+
+/// A next page, minus notes already shown (new ones may have shifted the cursor's window).
+pub fn append(list: &mut Vec<NoteView>, page: impl Iterator<Item = NoteView>) {
+    let seen: HashSet<String> = list.iter().map(|n| n.id.clone()).collect();
+    list.extend(page.filter(|n| !seen.contains(&n.id)));
 }
 
 pub const REPLY_ID: &str = "reply";
 
 // ---- view ----
 
-pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
+pub fn view<'a>(home: &'a Home, pane: Pane, accent: Color) -> Element<'a, Message> {
     let Some(me) = home.identities.get(home.active) else {
         return label(
             "Create an identity first: open the identity switcher, then Manage identities.",
@@ -778,11 +1034,12 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
         .color(t::QUIET)
         .into();
     };
-    let f = &home.feed;
-    let content: Element<'_, Message> = match &f.view {
-        View::Feed => feed_view(f, me, accent),
-        View::Thread(th) => thread_view(f, th, me, accent),
-        View::Profile(p) => profile_view(f, p, accent),
+    let f = home.pane(pane);
+    let content: Element<'_, Message> = match (&f.view, pane) {
+        (View::Feed, Pane::Home) => feed_view(f, me, accent),
+        (View::Feed, Pane::Discover) => discover_view(home, f, accent),
+        (View::Thread(th), _) => thread_view(f, th, me, accent),
+        (View::Profile(p), _) => profile_view(f, p, accent),
     };
     scrollable(
         container(container(content).max_width(t::COLUMN))
@@ -794,6 +1051,7 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
 }
 
 fn composer<'a>(
+    pane: Pane,
     c: &'a Compose,
     target: Target,
     placeholder: String,
@@ -801,12 +1059,12 @@ fn composer<'a>(
     id: &'static str,
 ) -> Element<'a, Message> {
     let can = !c.posting && !c.content.text().trim().is_empty();
-    let post = can.then_some(msg(FeedMsg::Post(target)));
+    let post = can.then_some(msg(pane, FeedMsg::Post(target)));
     let binding_post = post.clone();
     let editor = text_editor(&c.content)
         .id(id)
         .placeholder(placeholder)
-        .on_action(move |a| msg(FeedMsg::Edit(target, EditAction(a))))
+        .on_action(move |a| msg(pane, FeedMsg::Edit(target, EditAction(a))))
         .key_binding(move |kp| {
             if kp.modifiers.command() && matches!(kp.key.as_ref(), Key::Named(Named::Enter)) {
                 binding_post.clone().map(text_editor::Binding::Custom)
@@ -849,7 +1107,9 @@ fn composer<'a>(
 
 fn feed_view<'a>(f: &'a Feed, me: &'a Ident, accent: Color) -> Element<'a, Message> {
     let find = contact(&f.find);
+    let pane = f.pane;
     let mut col = Column::new().spacing(t::S3).push(composer(
+        pane,
         &f.compose,
         Target::Note,
         format!("Write a note as {}", me.label),
@@ -860,15 +1120,15 @@ fn feed_view<'a>(f: &'a Feed, me: &'a Ident, accent: Color) -> Element<'a, Messa
         row![
             text_input("Find someone: npub or nprofile", &f.find)
                 .id(FIND_ID)
-                .on_input(|s| msg(FeedMsg::FindInput(s)))
-                .on_submit_maybe(find.clone().map(|c| msg(FeedMsg::OpenProfile(c))))
+                .on_input(move |s| msg(pane, FeedMsg::FindInput(s)))
+                .on_submit_maybe(find.clone().map(|c| msg(pane, FeedMsg::OpenProfile(c))))
                 .padding(t::S2)
                 .size(t::META)
                 .style(t::input(accent)),
             button(label("Open").size(t::META))
                 .padding([t::S1, t::S3])
                 .style(t::rail_item(false, accent))
-                .on_press_maybe(find.map(|c| msg(FeedMsg::OpenProfile(c)))),
+                .on_press_maybe(find.map(|c| msg(pane, FeedMsg::OpenProfile(c)))),
         ]
         .spacing(t::S2)
         .align_y(Alignment::Center),
@@ -949,6 +1209,7 @@ fn thread_view<'a>(
     }
     let placeholder = format!("Reply as {}", me.label);
     col.push(composer(
+        f.pane,
         &th.reply,
         Target::Reply,
         placeholder,
@@ -959,6 +1220,7 @@ fn thread_view<'a>(
 }
 
 fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, Message> {
+    let pane = f.pane;
     let mut col = Column::new().spacing(t::S3).push(back(f));
     if p.loading && p.who.is_none() {
         col = col.push(label("Loading the profile…").color(t::QUIET));
@@ -1012,7 +1274,7 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
                             t::rail_item(false, accent)(th, st)
                         }
                     })
-                    .on_press_maybe((!p.busy).then_some(msg(m)))
+                    .on_press_maybe((!p.busy).then_some(msg(pane, m)))
             };
             col = col.push(
                 row![
@@ -1039,18 +1301,140 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
     if let Some(e) = &p.error {
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
+    if p.who.is_some() {
+        col = col
+            .push(rule::horizontal(1).style(line_rule))
+            .push(label("Notes on this device").font(t::SANS_BOLD));
+        if p.notes.is_empty() && !p.loading {
+            col = col.push(
+                label(if p.mine {
+                    "Nothing written as this identity yet."
+                } else {
+                    "None yet. Following them, or browsing a relay they post to in Discover, \
+                     brings their notes here."
+                })
+                .size(t::META)
+                .color(t::QUIET)
+                .line_height(t::LEADING),
+            );
+        }
+        for n in &p.notes {
+            col = col.push(note(f, n, 0, accent));
+        }
+        col = col.push(older(pane, p.next.is_some(), p.older, accent));
+    }
     col.into()
 }
 
+/// "Older notes", while there are any.
+fn older<'a>(pane: Pane, more: bool, loading: bool, accent: Color) -> Element<'a, Message> {
+    if !more {
+        return Space::new().into();
+    }
+    button(label(if loading { "Loading…" } else { "Older notes" }).size(t::META))
+        .padding([t::S1, t::S3])
+        .style(t::rail_item(false, accent))
+        .on_press_maybe((!loading).then_some(msg(pane, FeedMsg::Older)))
+        .into()
+}
+
+/// Discover: pick one of the identity's relays and read its recent notes.
+fn discover_view<'a>(home: &'a Home, f: &'a Feed, accent: Color) -> Element<'a, Message> {
+    let pane = f.pane;
+    let urls: Vec<String> = home.relays.list.iter().map(|r| r.url.clone()).collect();
+    let mut col = Column::new().spacing(t::S3);
+    if home.relays.loaded && urls.is_empty() {
+        return col
+            .push(
+                label("Add a relay on Relays first; Discover reads one of this identity's relays.")
+                    .color(t::QUIET)
+                    .line_height(t::LEADING),
+            )
+            .into();
+    }
+    let can_pick = !f.reading && !f.posting();
+    col = col.push(
+        row![
+            label("Browse a relay").font(t::SANS_BOLD),
+            iced::widget::pick_list(urls, f.relay.clone(), move |u| {
+                msg(pane, FeedMsg::Browse(u))
+            })
+            .placeholder("Choose a relay")
+            .font(t::MONO)
+            .text_size(t::META)
+            .padding(t::S2)
+            .width(Length::Fill),
+            button(label("Read").size(t::META))
+                .padding([t::S1, t::S3])
+                .style(t::rail_item(false, accent))
+                .on_press_maybe(
+                    (can_pick && f.relay.is_some()).then_some(msg(pane, FeedMsg::Refresh))
+                ),
+        ]
+        .spacing(t::S3)
+        .align_y(Alignment::Center),
+    );
+    col = col.push(
+        label(
+            "Recent notes from anyone on this relay, newest first; strangers show only with \
+             proof of work. Reading it uses a separate circuit and doesn't tell the relay who \
+             you are.",
+        )
+        .size(t::META)
+        .color(t::QUIET)
+        .line_height(t::LEADING),
+    );
+    if f.reading {
+        col = col.push(
+            label("Reading the relay over Tor…")
+                .size(t::META)
+                .color(t::QUEUED),
+        );
+    }
+    if let Some(e) = &f.error {
+        col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
+    }
+    col = col.push(rule::horizontal(1).style(line_rule));
+    if f.relay.is_none() {
+        return col
+            .push(
+                label("Choose a relay, then Read, to see what's being posted there.")
+                    .color(t::QUIET),
+            )
+            .into();
+    }
+    let body: Element<'_, Message> = match &f.notes {
+        Notes::Loading if !f.reading => label("Press Read to fetch this relay's recent notes.")
+            .color(t::QUIET)
+            .into(),
+        Notes::Loading => Space::new().into(),
+        Notes::Failed(e) => label(e.clone()).color(t::FAILED).into(),
+        Notes::Loaded(notes) if notes.is_empty() => label(
+            "Nothing from this relay yet. It may be unreachable or quiet; try Read again later.",
+        )
+        .color(t::QUIET)
+        .line_height(t::LEADING)
+        .into(),
+        Notes::Loaded(notes) => Column::with_children(notes.iter().map(|n| note(f, n, 0, accent)))
+            .spacing(t::S4)
+            .into(),
+    };
+    col.push(body)
+        .push(older(pane, f.next.is_some(), f.older, accent))
+        .into()
+}
+
 fn back<'a>(f: &Feed) -> Element<'a, Message> {
+    let pane = f.pane;
     button(label("← Back").size(t::META))
         .padding([t::S1, t::S2])
         .style(t::rail_item(false, t::QUIET))
-        .on_press_maybe((!f.posting()).then_some(msg(FeedMsg::Back)))
+        .on_press_maybe((!f.posting()).then_some(msg(pane, FeedMsg::Back)))
         .into()
 }
 
 fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Element<'a, Message> {
+    let pane = f.pane;
     let author = button({
         let mut head = row![identicon(&n.npub, 20.0, None)]
             .spacing(t::S2)
@@ -1067,7 +1451,7 @@ fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Elemen
     })
     .padding(0)
     .style(|_, _| button::Style::default())
-    .on_press(msg(FeedMsg::OpenProfile(n.npub.clone())));
+    .on_press(msg(pane, FeedMsg::OpenProfile(n.npub.clone())));
     let head = row![
         author,
         label(ago(n.created_at)).size(t::META).color(t::QUIET)
@@ -1080,7 +1464,7 @@ fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Elemen
         button(label(text).size(t::META))
             .padding([2.0, t::S2])
             .style(t::rail_item(false, accent))
-            .on_press_maybe(m.map(msg))
+            .on_press_maybe(m.map(|m| msg(pane, m)))
     };
     let like = if n.liked_by_me { "Unlike" } else { "Like" };
     let mut actions = row![
@@ -1150,11 +1534,13 @@ fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Elemen
                         button(label("Delete note"))
                             .padding([t::S1, t::S3])
                             .style(t::primary(t::FAILED))
-                            .on_press_maybe((!busy).then(|| msg(FeedMsg::Delete(n.id.clone())))),
+                            .on_press_maybe(
+                                (!busy).then(|| msg(pane, FeedMsg::Delete(n.id.clone())))
+                            ),
                         button(label("Keep"))
                             .padding([t::S1, t::S3])
                             .style(t::rail_item(false, accent))
-                            .on_press(msg(FeedMsg::AskDelete(None))),
+                            .on_press(msg(pane, FeedMsg::AskDelete(None))),
                     ]
                     .spacing(t::S2),
                 ]

@@ -80,6 +80,8 @@ struct Home {
     identities: Vec<Ident>,
     active: usize,
     feed: feed::Feed,
+    /// The Discover tab: one relay's recent notes, with its own thread and profile.
+    discover: feed::Feed,
     tab: Tab,
     switcher_open: bool,
     /// Belongs to the active identity: reset on every switch, so a draft or an open
@@ -153,6 +155,7 @@ enum Message {
     Identities(u64, Result<Vec<IdentityInfo>, Fail>),
     Select(usize),
     Feed(feed::FeedMsg),
+    Discover(feed::FeedMsg),
     Tab(Tab),
     ToggleSwitcher,
     CloseSwitcher,
@@ -410,7 +413,8 @@ impl App {
         if home.tab == Tab::Home {
             return self.load_feed();
         }
-        if home.tab == Tab::Relays {
+        // Discover picks from the same list; reading it is local and cheap.
+        if matches!(home.tab, Tab::Relays | Tab::Discover) {
             let r = &mut home.relays;
             if r.loading {
                 return Task::none();
@@ -574,29 +578,40 @@ impl App {
             Message::Identities(_, Ok(list)) => {
                 let identities = ident::idents(list);
                 // A late or repeated list never switches away from the identity the user chose.
-                let (chosen, tab, back, switcher_open, messages, relay_tab, feed_state, mut manage) =
-                    match &mut self.screen {
-                        Screen::Home(h) => (
-                            h.identities.get(h.active).map(|i| i.id),
-                            h.tab,
-                            h.back,
-                            h.switcher_open,
-                            std::mem::take(&mut h.messages),
-                            std::mem::take(&mut h.relays),
-                            std::mem::take(&mut h.feed),
-                            std::mem::take(&mut h.manage),
-                        ),
-                        _ => (
-                            None,
-                            Tab::Home,
-                            Tab::Home,
-                            false,
-                            dm::Messages::default(),
-                            relays::Relays::default(),
-                            feed::Feed::default(),
-                            ident::Manage::default(),
-                        ),
-                    };
+                let (
+                    chosen,
+                    tab,
+                    back,
+                    switcher_open,
+                    messages,
+                    relay_tab,
+                    feed_state,
+                    discover,
+                    mut manage,
+                ) = match &mut self.screen {
+                    Screen::Home(h) => (
+                        h.identities.get(h.active).map(|i| i.id),
+                        h.tab,
+                        h.back,
+                        h.switcher_open,
+                        std::mem::take(&mut h.messages),
+                        std::mem::take(&mut h.relays),
+                        std::mem::take(&mut h.feed),
+                        std::mem::replace(&mut h.discover, feed::Feed::discover()),
+                        std::mem::take(&mut h.manage),
+                    ),
+                    _ => (
+                        None,
+                        Tab::Home,
+                        Tab::Home,
+                        false,
+                        dm::Messages::default(),
+                        relays::Relays::default(),
+                        feed::Feed::default(),
+                        feed::Feed::discover(),
+                        ident::Manage::default(),
+                    ),
+                };
                 // A panel (and an exported key in it) goes with its identity.
                 if manage
                     .panel
@@ -611,10 +626,15 @@ impl App {
                 let id = identities.get(active).map(|i| i.id);
                 // The chosen identity is kept, so its conversation and draft are too; a vanished
                 // one takes them with it.
-                let (messages, relay_tab, mut feed_state) = if id == chosen {
-                    (messages, relay_tab, feed_state)
+                let (messages, relay_tab, mut feed_state, discover) = if id == chosen {
+                    (messages, relay_tab, feed_state, discover)
                 } else {
-                    Default::default()
+                    (
+                        Default::default(),
+                        Default::default(),
+                        Default::default(),
+                        feed::Feed::discover(),
+                    )
                 };
                 // A refresh may have been in flight for the old screen; ask again.
                 feed_state.loading = false;
@@ -622,6 +642,7 @@ impl App {
                     identities,
                     active,
                     feed: feed_state,
+                    discover,
                     tab,
                     switcher_open,
                     messages,
@@ -640,7 +661,7 @@ impl App {
                 };
                 // A send in flight keeps its identity and conversation, so a failure can put
                 // the text back where it was written.
-                if home.messages.sending() || home.feed.posting() {
+                if home.messages.sending() || home.posting() {
                     return Task::none();
                 }
                 if i >= home.identities.len() {
@@ -648,6 +669,7 @@ impl App {
                 }
                 home.active = i;
                 home.feed = feed::Feed::default();
+                home.discover = feed::Feed::discover();
                 home.switcher_open = false;
                 home.messages = dm::Messages::default();
                 home.relays = relays::Relays::default();
@@ -691,8 +713,13 @@ impl App {
                             home.tab = home.back;
                             return self.refresh_tab();
                         }
-                    } else if home.tab == Tab::Home && !home.feed.posting() {
-                        home.feed.view = feed::View::Feed;
+                    } else if let Some(pane) = match home.tab {
+                        Tab::Home => Some(feed::Pane::Home),
+                        Tab::Discover => Some(feed::Pane::Discover),
+                        _ => None,
+                    } && !home.pane(pane).posting()
+                    {
+                        home.pane_mut(pane).view = feed::View::Feed;
                     }
                 }
                 Task::none()
@@ -952,7 +979,8 @@ impl App {
             Message::Locked(Err(Fail::Gone(e))) => self.lost(e),
             // The next poll shows the true vault state.
             Message::Locked(Err(_)) => Task::none(),
-            Message::Feed(m) => self.feed_update(m),
+            Message::Feed(m) => self.feed_update(feed::Pane::Home, m),
+            Message::Discover(m) => self.feed_update(feed::Pane::Discover, m),
             Message::IdentityName(s) => {
                 if let Screen::Home(home) = &mut self.screen {
                     if ident::name_ok(&s) {
@@ -1039,7 +1067,7 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                let blocked = home.messages.sending() || home.feed.posting();
+                let blocked = home.messages.sending() || home.posting();
                 let Some(p) = &mut home.manage.panel else {
                     return Task::none();
                 };
@@ -1321,8 +1349,7 @@ fn rail(home: &Home) -> Element<'_, Message> {
                     .padding(t::S2)
                     .style(t::rail_item(is_active, ident.hue))
                     .on_press_maybe(
-                        (!home.messages.sending() && !home.feed.posting())
-                            .then_some(Message::Select(i)),
+                        (!home.messages.sending() && !home.posting()).then_some(Message::Select(i)),
                     ),
             );
         }
@@ -1394,17 +1421,14 @@ fn ident_entry(ident: &Ident, ring: Option<Color>) -> Element<'_, Message> {
 
 fn body(home: &Home) -> Element<'_, Message> {
     let content: Element<'_, Message> = match (home.tab, ()) {
-        (Tab::Home, _) => return feed::view(home, home.accent()),
+        (Tab::Home, _) => return feed::view(home, feed::Pane::Home, home.accent()),
+        (Tab::Discover, _) => return feed::view(home, feed::Pane::Discover, home.accent()),
         (Tab::Messages, _) => match home.identities.get(home.active) {
             Some(me) => return dm::view(&home.messages, me, home.accent()),
             None => hint(
                 "Create an identity first: open the identity switcher, then Manage identities.",
             ),
         },
-        (Tab::Discover, _) => hint(
-            "Browse the recent notes on one relay, from people you don't follow yet. \
-             Until then, use ungov-cli feed --relay.",
-        ),
         (Tab::Relays, _) => match home.identities.get(home.active) {
             Some(me) => return relays::view(&home.relays, me, home.accent()),
             None => hint(
@@ -2333,5 +2357,177 @@ mod tests {
             panel(&app).unwrap().deleting(),
             "a delete underway is not called off"
         );
+    }
+
+    fn page(ids: &[&str], next: Option<&str>) -> ungov_ipc::Page {
+        ungov_ipc::Page {
+            notes: ids.iter().map(|id| ipc_note(id, "npub1x", None)).collect(),
+            next: next.map(Into::into),
+        }
+    }
+
+    fn ids(notes: &feed::Notes) -> Vec<String> {
+        match notes {
+            feed::Notes::Loaded(l) => l.iter().map(|n| n.id.clone()).collect(),
+            _ => vec![],
+        }
+    }
+
+    const A: &str = "ws://a.onion";
+
+    fn discovering() -> App {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Discover));
+        assert!(home(&app).discover.relay.is_none() && !home(&app).discover.reading);
+        let _ = app.update(Message::Discover(feed::FeedMsg::Browse(A.into())));
+        // Choosing reads nothing (the pick list also moves on Ctrl+wheel): Read does.
+        assert!(!home(&app).discover.reading);
+        let _ = app.update(Message::Discover(feed::FeedMsg::Refresh));
+        assert!(home(&app).discover.reading);
+        app
+    }
+
+    #[test]
+    fn discover_takes_only_answers_for_its_relay_and_identity_and_pages() {
+        let mut app = discovering();
+        let d = |m| Message::Discover(m);
+        let _ = app.update(d(feed::FeedMsg::RelayLoaded(
+            1,
+            "ws://b.onion".into(),
+            false,
+            Ok(page(&["x"], None)),
+        )));
+        let _ = app.update(d(feed::FeedMsg::RelayLoaded(
+            2,
+            A.into(),
+            false,
+            Ok(page(&["x"], None)),
+        )));
+        assert!(ids(&home(&app).discover.notes).is_empty());
+        let _ = app.update(d(feed::FeedMsg::RelayLoaded(
+            1,
+            A.into(),
+            false,
+            Ok(page(&["n1", "n2"], Some("c"))),
+        )));
+        let f = &home(&app).discover;
+        assert_eq!(
+            (ids(&f.notes), f.reading, f.next.as_deref()),
+            (vec!["n1".to_owned(), "n2".into()], false, Some("c"))
+        );
+        // The next page overlaps the last: shown once.
+        let _ = app.update(d(feed::FeedMsg::RelayLoaded(
+            1,
+            A.into(),
+            true,
+            Ok(page(&["n2", "n3"], None)),
+        )));
+        let f = &home(&app).discover;
+        assert_eq!(ids(&f.notes), ["n1", "n2", "n3"]);
+        assert!(f.next.is_none());
+        assert!(
+            ids(&home(&app).feed.notes).is_empty(),
+            "Home's list untouched"
+        );
+    }
+
+    #[test]
+    fn a_like_in_discover_marks_discover_and_back_stays_there() {
+        let mut app = discovering();
+        let _ = app.update(Message::Feed(feed::FeedMsg::Loaded(
+            1,
+            Ok(page(&["n1"], None)),
+        )));
+        let _ = app.update(Message::Discover(feed::FeedMsg::RelayLoaded(
+            1,
+            A.into(),
+            false,
+            Ok(page(&["n1"], None)),
+        )));
+        let _ = app.update(Message::Discover(feed::FeedMsg::Like("n1".into(), true)));
+        let _ = app.update(Message::Discover(feed::FeedMsg::Liked(
+            1,
+            "n1".into(),
+            true,
+            Ok(Published { id: None }),
+        )));
+        let liked = |n: &feed::Notes| match n {
+            feed::Notes::Loaded(l) => l[0].liked_by_me,
+            _ => panic!(),
+        };
+        assert!(liked(&home(&app).discover.notes));
+        assert!(!liked(&home(&app).feed.notes));
+
+        let _ = app.update(Message::Discover(feed::FeedMsg::OpenThread(
+            "n1".into(),
+            false,
+        )));
+        assert!(matches!(home(&app).discover.view, feed::View::Thread(_)));
+        assert!(matches!(home(&app).feed.view, feed::View::Feed));
+        let _ = app.update(Message::CloseSwitcher);
+        let h = home(&app);
+        assert!(matches!(h.discover.view, feed::View::Feed));
+        assert_eq!(h.tab, Tab::Discover);
+    }
+
+    #[test]
+    fn a_reply_in_discover_holds_the_identity_and_a_switch_clears_the_relay() {
+        let mut app = discovering();
+        let _ = app.update(Message::Discover(feed::FeedMsg::OpenThread(
+            "a".into(),
+            true,
+        )));
+        let a = iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new("hi".into()),
+        ));
+        let _ = app.update(Message::Discover(feed::FeedMsg::Edit(
+            feed::Target::Reply,
+            feed::EditAction(a),
+        )));
+        let _ = app.update(Message::Discover(feed::FeedMsg::Post(feed::Target::Reply)));
+        let _ = app.update(Message::Select(1));
+        assert_eq!(home(&app).active, 0);
+        let _ = app.update(Message::Discover(feed::FeedMsg::Posted(
+            1,
+            feed::Target::Reply,
+            Err(Fail::Other("no".into())),
+        )));
+        let _ = app.update(Message::Select(1));
+        let h = home(&app);
+        assert_eq!(h.active, 1);
+        assert!(h.discover.relay.is_none() && matches!(h.discover.view, feed::View::Feed));
+        assert_eq!(h.discover.pane, feed::Pane::Discover);
+    }
+
+    #[test]
+    fn profile_notes_load_page_and_take_a_like() {
+        let mut app = app_on_home();
+        let f = |m| Message::Feed(m);
+        let _ = app.update(f(feed::FeedMsg::OpenProfile("npub12".into())));
+        let _ = app.update(f(feed::FeedMsg::AuthorLoaded(
+            1,
+            "npub1other".into(),
+            false,
+            Ok(page(&["x"], None)),
+        )));
+        let _ = app.update(f(feed::FeedMsg::AuthorLoaded(
+            1,
+            "npub12".into(),
+            false,
+            Ok(page(&["p1"], Some("c"))),
+        )));
+        let _ = app.update(f(feed::FeedMsg::Like("p1".into(), true)));
+        let _ = app.update(f(feed::FeedMsg::Liked(
+            1,
+            "p1".into(),
+            true,
+            Ok(Published { id: None }),
+        )));
+        let feed::View::Profile(p) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert_eq!(p.notes.len(), 1);
+        assert!(p.notes[0].liked_by_me);
+        assert_eq!(p.next.as_deref(), Some("c"));
     }
 }

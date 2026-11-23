@@ -161,7 +161,7 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
 
 fn entry<'a>(home: &'a Home, i: usize, ident: &'a Ident) -> Element<'a, Message> {
     let m = &home.manage;
-    let busy = home.messages.sending() || home.feed.posting();
+    let busy = home.messages.sending() || home.posting();
     let active = i == home.active;
     let small = |words: String| label(words).size(t::META);
     let switch: Element<'a, Message> = if active {
