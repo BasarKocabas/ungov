@@ -916,6 +916,12 @@ async fn wraps_reach_only_their_recipient() {
         r.map_err(|m| prefix(&m).to_string()),
         Err("restricted".into())
     );
+    assert_eq!(
+        reconcile(&mut c, only_wraps(vec![b.clone()]), &[])
+            .await
+            .map_err(|m| prefix(&m).to_string()),
+        Err("restricted".into())
+    );
 
     // Authenticated as the recipient: only with `#p` exactly that key.
     let mut r = h.client().await;

@@ -9,9 +9,11 @@ pins, VERIFY results, deviations, measurements and open owner questions. Read th
 for the current task before writing code; don't re-read the whole file each session.
 
 ## Status
-Phases 0–3 are done (relay behind the system tor as an onion service; Arti and SOCKS
+Phases 0–4 are done (relay behind the system tor as an onion service; Arti and SOCKS
 transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
-feature 11.1; `ungov-cli` is an IPC client). Next: phase 4 (direct messages). Check
+feature 11.1; `ungov-cli` is an IPC client; NIP-17 DMs: Oneshot sending, NIP-42 inbox sync,
+the relay's kind-1059 policy, NIP-49 import). Next: phase 5 (desktop UI, GPUI; the
+`frontend-design` skill is installed for it). Check
 `CHANGELOG.md` and `git log` for where things stand.
 
 ## Owner rules (beyond the guide)

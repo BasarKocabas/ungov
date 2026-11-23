@@ -73,22 +73,24 @@ pub fn ingest(
 }
 
 /// A gift wrap received on `identity`'s own inbox connection to relay `from` (guide 11.2).
-/// Anything else, or a wrap naming another identity, is not stored (INV-6).
+/// Anything else, a wrap naming another identity, or one with less than `min_pow` bits (P-10:
+/// a hostile inbox relay must not make us decrypt and remember unlimited junk) is not stored.
 pub(crate) fn ingest_inbox(
     store: &mut Store,
     raw: &str,
     identity: i64,
     from: i64,
+    min_pow: u8,
     now: u64,
 ) -> Result<Ingested, Error> {
-    ingest_as(store, raw, Some(from), Some(identity), now)
+    ingest_as(store, raw, Some(from), Some((identity, min_pow)), now)
 }
 
 fn ingest_as(
     store: &mut Store,
     raw: &str,
     from: Option<i64>,
-    inbox: Option<i64>,
+    inbox: Option<(i64, u8)>,
     now: u64,
 ) -> Result<Ingested, Error> {
     // 1. Size and shape.
@@ -139,7 +141,10 @@ fn ingest_as(
         if from.is_some() && inbox.is_none() {
             return Ok(Ingested::Unsupported);
         }
-        let r = crate::dm::ingest_wrap(&tx, &event, inbox.zip(from), now)?;
+        if inbox.is_some_and(|(_, min)| !pow::meets(&event, min)) {
+            return Ok(Ingested::Unsupported);
+        }
+        let r = crate::dm::ingest_wrap(&tx, &event, inbox.map(|(i, _)| i).zip(from), now)?;
         tx.commit()?;
         return Ok(r);
     }

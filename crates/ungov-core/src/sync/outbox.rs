@@ -363,13 +363,16 @@ mod tests {
         let raws = pending(&s);
         assert!(!raws.contains(&old.as_json()) && raws.contains(&new.as_json()));
 
-        // Removing a relay cancels what was queued for it.
+        // Removing a relay cancels the identity's own events queued for it, not a DM wrap
+        // queued there on Oneshot (the relay may also be a peer's inbox).
         let first = s.relays(id).unwrap()[0].clone();
+        s.outbox_add(id, "oneshot", first.id, &note, 0).unwrap();
         assert!(s.relay_remove(id, &first.url).unwrap());
         assert!(
             s.outbox_pending(id, "identity", first.id)
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(s.outbox_pending(id, "oneshot", first.id).unwrap().len(), 1);
     }
 }

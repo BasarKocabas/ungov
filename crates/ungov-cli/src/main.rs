@@ -150,12 +150,9 @@ enum Profile {
 /// The peer is `npub`, hex or `nprofile`.
 #[derive(Subcommand)]
 enum Dm {
-    /// Send a message (fails if the peer has published no inbox relays).
-    Send {
-        identity: i64,
-        peer: String,
-        text: String,
-    },
+    /// Send a message (fails if the peer has published no inbox relays). The text is read
+    /// from stdin, never taken as an argument, so it stays out of shell history.
+    Send { identity: i64, peer: String },
     /// The newest messages of one conversation.
     Show { identity: i64, peer: String },
 }
@@ -233,6 +230,32 @@ fn read_secret(prompt: &str) -> std::io::Result<Passphrase> {
     let text =
         std::str::from_utf8(line).map_err(|_| std::io::Error::other("passphrase is not UTF-8"))?;
     Ok(Passphrase(SecretString::from(text)))
+}
+
+/// Largest message read for `dm send`; the core refuses more than 16 KiB of text anyway.
+const MAX_MESSAGE: u64 = 64 * 1024;
+
+/// A DM's text: one line on a terminal, otherwise all of stdin (trailing newline dropped).
+fn read_message() -> Result<String, Box<dyn std::error::Error>> {
+    use std::io::{BufRead, Read};
+    let stdin = std::io::stdin();
+    let mut text = String::new();
+    if stdin.is_terminal() {
+        eprint!("Message: ");
+        std::io::stderr().flush()?;
+        stdin.lock().read_line(&mut text)?;
+    } else {
+        stdin
+            .lock()
+            .take(MAX_MESSAGE + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_MESSAGE {
+            return Err("message too long".into());
+        }
+    }
+    let end = text.trim_end_matches(['\n', '\r']).len();
+    text.truncate(end);
+    Ok(text)
 }
 
 /// A new passphrase, asked twice on a terminal.
@@ -374,18 +397,17 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
                 about,
             },
         )?,
-        Cmd::Dm(Dm::Send {
-            identity,
-            peer,
-            text,
-        }) => c.call(
-            "dm.send",
-            &DmSend {
-                identity,
-                peer,
-                text,
-            },
-        )?,
+        Cmd::Dm(Dm::Send { identity, peer }) => {
+            let text = read_message()?;
+            c.call(
+                "dm.send",
+                &DmSend {
+                    identity,
+                    peer,
+                    text,
+                },
+            )?
+        }
         Cmd::Dm(Dm::Show { identity, peer }) => c.call("dm.list", &DmRef { identity, peer })?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {

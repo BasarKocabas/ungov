@@ -48,6 +48,7 @@
 - Relay NIP-42 (task 3): a challenge on every connection, `AUTH` checked (kind 22242, time within 10 min, challenge, `relay` tag naming `info.onion`, signature); kind 1059 served only to a filter whose `#p` is exactly one authenticated key, for `REQ`, NIP-77 and live delivery (`auth-required:` / `restricted:` when a request asks for nothing else); the recipient's kind 5 deletes its wraps. NIP-11 lists 42.
 - Receiving DMs (task 3): an inbox task per inbox relay authenticates on the identity's own connection, reconciles the wrap inbox with NIP-77, then follows new wraps; wraps are stored only when they arrive on the inbox connection of the identity they name. Acceptance tests: A → B, the self-copy in a second vault holding A's key, and a wrap backdated by 47 hours, both found by sync and live.
 - NIP-49 import (task 4): `identity.import` / `ungov-cli identity import [--label]` add a key from an `ncryptsec` and its own passphrase (scrypt cost capped at 2^18, duplicates refused). The second-vault acceptance test now moves A's key by export and import.
+- Phase close: the phase review's fixes: received wraps need the wrap PoW floor before they are opened; Oneshot rows refused as `rate-limited:` give up after 5 attempts; `relay remove` no longer cancels DM wraps queued for that relay; `dm send` reads the text from stdin; `Debug` of decrypted messages leaves the text out; a NIP-77 test as the wrong key. Fuzzing of the relay parser (now with `AUTH`) recorded under Measurements.
 
 ### Phase 3 — Client daemon and social basics
 

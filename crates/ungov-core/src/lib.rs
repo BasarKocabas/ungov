@@ -172,8 +172,9 @@ impl Core {
     pub fn start_sync(
         &mut self,
         transport: Arc<dyn Transport>,
-        cfg: sync::EngineConfig,
+        mut cfg: sync::EngineConfig,
     ) -> Result<(), Error> {
+        cfg.wrap_pow_bits = self.policy.wrap_pow_bits;
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         if session.engine.is_none() {
             session.engine = Some(sync::Engine::start(session.store.clone(), transport, cfg)?);

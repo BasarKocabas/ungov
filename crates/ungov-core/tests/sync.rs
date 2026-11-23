@@ -24,6 +24,7 @@ fn cfg() -> EngineConfig {
         preset: Preset::Fast,
         resync: Duration::from_secs(1),
         poll: Duration::from_millis(100),
+        ..EngineConfig::default()
     }
 }
 
@@ -401,6 +402,7 @@ async fn dm_wraps_travel_alone_on_oneshot_connections() {
     // alice's inbox relay.
     let dir_a2 = tempfile::tempdir().unwrap();
     let mut a2 = vault_at(dir_a2.path());
+    a2.set_policy(policy);
     let ncryptsec = a.export_identity(alice.id, &pass()).unwrap();
     let alice2 = a2
         .import_identity(&ncryptsec, &pass(), Some("alice"))
@@ -463,6 +465,10 @@ async fn inbox_sync_finds_a_wrap_backdated_by_47_hours() {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let mut b = vault_at(dir.path());
+    b.set_policy(ungov_core::Policy {
+        wrap_pow_bits: 8,
+        ..ungov_core::Policy::default()
+    });
     let bob = b
         .store()
         .unwrap()

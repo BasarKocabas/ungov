@@ -22,6 +22,7 @@ fn cfg() -> EngineConfig {
         // Long, so everything below must arrive live or through a wake, not a periodic resync.
         resync: Duration::from_secs(600),
         poll: Duration::from_millis(100),
+        ..EngineConfig::default()
     }
 }
 

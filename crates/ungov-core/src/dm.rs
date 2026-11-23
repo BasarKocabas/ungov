@@ -169,8 +169,8 @@ fn gift_wrap(
         .map_err(|_| Error::Sign)
 }
 
-/// A received or self-copied chat message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A received or self-copied chat message. `Debug` leaves out the text (R-10).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Opened {
     pub sender: PublicKey,
     /// The other side of the 1:1 conversation.
@@ -179,6 +179,15 @@ pub struct Opened {
     pub rumor_id: EventId,
     pub created_at: u64,
     pub content: String,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("rumor_id", &self.rumor_id)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a wrap addressed to us was not turned into a message.
@@ -821,6 +830,18 @@ mod tests {
     }
 
     #[test]
+    fn dm_debug_never_shows_the_text() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let r = rumor(&a.public_key(), &b.public_key(), "secret words", NOW).unwrap();
+        let opened = open(&b, &wrap0(&a, &r, &b.public_key()), NOW).unwrap();
+        let (_d, mut s, bob) = vault(&b);
+        deliver(&mut s, &wrap0(&a, &r, &b.public_key())).unwrap();
+        let stored = s.dm_messages(bob, &a.public_key()).unwrap();
+        let shown = format!("{opened:?}{stored:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+    }
+
+    #[test]
     fn relay_wraps_count_only_on_their_identitys_inbox() {
         let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
         let (_d, mut s, bob) = vault(&b);
@@ -842,20 +863,26 @@ mod tests {
             Ingested::Unsupported
         ));
         assert!(matches!(
-            crate::ingest::ingest_inbox(&mut s, &w.as_json(), carol, r1, NOW).unwrap(),
+            crate::ingest::ingest_inbox(&mut s, &w.as_json(), carol, r1, 0, NOW).unwrap(),
             Ingested::Unsupported
         ));
         assert_eq!((seen(&s), messages(&s)), (0, 0));
         // Anything but a wrap on an inbox connection is not stored either.
         let note = EventBuilder::new(Kind::TextNote, "x").finalize(&a).unwrap();
         assert!(matches!(
-            crate::ingest::ingest_inbox(&mut s, &note.as_json(), bob, r1, NOW).unwrap(),
+            crate::ingest::ingest_inbox(&mut s, &note.as_json(), bob, r1, 0, NOW).unwrap(),
             Ingested::Unsupported
         ));
         assert!(s.event(&note.id).unwrap().is_none());
+        // Below the wrap PoW floor (P-10): not opened, not remembered.
+        assert!(matches!(
+            crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r1, 64, NOW).unwrap(),
+            Ingested::Unsupported
+        ));
+        assert_eq!((seen(&s), messages(&s)), (0, 0));
         // On bob's own inbox connection: opened, and remembered for negentropy.
         assert!(matches!(
-            crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r1, NOW).unwrap(),
+            crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r1, 0, NOW).unwrap(),
             Ingested::Message { .. }
         ));
         let item = vec![(w.created_at.as_secs(), w.id.to_bytes())];
@@ -867,7 +894,7 @@ mod tests {
         deliver(&mut s, &wrap0(&b, &mine, &b.public_key())).unwrap();
         assert_eq!(s.dm_wrap_items(bob, r1).unwrap(), item);
         // Served again by relay 2 (a duplicate): now offered there too.
-        crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r2, NOW).unwrap();
+        crate::ingest::ingest_inbox(&mut s, &w.as_json(), bob, r2, 0, NOW).unwrap();
         assert_eq!(s.dm_wrap_items(bob, r2).unwrap(), item);
     }
 

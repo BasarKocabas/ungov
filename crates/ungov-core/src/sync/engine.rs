@@ -36,6 +36,9 @@ pub struct EngineConfig {
     pub resync: Duration,
     /// How often the outbox workers look for due rows.
     pub poll: Duration,
+    /// PoW a gift wrap from an inbox relay needs before we open or record it (P-10); set
+    /// from [`crate::Policy::wrap_pow_bits`] by `Core::start_sync`.
+    pub wrap_pow_bits: u8,
 }
 
 impl Default for EngineConfig {
@@ -44,6 +47,7 @@ impl Default for EngineConfig {
             preset: Preset::default(),
             resync: Duration::from_secs(600),
             poll: Duration::from_secs(1),
+            wrap_pow_bits: crate::dm::WRAP_POW,
         }
     }
 }
@@ -392,7 +396,16 @@ fn refused(ctx: &Ctx, row: &OutboxRow, event: &Event, reason: &str, now: u64) ->
     if reason.starts_with("duplicate:") {
         let _ = s.outbox_update(row.id, "sent", None, None, None);
     } else if reason.starts_with("rate-limited:") {
-        let _ = s.outbox_update(row.id, "pending", Some(now + 60_000), None, Some(reason));
+        // A Oneshot target may be the peer's relay: it must not keep us dialling it forever.
+        let later = if row.class == Class::Oneshot.as_str() {
+            oneshot_retry(row.attempts, now).map(|t| t.max(now + 60_000))
+        } else {
+            Some(now + 60_000)
+        };
+        let _ = match later {
+            Some(t) => s.outbox_update(row.id, "pending", Some(t), None, Some(reason)),
+            None => s.outbox_update(row.id, "failed", None, None, Some(reason)),
+        };
     } else if let Some(bits) = asked.filter(|&b| {
         // Only our own events, only real extra work, bounded in size and attempts.
         row.class == Class::Identity.as_str()
@@ -476,6 +489,7 @@ async fn inbox_session(
             raw,
             identity,
             relay.id,
+            ctx.cfg.wrap_pow_bits,
             now_ms() / 1000,
         );
     };

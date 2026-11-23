@@ -286,8 +286,8 @@ pub struct RelayRow {
     pub inbox: bool,
 }
 
-/// One stored direct message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One stored direct message. `Debug` leaves out the text (R-10).
+#[derive(Clone, PartialEq, Eq)]
 pub struct DmMessage {
     pub rumor_id: EventId,
     pub sender: PublicKey,
@@ -297,6 +297,17 @@ pub struct DmMessage {
     pub state: String,
     /// `content` was cut (views only; see `dm::conversation`).
     pub truncated: bool,
+}
+
+impl std::fmt::Debug for DmMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmMessage")
+            .field("rumor_id", &self.rumor_id)
+            .field("created_at", &self.created_at)
+            .field("state", &self.state)
+            .field("truncated", &self.truncated)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A queued publication (guide 10.5 "Outbox").
@@ -371,8 +382,10 @@ impl Store {
         let tx = self.conn.transaction()?;
         let url = url.to_string();
         tx.execute(
+            // Only the identity's own traffic: a DM wrap queued for a peer's inbox on the same
+            // relay must still go out.
             "UPDATE outbox SET state = 'cancelled' WHERE identity_id = ? AND state = 'pending'
-               AND relay_id = (SELECT id FROM relay WHERE url = ?)",
+               AND class = 'identity' AND relay_id = (SELECT id FROM relay WHERE url = ?)",
             params![identity, url],
         )?;
         let n = tx.execute(
