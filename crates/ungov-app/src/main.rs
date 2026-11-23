@@ -39,7 +39,7 @@ const NOTE_LINES: usize = 40;
 const REASON_CHARS: usize = 120;
 
 // shortcut: one blocking Client behind a Mutex, requests serialised; fine because the daemon
-// serialises requests too (DECISIONS 10.6). Calls run on iced's thread pool, off the UI thread.
+// serialises requests too (DECISIONS 10.6). Calls run on threads of their own (`off_ui`).
 #[derive(Clone)]
 struct Conn(Arc<Mutex<Client>>);
 
@@ -57,6 +57,10 @@ struct App {
     screen: Screen,
     /// Goes up on every lock; an identity list asked for before the last lock is dropped.
     epoch: u64,
+    /// Goes up on every connection: a status poll still running on a dead connection (calls
+    /// run off the UI thread, so one can outlive it by a poll interval) must not tear down
+    /// the new one.
+    link: u64,
 }
 
 enum Screen {
@@ -125,7 +129,7 @@ struct Ident {
 enum Message {
     Retry,
     Connected(Result<(Conn, Status), String>),
-    Polled(Result<Status, Fail>),
+    Polled(u64, Result<Status, Fail>),
     PassChanged(Typed),
     Unlock,
     Unlocked(Result<(), Fail>),
@@ -209,24 +213,57 @@ where
     R: serde::de::DeserializeOwned + Send + 'static,
 {
     let conn = conn.clone();
-    async move {
+    let work = off_ui(move || {
         let mut c = conn
             .0
             .lock()
             .map_err(|_| Fail::Gone("client lock poisoned".into()))?;
         c.call(method, &params).map_err(Fail::from)
+    });
+    async move {
+        work.await
+            .unwrap_or_else(|| Err(Fail::Gone(WORKER_GONE.into())))
     }
+}
+
+const WORKER_GONE: &str = "a worker thread stopped";
+
+/// Runs blocking work on a thread of its own. iced 0.14 polls every new task once on the UI
+/// thread until it is pending ("run immediately available actions synchronously",
+/// iced_winit 0.14.1 lib.rs:1320), so a future that blocks in that first poll (a socket call,
+/// a sleep) froze the window: keys typed meanwhile arrived seconds later, all at once.
+/// `None`: the thread could not start or panicked.
+fn off_ui<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Option<T>> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("ungov-app-call".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        });
+    async move { rx.await.ok() }
 }
 
 /// A slow call (proof of work, fetching over Tor) on a connection of its own, so polling and
 /// other calls on the shared one never wait behind it.
-async fn alone<P, R>(socket: PathBuf, method: &'static str, params: P) -> Result<R, Fail>
+fn alone<P, R>(
+    socket: PathBuf,
+    method: &'static str,
+    params: P,
+) -> impl Future<Output = Result<R, Fail>> + use<P, R>
 where
     P: serde::Serialize + Send + 'static,
     R: serde::de::DeserializeOwned + Send + 'static,
 {
-    let mut c = Client::connect(&socket).map_err(|e| Fail::Gone(e.to_string()))?;
-    c.call(method, &params).map_err(Fail::from)
+    let work = off_ui(move || {
+        let mut c = Client::connect(&socket).map_err(|e| Fail::Gone(e.to_string()))?;
+        c.call(method, &params).map_err(Fail::from)
+    });
+    async move {
+        work.await
+            .unwrap_or_else(|| Err(Fail::Gone(WORKER_GONE.into())))
+    }
 }
 
 impl App {
@@ -238,6 +275,7 @@ impl App {
             polling: false,
             screen: Screen::Connecting,
             epoch: 0,
+            link: 0,
         };
         let task = app.connect();
         (app, task)
@@ -245,14 +283,15 @@ impl App {
 
     fn connect(&self) -> Task<Message> {
         let socket = self.socket.clone();
+        let work = off_ui(move || {
+            let mut c = Client::connect(&socket).map_err(|e| e.to_string())?;
+            let status: Status = c
+                .call("status.get", &NoParams {})
+                .map_err(|e| e.to_string())?;
+            Ok((Conn(Arc::new(Mutex::new(c))), status))
+        });
         Task::perform(
-            async move {
-                let mut c = Client::connect(&socket).map_err(|e| e.to_string())?;
-                let status: Status = c
-                    .call("status.get", &NoParams {})
-                    .map_err(|e| e.to_string())?;
-                Ok((Conn(Arc::new(Mutex::new(c))), status))
-            },
+            async move { work.await.unwrap_or_else(|| Err(WORKER_GONE.into())) },
             Message::Connected,
         )
     }
@@ -265,14 +304,24 @@ impl App {
             return Task::none();
         }
         self.polling = true;
-        let status = call(conn, "status.get", NoParams {});
+        let link = self.link;
+        let conn = conn.clone();
         // shortcut: polls status.get every 2 s; switch to status.subscribe when it exists.
+        // The wait and the call both run off the UI thread (see `off_ui`).
+        let work = off_ui(move || {
+            std::thread::sleep(POLL);
+            let mut c = conn
+                .0
+                .lock()
+                .map_err(|_| Fail::Gone("client lock poisoned".into()))?;
+            c.call("status.get", &NoParams {}).map_err(Fail::from)
+        });
         Task::perform(
             async move {
-                std::thread::sleep(POLL);
-                status.await
+                work.await
+                    .unwrap_or_else(|| Err(Fail::Gone(WORKER_GONE.into())))
             },
-            Message::Polled,
+            move |r| Message::Polled(link, r),
         )
     }
 
@@ -436,12 +485,16 @@ impl App {
             }
             Message::Connected(Ok((conn, status))) => {
                 self.conn = Some(conn);
+                self.link += 1;
+                self.polling = false;
                 let vault = status.vault;
                 self.status = Some(status);
                 Task::batch([self.follow_vault(vault), self.poll()])
             }
             Message::Connected(Err(e)) => self.lost(e),
-            Message::Polled(r) => {
+            // A poll from an earlier connection: its answer says nothing about this one.
+            Message::Polled(link, _) if link != self.link => Task::none(),
+            Message::Polled(_, r) => {
                 self.polling = false;
                 match r {
                     Ok(status) => {
@@ -1271,6 +1324,7 @@ mod tests {
             polling: false,
             screen: Screen::Connecting,
             epoch: 0,
+            link: 0,
         };
         let _ = app.update(Message::Identities(0, Ok(vec![info(1), info(2)])));
         app
@@ -1773,6 +1827,31 @@ mod tests {
             1,
             "parent not in the thread: shown under the root"
         );
+    }
+
+    /// iced runs a new task's first poll on the UI thread; blocking work must never happen
+    /// there (owner's report: typing froze for seconds while a status poll slept).
+    #[test]
+    fn blocking_work_never_runs_in_the_first_poll() {
+        use iced::futures::FutureExt;
+        let started = std::time::Instant::now();
+        let mut work = Box::pin(off_ui(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            7
+        }));
+        assert!((&mut work).now_or_never().is_none(), "pending at first");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(iced::futures::executor::block_on(work), Some(7));
+    }
+
+    #[test]
+    fn a_poll_from_a_dead_connection_leaves_the_new_one_alone() {
+        let mut app = app_on_home();
+        app.link = 2;
+        let _ = app.update(Message::Polled(1, Err(Fail::Gone("old socket".into()))));
+        assert!(matches!(app.screen, Screen::Home(_)));
+        let _ = app.update(Message::Polled(2, Err(Fail::Gone("this socket".into()))));
+        assert!(matches!(app.screen, Screen::NoDaemon(_)));
     }
 
     #[test]

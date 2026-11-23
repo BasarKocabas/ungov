@@ -65,6 +65,7 @@
 - Delivery state for our own notes (task 5, part A): `feed.page`, `feed.relay` and `thread.get` report queued, sent and failed counts over the identity's write relays.
 - Home actions (task 5, part B): write notes and replies, like, delete our own notes, threads with indented replies, profiles with Follow and Mute, and a Find field for npub/nprofile; counts follow guide 11.1.
 - Fix: liking a note again after unliking it within the same timestamp window failed with "internal error"; the daemon now publishes the like a few seconds later.
+- Fix: the window froze for up to seconds while daemon calls ran (iced runs a task's first step on the UI thread); typing on Messages and pressing Reply lagged. Every call now runs on its own thread.
 
 ### Phase 3 — Client daemon and social basics
 
