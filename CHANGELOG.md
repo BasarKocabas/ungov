@@ -50,6 +50,10 @@
 - NIP-49 import (task 4): `identity.import` / `ungov-cli identity import [--label]` add a key from an `ncryptsec` and its own passphrase (scrypt cost capped at 2^18, duplicates refused). The second-vault acceptance test now moves A's key by export and import.
 - Phase close: the phase review's fixes: received wraps need the wrap PoW floor before they are opened; Oneshot rows refused as `rate-limited:` give up after 5 attempts; `relay remove` no longer cancels DM wraps queued for that relay; `dm send` reads the text from stdin; `Debug` of decrypted messages leaves the text out; a NIP-77 test as the wrong key. Fuzzing of the relay parser (now with `AUTH`) recorded under Measurements.
 
+### Phase 5 — Desktop UI
+
+- Phase start: dependency pins re-checked; all already newest (rusqlite still held at 0.40.2 for Arti 0.48).
+
 ### Phase 3 — Client daemon and social basics
 
 - Dependency pins refreshed: `clap` 4.6.9, `toml` 1.2.2; everything else, including Rust 1.100.0, is already the newest. `rusqlite` stays at 0.40.2 (Arti 0.48 still needs `<0.41`).
