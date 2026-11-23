@@ -4,6 +4,7 @@
 mod dm;
 mod fonts;
 mod identicon;
+mod relays;
 mod text;
 mod theme;
 
@@ -21,8 +22,8 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
 use ungov_ipc::{
     Client, ClientError, Conversation, Conversations, DmRef, DmSend, FeedPage, IdentityInfo,
-    IdentityRef, Network, NoParams, Page, PassParams, Passphrase, Published, Status, VaultState,
-    code,
+    IdentityRef, Network, NoParams, Page, PassParams, Passphrase, Published, RelayAdd, RelayInfo,
+    RelayRef, Status, VaultState, code,
 };
 use zeroize::Zeroizing;
 
@@ -79,6 +80,7 @@ struct Home {
     /// Belongs to the active identity: reset on every switch, so a draft or an open
     /// conversation never carries over to another identity.
     messages: dm::Messages,
+    relays: relays::Relays,
 }
 
 /// The rail's tabs (guide 12.2). Communities joins in phase 7.
@@ -157,6 +159,17 @@ enum Message {
     DraftChanged(dm::Draft),
     Send,
     Sent(i64, String, dm::Draft, Result<Published, Fail>),
+    RelaysLoaded(i64, Result<Vec<RelayInfo>, Fail>),
+    RelayInput(String),
+    /// Flags for the relay about to be added.
+    NewFlags(relays::Flags),
+    AddRelay,
+    SetFlags(String, relays::Flags),
+    /// Ask to remove a relay (`None`: keep it).
+    AskRemove(Option<String>),
+    RemoveRelay(String),
+    /// An add, change or removal finished; `Some(url)`: an add of what the field held.
+    RelaySaved(i64, Option<String>, Result<(), Fail>),
 }
 
 /// Passphrase text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -326,18 +339,29 @@ impl App {
         }
     }
 
-    /// On the Messages tab: reload the conversation list and the open conversation. Cheap
-    /// local queries; one of each at a time.
-    fn refresh_messages(&mut self) -> Task<Message> {
+    /// Reload what the shown tab lists (Messages, Relays). Cheap local queries; one of each
+    /// at a time.
+    fn refresh_tab(&mut self) -> Task<Message> {
         let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
             return Task::none();
         };
-        if home.tab != Tab::Messages {
-            return Task::none();
-        }
         let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
             return Task::none();
         };
+        if home.tab == Tab::Relays {
+            let r = &mut home.relays;
+            if r.loading {
+                return Task::none();
+            }
+            r.loading = true;
+            return Task::perform(
+                call(conn, "relay.list", IdentityRef { identity }),
+                move |res| Message::RelaysLoaded(identity, res),
+            );
+        }
+        if home.tab != Tab::Messages {
+            return Task::none();
+        }
         let m = &mut home.messages;
         let mut tasks = Vec::new();
         if !m.list_loading {
@@ -359,6 +383,38 @@ impl App {
             }));
         }
         Task::batch(tasks)
+    }
+
+    /// `relay.add` is an upsert: it adds a relay or changes its flags, then the daemon
+    /// republishes the identity's relay list.
+    fn save_relay(&mut self, url: String, flags: relays::Flags, add: bool) -> Task<Message> {
+        let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+            return Task::none();
+        };
+        let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
+            return Task::none();
+        };
+        let r = &mut home.relays;
+        if r.busy {
+            return Task::none();
+        }
+        if !flags.read && !flags.write {
+            r.error = Some("A relay must be read, write or both.".into());
+            return Task::none();
+        }
+        r.busy = true;
+        r.error = None;
+        let params = RelayAdd {
+            identity,
+            url,
+            read: flags.read,
+            write: flags.write,
+            inbox: flags.inbox,
+        };
+        let added = add.then_some(params.url.clone());
+        Task::perform(call(conn, "relay.add", params), move |res| {
+            Message::RelaySaved(identity, added.clone(), res)
+        })
     }
 
     fn load_chat(&mut self, contact: String) -> Task<Message> {
@@ -406,11 +462,7 @@ impl App {
                     Ok(status) => {
                         let vault = status.vault;
                         self.status = Some(status);
-                        Task::batch([
-                            self.follow_vault(vault),
-                            self.poll(),
-                            self.refresh_messages(),
-                        ])
+                        Task::batch([self.follow_vault(vault), self.poll(), self.refresh_tab()])
                     }
                     Err(Fail::Gone(e)) => self.lost(e),
                     Err(_) => self.poll(),
@@ -468,14 +520,21 @@ impl App {
                     })
                     .collect();
                 // A late or repeated list never switches away from the identity the user chose.
-                let (chosen, tab, switcher_open, messages) = match &mut self.screen {
+                let (chosen, tab, switcher_open, messages, relay_tab) = match &mut self.screen {
                     Screen::Home(h) => (
                         h.identities.get(h.active).map(|i| i.id),
                         h.tab,
                         h.switcher_open,
                         std::mem::take(&mut h.messages),
+                        std::mem::take(&mut h.relays),
                     ),
-                    _ => (None, Tab::Home, false, dm::Messages::default()),
+                    _ => (
+                        None,
+                        Tab::Home,
+                        false,
+                        dm::Messages::default(),
+                        relays::Relays::default(),
+                    ),
                 };
                 let active = chosen
                     .and_then(|c| identities.iter().position(|i| i.id == c))
@@ -483,10 +542,10 @@ impl App {
                 let id = identities.get(active).map(|i| i.id);
                 // The chosen identity is kept, so its conversation and draft are too; a vanished
                 // one takes them with it.
-                let messages = if id == chosen {
-                    messages
+                let (messages, relay_tab) = if id == chosen {
+                    (messages, relay_tab)
                 } else {
-                    dm::Messages::default()
+                    Default::default()
                 };
                 self.screen = Screen::Home(Box::new(Home {
                     identities,
@@ -495,9 +554,10 @@ impl App {
                     tab,
                     switcher_open,
                     messages,
+                    relays: relay_tab,
                 }));
                 let feed = id.map_or(Task::none(), |id| self.load_feed(id));
-                Task::batch([feed, self.refresh_messages()])
+                Task::batch([feed, self.refresh_tab()])
             }
             Message::Identities(_, Err(Fail::Gone(e))) => self.lost(e),
             Message::Identities(_, Err(Fail::Locked)) => self.follow_vault(VaultState::Locked),
@@ -518,14 +578,15 @@ impl App {
                 home.feed = Feed::Loading;
                 home.switcher_open = false;
                 home.messages = dm::Messages::default();
-                Task::batch([self.load_feed(id), self.refresh_messages()])
+                home.relays = relays::Relays::default();
+                Task::batch([self.load_feed(id), self.refresh_tab()])
             }
             Message::Tab(tab) => {
                 if let Screen::Home(home) = &mut self.screen {
                     home.tab = tab;
                     home.switcher_open = false;
                 }
-                self.refresh_messages()
+                self.refresh_tab()
             }
             Message::ToggleSwitcher => {
                 if let Screen::Home(home) = &mut self.screen {
@@ -703,6 +764,97 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::RelaysLoaded(identity, res) => {
+                let Some((home, _)) = self.home_for(identity) else {
+                    return Task::none();
+                };
+                let r = &mut home.relays;
+                r.loading = false;
+                match res {
+                    Ok(list) => {
+                        r.list = relays::rows(list);
+                        r.loaded = true;
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) => r.error = Some(e.to_string()),
+                }
+                Task::none()
+            }
+            Message::RelayInput(s) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    let r = &mut home.relays;
+                    if s.chars().count() > relays::URL_CHARS {
+                        r.error = Some("That's too long for a relay address.".into());
+                    } else {
+                        r.input = s;
+                        r.error = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::NewFlags(f) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.relays.flags = f;
+                }
+                Task::none()
+            }
+            Message::AddRelay => {
+                let Screen::Home(home) = &self.screen else {
+                    return Task::none();
+                };
+                let r = &home.relays;
+                let Some(url) = relays::relay_url(&r.input) else {
+                    return Task::none();
+                };
+                let flags = r.flags;
+                self.save_relay(url, flags, true)
+            }
+            Message::SetFlags(url, flags) => self.save_relay(url, flags, false),
+            Message::AskRemove(url) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.relays.confirm = url;
+                }
+                Task::none()
+            }
+            Message::RemoveRelay(url) => {
+                let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+                    return Task::none();
+                };
+                let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
+                    return Task::none();
+                };
+                let r = &mut home.relays;
+                if r.busy || r.confirm.as_deref() != Some(url.as_str()) {
+                    return Task::none();
+                }
+                r.busy = true;
+                r.error = None;
+                Task::perform(
+                    call::<_, bool>(conn, "relay.remove", RelayRef { identity, url }),
+                    move |res| Message::RelaySaved(identity, None, res.map(|_| ())),
+                )
+            }
+            Message::RelaySaved(identity, added, res) => {
+                let Some((home, _)) = self.home_for(identity) else {
+                    return Task::none();
+                };
+                let r = &mut home.relays;
+                r.busy = false;
+                match res {
+                    Ok(()) => {
+                        r.confirm = None;
+                        // Only if it still holds what was added: never what was typed since.
+                        if added.is_some_and(|u| r.input.trim() == u) {
+                            r.input.clear();
+                        }
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) => r.error = Some(e.to_string()),
+                }
+                self.refresh_tab()
             }
             // Leaving Home drops its identities and notes.
             Message::Locked(Ok(())) => self.follow_vault(VaultState::Locked),
@@ -976,10 +1128,10 @@ fn body(home: &Home) -> Element<'_, Message> {
             "Browse the recent notes on one relay, from people you don't follow yet. \
              Until then, use ungov-cli feed --relay.",
         ),
-        (Tab::Relays, _) => hint(
-            "The read, write and inbox relays of this identity, and how each one is doing. \
-             Until then, use ungov-cli relay list.",
-        ),
+        (Tab::Relays, _) => match home.identities.get(home.active) {
+            Some(me) => return relays::view(&home.relays, me, t::hue(home.active)),
+            None => hint("Create an identity first: ungov-cli identity create."),
+        },
         (Tab::Settings, _) => hint(
             "Privacy preset, bridges, retention and wiping all data. \
              Until then, use the daemon's config file.",
@@ -1401,6 +1553,103 @@ mod tests {
         assert!(home(&app).messages.error.is_some());
         let _ = app.update(Message::PeerInput("npub1".into()));
         assert_eq!(home(&app).messages.peer_input, "npub1");
+    }
+
+    fn relay(url: &str, read: bool, write: bool, inbox: bool) -> RelayInfo {
+        RelayInfo {
+            url: url.into(),
+            read,
+            write,
+            inbox,
+            last_synced_at: None,
+            queued: 0,
+            failed: 0,
+            last_error: Some("blocked: \u{202e}evil".into()),
+            fail_streak: 0,
+        }
+    }
+
+    #[test]
+    fn relay_lists_follow_the_active_identity() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::RelaysLoaded(
+            2,
+            Ok(vec![relay("ws://b.onion", true, true, false)]),
+        ));
+        assert!(
+            !home(&app).relays.loaded,
+            "another identity's list is dropped"
+        );
+        let _ = app.update(Message::RelaysLoaded(
+            1,
+            Ok(vec![relay("ws://a.onion", true, true, false)]),
+        ));
+        let r = &home(&app).relays;
+        assert_eq!(r.list.len(), 1);
+        assert_eq!(
+            r.list[0].last_error.as_deref(),
+            Some("blocked: evil"),
+            "sanitised"
+        );
+        let _ = app.update(Message::Select(1));
+        assert!(home(&app).relays.list.is_empty());
+    }
+
+    #[test]
+    fn removing_a_relay_names_what_is_lost() {
+        let list = relays::rows(vec![
+            relay("ws://a.onion", true, true, true),
+            relay("ws://b.onion", true, false, false),
+        ]);
+        let w = relays::remove_warning(&list, "ws://a.onion", "alice");
+        assert!(w.contains("only relay alice publishes to"));
+        assert!(w.contains("alice's only inbox relay"));
+        assert!(!w.contains("reads from"), "b still reads");
+        assert!(!w.contains("cancelled"), "nothing waiting");
+        let mut list = list;
+        list[1].queued = 2;
+        let w = relays::remove_warning(&list, "ws://b.onion", "alice");
+        assert!(!w.contains("only"));
+        assert!(w.contains("waiting for it are cancelled"));
+        assert!(w.contains("direct messages"));
+    }
+
+    #[test]
+    fn only_onion_relay_addresses_are_offered() {
+        let onion = "ws://abc.onion";
+        assert_eq!(relays::relay_url(" ws://abc.onion "), Some(onion.into()));
+        assert!(relays::relay_url("ws://abc.onion:80/x").is_some());
+        assert!(
+            relays::relay_url("wss://abc.onion").is_none(),
+            "the daemon takes ws:// only"
+        );
+        assert!(relays::relay_url("ws://example.com").is_none());
+        assert!(relays::relay_url("ws://abc.onion.example.com").is_none());
+        assert!(relays::relay_url("http://abc.onion").is_none());
+        assert!(relays::relay_url(&"ab".repeat(32)).is_none());
+
+        let mut app = app_on_home();
+        let _ = app.update(Message::RelayInput("x".repeat(relays::URL_CHARS + 1)));
+        assert_eq!(home(&app).relays.input, "");
+        assert!(home(&app).relays.error.is_some());
+    }
+
+    #[test]
+    fn a_finished_add_keeps_what_was_typed_since() {
+        let mut app = app_on_home();
+        home_mut(&mut app).relays.input = "ws://next.onion".into();
+        let _ = app.update(Message::RelaySaved(
+            1,
+            Some("ws://first.onion".into()),
+            Ok(()),
+        ));
+        assert_eq!(home(&app).relays.input, "ws://next.onion");
+        let _ = app.update(Message::RelaySaved(
+            1,
+            Some("ws://next.onion".into()),
+            Ok(()),
+        ));
+        assert_eq!(home(&app).relays.input, "");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Design tokens (dark theme). One bold element: the active identity's hue frames the window;
 //! everything else stays quiet.
 
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, checkbox, container, text_input};
 use iced::{Background, Border, Color, Font, Theme, color, font};
 
 pub const GROUND: Color = color!(0x1c2026);
@@ -44,6 +44,8 @@ pub const S4: f32 = 24.0;
 pub const BAND: f32 = 4.0;
 pub const RAIL: f32 = 220.0;
 pub const COLUMN: f32 = 640.0;
+/// Wide content such as the relay table.
+pub const WIDE: f32 = 960.0;
 /// The conversation list beside a chat.
 pub const LIST: f32 = 280.0;
 pub const RADIUS: f32 = 6.0;
@@ -147,6 +149,29 @@ pub fn input(accent: Color) -> impl Fn(&Theme, text_input::Status) -> text_input
     }
 }
 
+/// Ticked boxes take the identity hue; unticked ones are an outline.
+pub fn check(accent: Color) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
+    move |_, status| {
+        let (checked, disabled) = match status {
+            checkbox::Status::Active { is_checked } | checkbox::Status::Hovered { is_checked } => {
+                (is_checked, false)
+            }
+            checkbox::Status::Disabled { is_checked } => (is_checked, true),
+        };
+        let edge = if disabled { LINE } else { accent };
+        checkbox::Style {
+            background: Background::Color(if checked { edge } else { RAISED }),
+            icon_color: GROUND,
+            border: Border {
+                color: if checked { edge } else { QUIET },
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            text_color: Some(if disabled { QUIET } else { TEXT }),
+        }
+    }
+}
+
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgb(
         a.r + (b.r - a.r) * t,
@@ -188,8 +213,8 @@ mod tests {
                 );
             }
         }
-        // Dark text on an identity-filled button.
-        for h in HUES {
+        // Dark text on an identity-filled button, and on the destructive one.
+        for h in HUES.into_iter().chain([FAILED]) {
             assert!(contrast(GROUND, h) >= 4.5, "{h:?}");
         }
     }
