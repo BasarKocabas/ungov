@@ -11,11 +11,12 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
     Column, Space, button, column, container, operation, row, rule, scrollable, text as label,
     text_input,
 };
-use iced::{Alignment, Color, Element, Length, Task, Theme};
+use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
 use ungov_ipc::{
     Client, ClientError, FeedPage, IdentityInfo, Network, NoParams, Page, PassParams, Passphrase,
@@ -51,6 +52,8 @@ struct App {
     status: Option<Status>,
     polling: bool,
     screen: Screen,
+    /// Goes up on every lock; an identity list asked for before the last lock is dropped.
+    epoch: u64,
 }
 
 enum Screen {
@@ -69,6 +72,38 @@ struct Home {
     identities: Vec<Ident>,
     active: usize,
     feed: Feed,
+    tab: Tab,
+    switcher_open: bool,
+}
+
+/// The rail's tabs (guide 12.2). Communities joins in phase 7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Messages,
+    Discover,
+    Relays,
+    Settings,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [
+        Tab::Home,
+        Tab::Messages,
+        Tab::Discover,
+        Tab::Relays,
+        Tab::Settings,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::Messages => "Messages",
+            Tab::Discover => "Discover",
+            Tab::Relays => "Relays",
+            Tab::Settings => "Settings",
+        }
+    }
 }
 
 /// Outside text is sanitised once, when it arrives.
@@ -101,9 +136,14 @@ enum Message {
     PassChanged(Typed),
     Unlock,
     Unlocked(Result<(), Fail>),
-    Identities(Result<Vec<IdentityInfo>, Fail>),
+    Identities(u64, Result<Vec<IdentityInfo>, Fail>),
     Select(usize),
     FeedLoaded(i64, Result<Page, Fail>),
+    Tab(Tab),
+    ToggleSwitcher,
+    CloseSwitcher,
+    Lock,
+    Locked(Result<(), Fail>),
 }
 
 /// Passphrase text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -174,6 +214,7 @@ impl App {
             status: None,
             polling: false,
             screen: Screen::Connecting,
+            epoch: 0,
         };
         let task = app.connect();
         (app, task)
@@ -222,6 +263,7 @@ impl App {
             }
             (VaultState::Locked, Screen::Unlock { .. }) => Task::none(),
             (VaultState::Locked, _) => {
+                self.epoch += 1;
                 self.screen = Screen::Unlock {
                     pass: Zeroizing::default(),
                     error: None,
@@ -238,10 +280,10 @@ impl App {
         let Some(conn) = &self.conn else {
             return Task::none();
         };
-        Task::perform(
-            call(conn, "identity.list", NoParams {}),
-            Message::Identities,
-        )
+        let epoch = self.epoch;
+        Task::perform(call(conn, "identity.list", NoParams {}), move |r| {
+            Message::Identities(epoch, r)
+        })
     }
 
     fn load_feed(&self, identity: i64) -> Task<Message> {
@@ -327,7 +369,8 @@ impl App {
                 }
                 operation::focus(PASS_ID)
             }
-            Message::Identities(Ok(list)) => {
+            Message::Identities(epoch, _) if epoch != self.epoch => Task::none(),
+            Message::Identities(_, Ok(list)) => {
                 let identities: Vec<Ident> = list
                     .into_iter()
                     .map(|i| Ident {
@@ -342,9 +385,13 @@ impl App {
                     })
                     .collect();
                 // A late or repeated list never switches away from the identity the user chose.
-                let chosen = match &self.screen {
-                    Screen::Home(h) => h.identities.get(h.active).map(|i| i.id),
-                    _ => None,
+                let (chosen, tab, switcher_open) = match &self.screen {
+                    Screen::Home(h) => (
+                        h.identities.get(h.active).map(|i| i.id),
+                        h.tab,
+                        h.switcher_open,
+                    ),
+                    _ => (None, Tab::Home, false),
                 };
                 let active = chosen
                     .and_then(|c| identities.iter().position(|i| i.id == c))
@@ -354,12 +401,14 @@ impl App {
                     identities,
                     active,
                     feed: Feed::Loading,
+                    tab,
+                    switcher_open,
                 });
                 id.map_or(Task::none(), |id| self.load_feed(id))
             }
-            Message::Identities(Err(Fail::Gone(e))) => self.lost(e),
-            Message::Identities(Err(Fail::Locked)) => self.follow_vault(VaultState::Locked),
-            Message::Identities(Err(e)) => self.lost(e.to_string()),
+            Message::Identities(_, Err(Fail::Gone(e))) => self.lost(e),
+            Message::Identities(_, Err(Fail::Locked)) => self.follow_vault(VaultState::Locked),
+            Message::Identities(_, Err(e)) => self.lost(e.to_string()),
             Message::Select(i) => {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
@@ -369,8 +418,39 @@ impl App {
                 };
                 home.active = i;
                 home.feed = Feed::Loading;
+                home.switcher_open = false;
                 self.load_feed(id)
             }
+            Message::Tab(tab) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.tab = tab;
+                    home.switcher_open = false;
+                }
+                Task::none()
+            }
+            Message::ToggleSwitcher => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.switcher_open = !home.switcher_open;
+                }
+                Task::none()
+            }
+            Message::CloseSwitcher => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.switcher_open = false;
+                }
+                Task::none()
+            }
+            Message::Lock => {
+                let (Screen::Home(_), Some(conn)) = (&self.screen, &self.conn) else {
+                    return Task::none();
+                };
+                Task::perform(call(conn, "vault.lock", NoParams {}), Message::Locked)
+            }
+            // Leaving Home drops its identities and notes.
+            Message::Locked(Ok(())) => self.follow_vault(VaultState::Locked),
+            Message::Locked(Err(Fail::Gone(e))) => self.lost(e),
+            // The next poll shows the true vault state.
+            Message::Locked(Err(_)) => Task::none(),
             Message::FeedLoaded(identity, r) => {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
@@ -395,12 +475,16 @@ impl App {
             Screen::Connecting => centred(column![label("Connecting to ungov-cored…").color(t::QUIET)]),
             Screen::NoDaemon(why) => centred(column![
                 label("ungov-cored isn't running").size(t::TITLE).font(t::SANS_BOLD),
-                label(format!(
+                label(
                     "The app talks only to the local daemon. Start it with ungov-cored, then retry. \
-                     Expected its socket at {}.",
-                    self.socket.display()
-                ))
+                     Expected its socket at:"
+                )
                 .line_height(t::LEADING),
+                // Its own line: a path wraps only when it must, never at a `/` inside the prose.
+                label(self.socket.display().to_string())
+                    .font(t::MONO)
+                    .size(t::META)
+                    .wrapping(iced::widget::text::Wrapping::Glyph),
                 label(text::line(why, REASON_CHARS)).size(t::META).color(t::QUIET),
                 button(label("Retry"))
                     .padding([t::S2, t::S3])
@@ -443,45 +527,33 @@ impl App {
 
     fn home<'a>(&'a self, home: &'a Home) -> Element<'a, Message> {
         let accent = t::hue(home.active);
-        let active = home.identities.get(home.active);
-
-        let mut rail = Column::new().spacing(t::S1).padding(t::S2);
-        for (i, ident) in home.identities.iter().enumerate() {
-            let is_active = i == home.active;
-            let entry = row![
-                identicon(&ident.npub, 28.0, is_active.then_some(t::hue(i))),
-                column![
-                    name(label(&ident.label).font(t::SANS_BOLD).size(t::BODY)),
-                    label(&ident.fingerprint)
-                        .font(t::MONO)
-                        .size(t::META)
-                        .color(t::QUIET),
-                ]
-                .spacing(2),
+        row![
+            container(Space::new())
+                .width(t::BAND)
+                .height(Length::Fill)
+                .style(t::fill(accent)),
+            container(rail(home))
+                .width(t::RAIL)
+                .height(Length::Fill)
+                .style(t::raised),
+            column![
+                self.top_bar(home),
+                rule::horizontal(1).style(line_rule),
+                body(home)
             ]
-            .spacing(t::S2)
-            .align_y(Alignment::Center);
-            rail = rail.push(
-                button(entry)
-                    .width(Length::Fill)
-                    .padding(t::S2)
-                    .style(t::rail_item(is_active, t::hue(i)))
-                    .on_press(Message::Select(i)),
-            );
-        }
-        if home.identities.is_empty() {
-            rail = rail.push(
-                label("No identities. Create one with ungov-cli identity create.")
-                    .size(t::META)
-                    .color(t::QUIET),
-            );
-        }
+            .width(Length::Fill),
+        ]
+        .into()
+    }
 
-        let who = active.map_or_else(
+    /// Shown on every tab: the identity the app acts as is never out of sight.
+    fn top_bar<'a>(&'a self, home: &'a Home) -> Element<'a, Message> {
+        let accent = t::hue(home.active);
+        let who = home.identities.get(home.active).map_or_else(
             || row![],
             |a| {
                 row![
-                    label("Reading as").color(t::QUIET),
+                    label("Acting as").color(t::QUIET),
                     identicon(&a.npub, 18.0, Some(accent)),
                     name(label(&a.label).font(t::SANS_BOLD).color(accent)),
                     label(&a.fingerprint)
@@ -493,51 +565,23 @@ impl App {
                 .align_y(Alignment::Center)
             },
         );
-        let top = row![
-            label("Home").size(t::TITLE).font(t::SANS_BOLD),
+        row![
+            label(home.tab.title()).size(t::TITLE).font(t::SANS_BOLD),
             Space::new().width(t::S4),
             who,
             Space::new().width(Length::Fill),
             self.network(),
         ]
         .align_y(Alignment::Center)
-        .padding([t::S3, t::S4]);
-
-        let body: Element<'_, Message> = match &home.feed {
-            Feed::Loading => label("Loading the feed…").color(t::QUIET).into(),
-            Feed::Failed(e) => label(e.clone()).color(t::FAILED).into(),
-            Feed::Loaded(notes) if notes.is_empty() => label(
-                "Nothing here yet. Notes from the people this identity follows appear here; \
-                 follow someone with ungov-cli follow add.",
-            )
-            .color(t::QUIET)
-            .line_height(t::LEADING)
-            .into(),
-            // shortcut: renders one page of FEED_LIMIT notes; paging and a windowed list come with
-            // the 100,000-note measurement.
-            Feed::Loaded(notes) => Column::with_children(notes.iter().map(note))
-                .spacing(t::S4)
-                .into(),
-        };
-        let feed = scrollable(
-            container(container(body).max_width(t::COLUMN))
-                .padding([t::S3, t::S4])
-                .width(Length::Fill),
-        )
-        .height(Length::Fill);
-
-        row![
-            container(Space::new())
-                .width(t::BAND)
-                .height(Length::Fill)
-                .style(t::fill(accent)),
-            container(scrollable(rail))
-                .width(t::RAIL)
-                .height(Length::Fill)
-                .style(t::raised),
-            column![top, rule::horizontal(1).style(line_rule), feed].width(Length::Fill),
-        ]
+        .padding([t::S3, t::S4])
         .into()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        match self.screen {
+            Screen::Home(_) => keyboard::listen().filter_map(shortcut),
+            _ => Subscription::none(),
+        }
     }
 
     fn network(&self) -> Element<'_, Message> {
@@ -551,6 +595,172 @@ impl App {
             ),
         };
         label(words).size(t::META).color(color).into()
+    }
+}
+
+/// Identity switcher on top, then the tabs (or, while the switcher is open, the identity list),
+/// then Lock at the bottom.
+fn rail(home: &Home) -> Element<'_, Message> {
+    let accent = t::hue(home.active);
+    let mut top = Column::new().spacing(t::S1);
+    if let Some(a) = home.identities.get(home.active) {
+        top = top.push(
+            button(
+                row![
+                    ident_entry(a, Some(accent)),
+                    Space::new().width(Length::Fill),
+                    label(if home.switcher_open { "▴" } else { "▾" }).color(t::QUIET),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(t::S2)
+            .style(t::rail_item(true, accent))
+            .on_press(Message::ToggleSwitcher),
+        );
+    } else {
+        top = top.push(
+            label("No identities. Create one with ungov-cli identity create.")
+                .size(t::META)
+                .color(t::QUIET),
+        );
+    }
+    top = top.push(rule::horizontal(1).style(line_rule));
+
+    if home.switcher_open {
+        for (i, ident) in home.identities.iter().enumerate() {
+            let is_active = i == home.active;
+            top = top.push(
+                button(ident_entry(ident, is_active.then_some(t::hue(i))))
+                    .width(Length::Fill)
+                    .padding(t::S2)
+                    .style(t::rail_item(is_active, t::hue(i)))
+                    .on_press(Message::Select(i)),
+            );
+        }
+    } else {
+        for (n, tab) in Tab::ALL.into_iter().enumerate() {
+            let on = tab == home.tab;
+            top = top.push(
+                button(
+                    row![
+                        label(tab.title()),
+                        Space::new().width(Length::Fill),
+                        label(format!("Ctrl+{}", n + 1))
+                            .size(t::META)
+                            .color(t::QUIET),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([t::S2, t::S3])
+                .style(t::rail_item(on, accent))
+                .on_press(Message::Tab(tab)),
+            );
+        }
+    }
+
+    let lock = button(
+        row![
+            label("Lock"),
+            Space::new().width(Length::Fill),
+            label("Ctrl+L").size(t::META).color(t::QUIET),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([t::S2, t::S3])
+    .style(t::rail_item(false, accent))
+    .on_press(Message::Lock);
+
+    column![scrollable(top).height(Length::Fill), lock]
+        .spacing(t::S1)
+        .padding(t::S2)
+        .into()
+}
+
+/// Identicon, name and fingerprint; `ring` marks the user's active identity.
+fn ident_entry(ident: &Ident, ring: Option<Color>) -> Element<'_, Message> {
+    row![
+        identicon(&ident.npub, 28.0, ring),
+        column![
+            name(label(&ident.label).font(t::SANS_BOLD).size(t::BODY)),
+            label(&ident.fingerprint)
+                .font(t::MONO)
+                .size(t::META)
+                .color(t::QUIET),
+        ]
+        .spacing(2),
+    ]
+    .spacing(t::S2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn body(home: &Home) -> Element<'_, Message> {
+    let content: Element<'_, Message> = match (home.tab, &home.feed) {
+        (Tab::Home, Feed::Loading) => label("Loading the feed…").color(t::QUIET).into(),
+        (Tab::Home, Feed::Failed(e)) => label(e.clone()).color(t::FAILED).into(),
+        (Tab::Home, Feed::Loaded(notes)) if notes.is_empty() => hint(
+            "Nothing here yet. Notes from the people this identity follows appear here; \
+             follow someone with ungov-cli follow add.",
+        ),
+        // shortcut: renders one page of FEED_LIMIT notes; paging and a windowed list come with
+        // the 100,000-note measurement.
+        (Tab::Home, Feed::Loaded(notes)) => Column::with_children(notes.iter().map(note))
+            .spacing(t::S4)
+            .into(),
+        (Tab::Messages, _) => hint(
+            "Direct messages to and from this identity will be listed here. \
+             Until then, use ungov-cli dm show and ungov-cli dm send.",
+        ),
+        (Tab::Discover, _) => hint(
+            "Browse the recent notes on one relay, from people you don't follow yet. \
+             Until then, use ungov-cli feed --relay.",
+        ),
+        (Tab::Relays, _) => hint(
+            "The read, write and inbox relays of this identity, and how each one is doing. \
+             Until then, use ungov-cli relay list.",
+        ),
+        (Tab::Settings, _) => hint(
+            "Privacy preset, bridges, retention and wiping all data. \
+             Until then, use the daemon's config file.",
+        ),
+    };
+    scrollable(
+        container(container(content).max_width(t::COLUMN))
+            .padding([t::S3, t::S4])
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+fn hint(words: &str) -> Element<'_, Message> {
+    label(words).color(t::QUIET).line_height(t::LEADING).into()
+}
+
+/// Shortcuts on Home. iced 0.14 buttons take no keyboard focus, so these are the keyboard path.
+fn shortcut(event: keyboard::Event) -> Option<Message> {
+    let keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        repeat: false,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key.as_ref() {
+        Key::Named(Named::Escape) => Some(Message::CloseSwitcher),
+        Key::Character(c) if modifiers.command() => match c {
+            "l" | "L" => Some(Message::Lock),
+            _ => {
+                let n: usize = c.parse().ok()?;
+                Tab::ALL.get(n.checked_sub(1)?).map(|&t| Message::Tab(t))
+            }
+        },
+        _ => None,
     }
 }
 
@@ -603,6 +813,9 @@ fn note(n: &NoteView) -> Element<'_, Message> {
                 .size(t::BODY)
                 .line_height(t::LEADING)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                // Full column width: a right-to-left paragraph aligns to the column's right
+                // edge, not to the right of its own widest line (which looked like an indent).
+                .width(Length::Fill)
         ),
     ]
     .spacing(t::S1)
@@ -698,6 +911,7 @@ fn main() -> ExitCode {
     let app = iced::application(move || App::new(socket.clone()), App::update, App::view)
         .title("ungov")
         .theme(|_: &App| t::theme())
+        .subscription(App::subscription)
         .default_font(t::SANS)
         .window_size((1100.0, 720.0));
     match app.run() {
@@ -706,5 +920,103 @@ fn main() -> ExitCode {
             eprintln!("ungov-app: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: i64) -> IdentityInfo {
+        IdentityInfo {
+            id,
+            label: Some(format!("i{id}")),
+            npub: format!("npub1{id}"),
+            fingerprint: "abcd ef01".into(),
+        }
+    }
+
+    fn app_on_home() -> App {
+        let mut app = App {
+            socket: PathBuf::new(),
+            conn: None,
+            status: None,
+            polling: false,
+            screen: Screen::Connecting,
+            epoch: 0,
+        };
+        let _ = app.update(Message::Identities(0, Ok(vec![info(1), info(2)])));
+        app
+    }
+
+    fn home(app: &App) -> &Home {
+        match &app.screen {
+            Screen::Home(h) => h,
+            _ => panic!("not on Home"),
+        }
+    }
+
+    #[test]
+    fn tabs_switcher_and_late_lists_keep_the_users_choices() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Relays));
+        let _ = app.update(Message::ToggleSwitcher);
+        assert!(home(&app).switcher_open);
+        let _ = app.update(Message::Select(1));
+        let h = home(&app);
+        assert_eq!((h.active, h.tab, h.switcher_open), (1, Tab::Relays, false));
+        assert!(matches!(h.feed, Feed::Loading));
+
+        // A late identity list, in another order, keeps the tab and the chosen identity.
+        let _ = app.update(Message::Identities(0, Ok(vec![info(2), info(1), info(3)])));
+        let h = home(&app);
+        assert_eq!((h.identities[h.active].id, h.tab), (2, Tab::Relays));
+    }
+
+    #[test]
+    fn locking_leaves_home() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Locked(Ok(())));
+        assert!(matches!(app.screen, Screen::Unlock { .. }));
+        // An identity list asked for before the lock does not bring Home back.
+        let _ = app.update(Message::Identities(0, Ok(vec![info(1)])));
+        assert!(matches!(app.screen, Screen::Unlock { .. }));
+    }
+
+    #[test]
+    fn shortcuts() {
+        let event = |key: Key, modifiers, repeat| keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        };
+        let press = |key, modifiers| event(key, modifiers, false);
+        let ctrl = keyboard::Modifiers::CTRL;
+        let ch = |c: &str| Key::Character(c.into());
+        assert!(matches!(
+            shortcut(press(ch("3"), ctrl)),
+            Some(Message::Tab(Tab::Discover))
+        ));
+        assert!(matches!(
+            shortcut(press(ch("l"), ctrl)),
+            Some(Message::Lock)
+        ));
+        assert!(shortcut(event(ch("l"), ctrl, true)).is_none());
+        assert!(shortcut(press(ch("6"), ctrl)).is_none());
+        assert!(shortcut(press(ch("0"), ctrl)).is_none());
+        assert!(shortcut(press(ch("1"), keyboard::Modifiers::empty())).is_none());
+        assert!(matches!(
+            shortcut(press(
+                Key::Named(Named::Escape),
+                keyboard::Modifiers::empty()
+            )),
+            Some(Message::CloseSwitcher)
+        ));
     }
 }
