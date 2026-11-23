@@ -155,6 +155,8 @@ enum Dm {
     Send { identity: i64, peer: String },
     /// The newest messages of one conversation.
     Show { identity: i64, peer: String },
+    /// The identity's conversations, newest first.
+    List { identity: i64 },
 }
 
 #[derive(Subcommand)]
@@ -409,6 +411,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
             )?
         }
         Cmd::Dm(Dm::Show { identity, peer }) => c.call("dm.list", &DmRef { identity, peer })?,
+        Cmd::Dm(Dm::List { identity }) => c.call("dm.conversations", &IdentityRef { identity })?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {
             identity,

@@ -254,6 +254,14 @@ async fn session_never_returns_a_secret_key() {
         (&empty["messages"], &empty["more"]),
         (&json!([]), &json!(false))
     );
+    assert_eq!(
+        go("dm.conversations", json!({"identity": n})).await,
+        Ok(json!({"conversations": [], "more": false}))
+    );
+    assert_eq!(
+        go("dm.conversations", json!({"identity": 999})).await,
+        Err(code::INVALID)
+    );
 
     assert_eq!(
         go("identity.export", json!({"id": n, "passphrase": "nope"})).await,

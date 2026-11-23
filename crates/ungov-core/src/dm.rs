@@ -409,7 +409,21 @@ pub(crate) fn finish(
             store.outbox_add(m.identity, Class::Oneshot.as_str(), relay.id, wrap, at)?;
         }
     }
+    store.dm_sent_add(m.identity, &m.rumor_id, &m.to_peer.0.id)?;
     Ok(m.rumor_id)
+}
+
+/// Most conversations listed at once.
+pub const MAX_CONVERSATIONS: u32 = 200;
+
+/// Peers with messages, newest conversation first; `more`: some were left out.
+// shortcut: no cursor past MAX_CONVERSATIONS; add one if anyone has that many.
+pub fn conversations(store: &Store, identity: i64) -> Result<(Vec<(PublicKey, u64)>, bool), Error> {
+    store.identity_pubkey(identity)?;
+    let mut list = store.dm_conversations(identity, MAX_CONVERSATIONS + 1)?;
+    let more = list.len() > MAX_CONVERSATIONS as usize;
+    list.truncate(MAX_CONVERSATIONS as usize);
+    Ok((list, more))
 }
 
 /// The newest messages of one conversation, oldest first, within the response budget; each
@@ -433,6 +447,9 @@ pub fn conversation(
             return Ok((out, true));
         }
         used += m.content.len();
+        if m.state == "sent" {
+            m.delivery = store.dm_delivery(identity, &m.rumor_id)?;
+        }
         out.push(m);
     }
     out.reverse();
@@ -969,6 +986,100 @@ mod tests {
             "our inbox gets our copy"
         );
         assert!(queued(onion(2)).is_empty(), "not an inbox");
+    }
+
+    /// "Queued / sent to n relays" (rule 12.3) counts only the peer's copy.
+    #[test]
+    fn delivery_follows_the_peers_wrap() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, me) = vault(&a);
+        s.relay_add(me, &onion(1), true, true, true).unwrap();
+        deliver(&mut s, &inbox_list(&b, &[onion(3), onion(4)])).unwrap();
+        let pending = prepare(&s, me, &b.public_key(), "hi B", 0, NOW).unwrap();
+        let id = finish(
+            &mut s,
+            pending.mine().unwrap(),
+            Preset::Fast,
+            NOW * 1000,
+            &mut rng(),
+        )
+        .unwrap();
+        use crate::store::Delivery;
+        let d = |s: &Store| s.dm_delivery(me, &id).unwrap().unwrap();
+        assert_eq!(
+            d(&s),
+            Delivery {
+                queued: 2,
+                sent: 0,
+                failed: 0
+            }
+        );
+
+        let at = |s: &mut Store, n| s.relay_row(&onion(n)).unwrap().id;
+        let relay = at(&mut s, 3);
+        let row = s.outbox_pending(me, "oneshot", relay).unwrap()[0].id;
+        s.outbox_update(row, "sent", None, None, None).unwrap();
+        let relay = at(&mut s, 4);
+        let row = s.outbox_pending(me, "oneshot", relay).unwrap()[0].id;
+        s.outbox_update(row, "failed", None, None, Some("blocked: x"))
+            .unwrap();
+        assert_eq!(
+            d(&s),
+            Delivery {
+                queued: 0,
+                sent: 1,
+                failed: 1
+            }
+        );
+
+        // Our own copy, delivered to our inbox, does not count.
+        let relay = at(&mut s, 1);
+        let row = s.outbox_pending(me, "oneshot", relay).unwrap()[0].id;
+        s.outbox_update(row, "sent", None, None, None).unwrap();
+        assert_eq!(
+            d(&s),
+            Delivery {
+                queued: 0,
+                sent: 1,
+                failed: 1
+            }
+        );
+
+        let (msgs, _) = conversation(&s, me, &b.public_key()).unwrap();
+        assert_eq!(msgs[0].delivery, Some(d(&s)));
+        // Received messages and unknown IDs have none.
+        assert_eq!(
+            s.dm_delivery(me, &EventId::from_byte_array([0; 32]))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn conversations_are_per_identity_newest_first() {
+        let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let (_d, mut s, me) = vault(&a);
+        let other = s.identity_create(None, NOW).unwrap();
+        let send = |s: &mut Store, from: &Keys, to: &PublicKey, at: u64| {
+            let r = EventBuilder::new(Kind::PrivateDirectMessage, "hi")
+                .tag(Tag::public_key(*to))
+                .custom_created_at(Timestamp::from_secs(at))
+                .finalize_unsigned(from.public_key());
+            deliver(s, &wrap0(from, &r, to)).unwrap();
+        };
+        send(&mut s, &b, &a.public_key(), NOW - 50);
+        send(&mut s, &c, &a.public_key(), NOW - 10);
+        send(&mut s, &b, &a.public_key(), NOW - 40);
+        send(&mut s, &c, &other.pubkey, NOW);
+        let (list, more) = conversations(&s, me).unwrap();
+        assert!(!more);
+        assert_eq!(
+            list,
+            [(c.public_key(), NOW - 10), (b.public_key(), NOW - 40)]
+        );
+        let (list, _) = conversations(&s, other.id).unwrap();
+        assert_eq!(list, [(c.public_key(), NOW)], "the other identity's only");
+        assert!(matches!(conversations(&s, 999), Err(Error::NoSuchIdentity)));
     }
 
     #[test]

@@ -25,11 +25,11 @@ use ungov_core::sync::outbox::Pending;
 use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error};
 use ungov_ipc::{
-    Author, ChangePassphrase, Contact, Conversation, DmInfo, DmRef, DmSend, EventRef, FeedPage,
-    Followed, IdentityCreate, IdentityExport, IdentityImport, IdentityInfo, IdentityRef, KeyRef,
-    MAX_LINE, Network, Note, NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published,
-    ReactionSet, RelayAdd, RelayInfo, RelayRef, Request, RpcError, Shared, Status, ThreadView,
-    VaultState, code,
+    Author, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations, Delivery,
+    DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityExport,
+    IdentityImport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note, NotePublish, Page,
+    PassParams, ProfileInfo, ProfileSet, Published, ReactionSet, RelayAdd, RelayInfo, RelayRef,
+    Request, RpcError, Shared, Status, ThreadView, VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -459,8 +459,30 @@ impl Daemon {
                             created_at: m.created_at,
                             text: m.content,
                             truncated: m.truncated,
+                            delivery: m.delivery.map(|d| Delivery {
+                                queued: d.queued,
+                                sent: d.sent,
+                                failed: d.failed,
+                            }),
                         })
                         .collect(),
+                    more,
+                })
+            }
+            "dm.conversations" => {
+                let p: IdentityRef = params(p)?;
+                let (list, more) = s.core.dm_conversations(p.identity).map_err(rpc)?;
+                let conversations = list
+                    .into_iter()
+                    .map(|(peer, last_at)| {
+                        Ok(ConversationInfo {
+                            peer: author(&s.core.profile(&peer).map_err(rpc)?.author),
+                            last_at,
+                        })
+                    })
+                    .collect::<Result<_, RpcError>>()?;
+                json(Conversations {
+                    conversations,
                     more,
                 })
             }

@@ -97,6 +97,11 @@ CREATE TABLE IF NOT EXISTS dm_message (
   content TEXT NOT NULL, state TEXT NOT NULL, UNIQUE (identity_id, rumor_id)
 );
 CREATE INDEX IF NOT EXISTS dm_peer ON dm_message (identity_id, peer, created_at);
+-- Our sent messages: the wrap addressed to the peer, whose outbox rows give the delivery state.
+CREATE TABLE IF NOT EXISTS dm_sent (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  rumor_id BLOB NOT NULL, wrap_id BLOB NOT NULL, PRIMARY KEY (identity_id, rumor_id)
+);
 -- Gift wraps already seen: IDs only, for deduplication and inbox sync (guide 10.4).
 CREATE TABLE IF NOT EXISTS dm_wrap (
   id BLOB PRIMARY KEY,
@@ -297,6 +302,17 @@ pub struct DmMessage {
     pub state: String,
     /// `content` was cut (views only; see `dm::conversation`).
     pub truncated: bool,
+    /// Our sent messages only (views only; see `dm::conversation`).
+    pub delivery: Option<Delivery>,
+}
+
+/// The peer's copy of a sent message, counted over the peer's inbox relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Delivery {
+    pub queued: u32,
+    pub sent: u32,
+    /// Refused, given up on, or cancelled.
+    pub failed: u32,
 }
 
 impl std::fmt::Debug for DmMessage {
@@ -613,7 +629,78 @@ impl Store {
                 content,
                 state,
                 truncated: false,
+                delivery: None,
             })
+        })
+        .collect()
+    }
+
+    /// Links a sent message to the wrap addressed to the peer.
+    pub fn dm_sent_add(
+        &mut self,
+        identity: i64,
+        rumor: &EventId,
+        wrap: &EventId,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dm_sent (identity_id, rumor_id, wrap_id) VALUES (?, ?, ?)",
+            params![
+                identity,
+                rumor.as_bytes().as_slice(),
+                wrap.as_bytes().as_slice()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delivery of a sent message's peer wrap; `None` if it was sent before `dm_sent` existed.
+    pub fn dm_delivery(&self, identity: i64, rumor: &EventId) -> Result<Option<Delivery>, Error> {
+        let wrap: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached("SELECT wrap_id FROM dm_sent WHERE identity_id = ? AND rumor_id = ?")?
+            .query_row(params![identity, rumor.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?;
+        let Some(wrap) = wrap else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT state, count(*) FROM outbox WHERE identity_id = ? AND event_id = ?
+             GROUP BY state",
+        )?;
+        let mut d = Delivery::default();
+        for row in stmt.query_map(params![identity, wrap], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (state, n) = row?;
+            let n = u32::try_from(n).unwrap_or(u32::MAX);
+            match state.as_str() {
+                "pending" => d.queued += n,
+                "sent" => d.sent += n,
+                _ => d.failed += n,
+            }
+        }
+        Ok(Some(d))
+    }
+
+    /// Peers this identity has messages with, newest conversation first, at most `limit`.
+    pub fn dm_conversations(
+        &self,
+        identity: i64,
+        limit: u32,
+    ) -> Result<Vec<(PublicKey, u64)>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT peer, max(created_at) AS last FROM dm_message WHERE identity_id = ?
+             GROUP BY peer ORDER BY last DESC, peer LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![identity, limit], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.map(|row| {
+            let (peer, last) = row?;
+            Ok((
+                PublicKey::from_slice(&peer).map_err(|_| Error::BadDatabase)?,
+                last as u64,
+            ))
         })
         .collect()
     }

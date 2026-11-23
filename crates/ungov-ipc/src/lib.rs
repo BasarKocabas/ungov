@@ -422,6 +422,33 @@ pub struct DmInfo {
     pub text: String,
     /// `text` was cut (over 16 KiB).
     pub truncated: bool,
+    /// Our sent messages: the peer's copy over the peer's inbox relays. `None` for received
+    /// messages, and for sent ones from before delivery was tracked.
+    pub delivery: Option<Delivery>,
+}
+
+/// "Queued / sent to n relays" for a sent message (guide 12.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivery {
+    pub queued: u32,
+    pub sent: u32,
+    /// Refused, given up on, or cancelled.
+    pub failed: u32,
+}
+
+/// `dm.conversations`: peers with messages, newest conversation first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversations {
+    pub conversations: Vec<ConversationInfo>,
+    /// More conversations exist than were listed.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationInfo {
+    pub peer: Author,
+    /// `created_at` of the newest message.
+    pub last_at: u64,
 }
 
 impl std::fmt::Debug for DmInfo {
@@ -552,6 +579,7 @@ mod tests {
             created_at: 1,
             text: "secret words".into(),
             truncated: false,
+            delivery: None,
         };
         assert!(!format!("{send:?}{info:?}").contains("secret"));
     }
@@ -644,6 +672,18 @@ mod tests {
             }),
             json!(Published {
                 id: Some("i".into())
+            }),
+            json!(Conversations {
+                conversations: vec![ConversationInfo {
+                    peer: author(),
+                    last_at: 1
+                }],
+                more: false
+            }),
+            json!(Delivery {
+                queued: 1,
+                sent: 2,
+                failed: 0
             }),
         ];
         fn keys(v: &Value, out: &mut Vec<String>) {

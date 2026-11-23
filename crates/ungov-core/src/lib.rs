@@ -560,6 +560,11 @@ impl Core {
         dm::conversation(&*self.store()?, identity, peer)
     }
 
+    /// Peers with messages, see [`dm::conversations`].
+    pub fn dm_conversations(&self, identity: i64) -> Result<(Vec<(PublicKey, u64)>, bool), Error> {
+        dm::conversations(&*self.store()?, identity)
+    }
+
     /// `nprofile` with the identity's write relays as hints (guide 11.1 "Sharing").
     pub fn share(&self, identity: i64) -> Result<String, Error> {
         social::share(&*self.store()?, identity)
