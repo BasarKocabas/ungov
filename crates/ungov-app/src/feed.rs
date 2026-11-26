@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{
-    Column, Space, button, column, container, row, rule, scrollable, text as label, text_editor,
-    text_input,
+    Column, Space, button, column, container, operation, row, rule, scrollable, sensor,
+    text as label, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use ungov_ipc::{
@@ -27,6 +27,12 @@ pub const MAX_NOTE: usize = 16 * 1024;
 /// An nprofile with a handful of onion relay hints fits easily.
 pub const FIND_CHARS: usize = 1000;
 const FEED_LIMIT: u32 = 50;
+/// Home holds at most this many notes (six pages): past it, "Show older notes" moves the
+/// window on instead of growing the list (guide 12.1, a bounded list).
+pub const WINDOW: usize = 300;
+/// Older notes start loading this far before the end of the list comes into view.
+const AHEAD: f32 = 800.0;
+pub const SCROLL_ID: &str = "feed-scroll";
 /// Deeper replies are drawn at this depth.
 const MAX_DEPTH: usize = 6;
 
@@ -56,6 +62,33 @@ pub struct Feed {
     pub next: Option<String>,
     pub reading: bool,
     pub older: bool,
+    /// Home shows an older window, not the newest notes: refreshes leave it alone.
+    pub older_window: bool,
+    /// Unique to this feed: a page asked for by a feed since reset is dropped.
+    pub epoch: FeedEpoch,
+}
+
+/// Every feed gets its own number, so a reply for an earlier one (an identity switched away
+/// and back) never lands in this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedEpoch(pub u64);
+
+impl Default for FeedEpoch {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        FeedEpoch(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// What a Home page answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    /// What is shown, read again from the top (`data.changed`, the tick, a post).
+    Refresh,
+    /// The next page, appended.
+    More,
+    /// A new window, replacing the list; `true`: back to the newest notes.
+    Window(bool),
 }
 
 #[derive(Default)]
@@ -151,7 +184,7 @@ impl std::fmt::Debug for EditAction {
 
 #[derive(Debug, Clone)]
 pub enum FeedMsg {
-    Loaded(i64, Result<Page, Fail>),
+    Loaded(i64, FeedEpoch, Load, Result<Page, Fail>),
     Edit(Target, EditAction),
     Post(Target),
     Posted(i64, Target, Result<Published, Fail>),
@@ -177,6 +210,9 @@ pub enum FeedMsg {
     Refresh,
     /// The next page: of the relay in Discover, or of the open profile's notes.
     Older,
+    /// Home: the window after this one (past `WINDOW` notes), or back to the newest.
+    NextWindow,
+    Newest,
     /// identity, relay, whether it is a next page.
     RelayLoaded(i64, String, bool, Result<Page, Fail>),
     /// identity, profile contact, whether it is a next page.
@@ -318,6 +354,26 @@ pub fn edit(c: &mut Compose, a: text_editor::Action) {
     c.content.perform(a);
 }
 
+/// One page of Home from `cursor`.
+fn home_page(
+    conn: &crate::Conn,
+    identity: i64,
+    epoch: FeedEpoch,
+    cursor: Option<String>,
+    limit: u32,
+    load: Load,
+) -> Task<Message> {
+    let params = FeedPage {
+        identity,
+        url: None,
+        cursor,
+        limit: Some(limit),
+    };
+    Task::perform(call(conn, "feed.page", params), move |r| {
+        msg(Pane::Home, FeedMsg::Loaded(identity, epoch, load, r))
+    })
+}
+
 fn active(home: &Home) -> Option<(i64, &Ident)> {
     home.identities.get(home.active).map(|i| (i.id, i))
 }
@@ -330,19 +386,21 @@ impl App {
         let Some((id, _)) = active(home) else {
             return Task::none();
         };
-        if home.feed.loading {
+        let f = &mut home.feed;
+        // An older window is not refreshed: it must not jump under the reader. One Home
+        // request at a time, so replies never cross.
+        if f.loading || f.older || f.older_window {
             return Task::none();
         }
-        home.feed.loading = true;
-        let params = FeedPage {
-            identity: id,
-            url: None,
-            cursor: None,
-            limit: Some(FEED_LIMIT),
+        f.loading = true;
+        // Everything shown, from the top: new notes, late ones sync filled in between, and
+        // gone ones all come right, and the list stays within the window.
+        let shown = match &f.notes {
+            Notes::Loaded(l) => l.len(),
+            _ => 0,
         };
-        Task::perform(call(conn, "feed.page", params), move |r| {
-            msg(Pane::Home, FeedMsg::Loaded(id, r))
-        })
+        let limit = shown.clamp(FEED_LIMIT as usize, WINDOW) as u32;
+        home_page(conn, id, f.epoch, None, limit, Load::Refresh)
     }
 
     fn load_thread(&mut self, pane: Pane, id: String) -> Task<Message> {
@@ -439,7 +497,7 @@ impl App {
         // Replies for an identity that is no longer active are dropped.
         let for_active = |app: &mut App, identity: i64| app.home_for(identity).is_some();
         match m {
-            FeedMsg::Loaded(identity, r) => {
+            FeedMsg::Loaded(identity, epoch, load, r) => {
                 if !for_active(self, identity) {
                     return Task::none();
                 }
@@ -447,15 +505,54 @@ impl App {
                     return Task::none();
                 };
                 let me = identity_npub(home);
-                home.pane_mut(pane).loading = false;
-                home.pane_mut(pane).notes = match r {
-                    Ok(page) => {
-                        Notes::Loaded(page.notes.into_iter().map(|n| note_view(n, &me)).collect())
+                let f = &mut home.feed;
+                if epoch != f.epoch {
+                    return Task::none();
+                }
+                if load == Load::Refresh {
+                    f.loading = false;
+                    // A window moved meanwhile: this first page is not what is shown.
+                    if f.older_window {
+                        return Task::none();
                     }
+                } else {
+                    f.older = false;
+                }
+                let page = match r {
+                    Ok(page) => page,
                     Err(Fail::Gone(e)) => return self.lost(e),
                     Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
-                    Err(e) => Notes::Failed(e.to_string()),
+                    Err(e) if matches!(f.notes, Notes::Loaded(_)) => {
+                        f.error = Some(e.to_string());
+                        return Task::none();
+                    }
+                    Err(e) => {
+                        f.notes = Notes::Failed(e.to_string());
+                        return Task::none();
+                    }
                 };
+                f.error = None;
+                let notes: Vec<NoteView> =
+                    page.notes.into_iter().map(|n| note_view(n, &me)).collect();
+                match load {
+                    Load::Refresh => {
+                        f.notes = Notes::Loaded(notes);
+                        f.next = page.next;
+                    }
+                    Load::More => {
+                        // Only onto the list it continues.
+                        if let Notes::Loaded(list) = &mut f.notes {
+                            append(list, notes.into_iter());
+                            f.next = page.next;
+                        }
+                    }
+                    Load::Window(newest) => {
+                        f.notes = Notes::Loaded(notes);
+                        f.next = page.next;
+                        f.older_window = !newest;
+                        return operation::snap_to(SCROLL_ID, scrollable::RelativeOffset::START);
+                    }
+                }
                 Task::none()
             }
             FeedMsg::Edit(target, EditAction(a)) => {
@@ -871,7 +968,22 @@ impl App {
                         )
                     });
                 }
-                // Home's list is refreshed on every `data.changed`; its paging comes later.
+                if pane == Pane::Home {
+                    let full = matches!(&f.notes, Notes::Loaded(l) if l.len() >= WINDOW);
+                    let busy = f.older || f.loading;
+                    let Some(cursor) = f.next.clone().filter(|_| !busy && !full) else {
+                        return Task::none();
+                    };
+                    f.older = true;
+                    return home_page(
+                        conn,
+                        identity,
+                        f.epoch,
+                        Some(cursor),
+                        FEED_LIMIT,
+                        Load::More,
+                    );
+                }
                 if pane != Pane::Discover || f.older {
                     return Task::none();
                 }
@@ -889,6 +1001,34 @@ impl App {
                 Task::perform(call(conn, "feed.relay", params), move |r| {
                     msg(pane, FeedMsg::RelayLoaded(identity, url.clone(), true, r))
                 })
+            }
+            FeedMsg::NextWindow | FeedMsg::Newest => {
+                let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+                    return Task::none();
+                };
+                let Some((identity, _)) = active(home) else {
+                    return Task::none();
+                };
+                let f = &mut home.feed;
+                if pane != Pane::Home || f.older || f.loading {
+                    return Task::none();
+                }
+                let (cursor, newest) = match m {
+                    FeedMsg::NextWindow => match f.next.clone() {
+                        Some(c) => (Some(c), false),
+                        None => return Task::none(),
+                    },
+                    _ => (None, true),
+                };
+                f.older = true;
+                home_page(
+                    conn,
+                    identity,
+                    f.epoch,
+                    cursor,
+                    FEED_LIMIT,
+                    Load::Window(newest),
+                )
             }
             FeedMsg::RelayLoaded(identity, url, more, r) => {
                 if !for_active(self, identity) {
@@ -1046,6 +1186,7 @@ pub fn view<'a>(home: &'a Home, pane: Pane, accent: Color) -> Element<'a, Messag
             .padding([t::S3, t::S4])
             .width(Length::Fill),
     )
+    .id(SCROLL_ID)
     .height(Length::Fill)
     .into()
 }
@@ -1147,13 +1288,57 @@ fn feed_view<'a>(f: &'a Feed, me: &'a Ident, accent: Color) -> Element<'a, Messa
         .color(t::QUIET)
         .line_height(t::LEADING)
         .into(),
-        // shortcut: renders one page of FEED_LIMIT notes; paging and a windowed list come with
-        // the 100,000-note measurement.
         Notes::Loaded(notes) => Column::with_children(notes.iter().map(|n| note(f, n, 0, accent)))
             .spacing(t::S4)
             .into(),
     };
-    col.push(body).into()
+    if f.older_window {
+        col = col.push(
+            row![
+                label("Showing older notes.").size(t::META).color(t::QUIET),
+                button(label("Back to newest").size(t::META))
+                    .padding([t::S1, t::S3])
+                    .style(t::rail_item(false, accent))
+                    .on_press_maybe((!f.older).then_some(msg(pane, FeedMsg::Newest))),
+            ]
+            .spacing(t::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    col.push(body).push(home_footer(f, accent)).into()
+}
+
+/// The end of Home's list: older notes load by themselves as it comes near (the button is
+/// there too); past `WINDOW` notes, "Show older notes" moves the window on.
+fn home_footer<'a>(f: &Feed, accent: Color) -> Element<'a, Message> {
+    let Notes::Loaded(list) = &f.notes else {
+        return Space::new().into();
+    };
+    if f.next.is_none() {
+        return Space::new().into();
+    }
+    let pane = f.pane;
+    if list.len() >= WINDOW {
+        return button(
+            label(if f.older {
+                "Loading…"
+            } else {
+                "Show older notes"
+            })
+            .size(t::META),
+        )
+        .padding([t::S1, t::S3])
+        .style(t::rail_item(false, accent))
+        .on_press_maybe((!f.older).then_some(msg(pane, FeedMsg::NextWindow)))
+        .into();
+    }
+    // Keyed by the length and cursor: after each page it fires again while the end stays in
+    // view (a page of notes already shown still moves the cursor).
+    sensor(older(pane, true, f.older, accent))
+        .key((list.len(), f.next.clone()))
+        .anticipate(AHEAD)
+        .on_show(move |_| msg(pane, FeedMsg::Older))
+        .into()
 }
 
 fn thread_view<'a>(

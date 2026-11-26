@@ -2966,8 +2966,11 @@ mod tests {
     #[test]
     fn a_like_in_discover_marks_discover_and_back_stays_there() {
         let mut app = discovering();
+        let epoch = home(&app).feed.epoch;
         let _ = app.update(Message::Feed(feed::FeedMsg::Loaded(
             1,
+            epoch,
+            feed::Load::Refresh,
             Ok(page(&["n1"], None)),
         )));
         let _ = app.update(Message::Discover(feed::FeedMsg::RelayLoaded(
@@ -3287,5 +3290,134 @@ mod tests {
         let _ = app.update(Message::SetPreset(Preset::Fast));
         let _ = app.update(Message::SettingsSaved(Ok(())));
         assert_eq!(st(&app).bridges.text(), edited);
+    }
+
+    fn named(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("{prefix}{i}")).collect()
+    }
+
+    fn loaded(app: &mut App, load: feed::Load, ids: &[String], next: Option<&str>) {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let epoch = home(app).feed.epoch;
+        let _ = app.update(Message::Feed(feed::FeedMsg::Loaded(
+            1,
+            epoch,
+            load,
+            Ok(page(&ids, next)),
+        )));
+    }
+
+    #[test]
+    fn home_pages_append_and_refreshes_reread_what_is_shown() {
+        let mut app = app_on_home();
+        loaded(
+            &mut app,
+            feed::Load::Refresh,
+            &named("n", 0..50),
+            Some("c1"),
+        );
+        loaded(&mut app, feed::Load::More, &named("n", 45..100), Some("c2"));
+        let f = &home(&app).feed;
+        assert_eq!(ids(&f.notes), named("n", 0..100), "overlap shown once");
+        assert_eq!(f.next.as_deref(), Some("c2"));
+
+        // A refresh reads the shown range again from the top and replaces it: new notes, late
+        // ones filled in between and gone ones all come right.
+        let mut again = vec!["new".to_owned()];
+        again.extend(named("n", 0..99));
+        loaded(&mut app, feed::Load::Refresh, &again, Some("c3"));
+        let f = &home(&app).feed;
+        assert_eq!((ids(&f.notes), f.next.as_deref()), (again, Some("c3")));
+
+        // A failed refresh says so; the next good one clears it.
+        let epoch = home(&app).feed.epoch;
+        let _ = app.update(Message::Feed(feed::FeedMsg::Loaded(
+            1,
+            epoch,
+            feed::Load::Refresh,
+            Err(Fail::Other("busy".into())),
+        )));
+        assert!(home(&app).feed.error.is_some());
+        loaded(
+            &mut app,
+            feed::Load::Refresh,
+            &named("n", 0..50),
+            Some("c1"),
+        );
+        assert!(home(&app).feed.error.is_none());
+    }
+
+    #[test]
+    fn a_page_for_an_earlier_feed_is_dropped() {
+        let mut app = app_on_home();
+        let old = home(&app).feed.epoch;
+        // Switching away and back starts a new feed.
+        let _ = app.update(Message::Select(1));
+        let _ = app.update(Message::Select(0));
+        let _ = app.update(Message::Feed(feed::FeedMsg::Loaded(
+            1,
+            old,
+            feed::Load::Window(false),
+            Ok(page(&["deep"], Some("x"))),
+        )));
+        let f = &home(&app).feed;
+        assert!(ids(&f.notes).is_empty() && !f.older_window);
+    }
+
+    #[test]
+    fn home_stops_growing_at_the_window_and_moves_it_instead() {
+        let mut app = app_on_home();
+        let (_d, _l, w) = watcher();
+        app.conn = Some(w);
+        loaded(
+            &mut app,
+            feed::Load::Refresh,
+            &named("n", 0..feed::WINDOW),
+            Some("c"),
+        );
+        let _ = app.update(Message::Feed(feed::FeedMsg::Older));
+        assert!(!home(&app).feed.older, "full: no more pages");
+        let _ = app.update(Message::Feed(feed::FeedMsg::NextWindow));
+        assert!(home(&app).feed.older);
+        loaded(
+            &mut app,
+            feed::Load::Window(false),
+            &named("o", 0..50),
+            Some("d"),
+        );
+        let f = &home(&app).feed;
+        assert!(f.older_window && !f.older);
+        assert_eq!(ids(&f.notes), named("o", 0..50));
+
+        // An older window is not refreshed under the reader.
+        loaded(&mut app, feed::Load::Refresh, &named("n", 0..50), Some("c"));
+        assert_eq!(ids(&home(&app).feed.notes), named("o", 0..50));
+        let _ = app.update(Message::Feed(feed::FeedMsg::Older));
+        assert!(home(&app).feed.older, "below the cap it pages again");
+        loaded(&mut app, feed::Load::More, &named("o", 50..100), None);
+
+        let _ = app.update(Message::Feed(feed::FeedMsg::Newest));
+        loaded(
+            &mut app,
+            feed::Load::Window(true),
+            &named("n", 0..50),
+            Some("c"),
+        );
+        let f = &home(&app).feed;
+        assert!(!f.older_window);
+        assert_eq!(ids(&f.notes), named("n", 0..50));
+    }
+
+    #[test]
+    fn a_home_page_for_another_identity_is_dropped() {
+        let mut app = app_on_home();
+        let epoch = home(&app).feed.epoch;
+        let _ = app.update(Message::Feed(feed::FeedMsg::Loaded(
+            2,
+            epoch,
+            feed::Load::Refresh,
+            Ok(page(&["x"], None)),
+        )));
+        assert!(ids(&home(&app).feed.notes).is_empty());
     }
 }
