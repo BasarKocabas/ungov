@@ -251,6 +251,8 @@ enum Message {
     IdentityPass(Typed),
     /// Export or delete, whichever panel is open.
     IdentityGo,
+    /// Share, profile and import on the Identities screen.
+    Ident(ident::IdentMsg),
     Exported(u64, i64, Result<ungov_ipc::Exported, Fail>),
     Deleted(u64, i64, Result<(), Fail>),
     CopyKey,
@@ -274,6 +276,11 @@ enum Message {
     WipePanel(bool),
     WipePass(Typed),
     Wipe,
+    VaultPassOld(Typed),
+    VaultPassNew(Typed),
+    VaultPassAgain(Typed),
+    ChangeVaultPass,
+    VaultPassChanged(u64, Result<(), Fail>),
     Wiped(Result<(), Fail>),
 }
 
@@ -658,6 +665,23 @@ impl App {
         )
     }
 
+    /// A field of the passphrase change; the old buffer is wiped when its Zeroizing drops.
+    fn vault_field(
+        &mut self,
+        field: fn(&mut settings::VaultPass) -> &mut Zeroizing<String>,
+        s: Zeroizing<String>,
+    ) -> Task<Message> {
+        if let Screen::Home(home) = &mut self.screen
+            && !home.settings.vault.busy
+        {
+            let v = &mut home.settings.vault;
+            *field(v) = s;
+            v.error = None;
+            v.done = false;
+        }
+        Task::none()
+    }
+
     fn lost(&mut self, why: String) -> Task<Message> {
         self.conn = None;
         self.status = None;
@@ -882,8 +906,18 @@ impl App {
                         home.back = home.tab;
                     }
                     if tab != Tab::Identities {
-                        // Leaving the screen drops an open panel and any key shown in it.
-                        home.manage.panel = None;
+                        // Leaving the screen drops an open panel and any key shown in it, and a
+                        // half-typed import; never one with the daemon.
+                        if !home.manage.panel.as_ref().is_some_and(ident::Panel::held) {
+                            home.manage.panel = None;
+                        }
+                        if !home.manage.import.as_ref().is_some_and(|i| i.busy) {
+                            home.manage.import = None;
+                        }
+                    }
+                    if tab != Tab::Settings && !home.settings.vault.busy {
+                        // Typed passphrases don't wait in memory for a return.
+                        home.settings.vault = settings::VaultPass::default();
                     }
                     if tab != Tab::Settings && !home.settings.wiping() {
                         home.settings.wipe = None;
@@ -916,12 +950,7 @@ impl App {
                             home.settings.wipe = None;
                         }
                     } else if home.tab == Tab::Identities {
-                        if home
-                            .manage
-                            .panel
-                            .as_ref()
-                            .is_some_and(ident::Panel::deleting)
-                        {
+                        if home.manage.panel.as_ref().is_some_and(ident::Panel::held) {
                             return Task::none();
                         }
                         if home.manage.panel.take().is_none() {
@@ -941,7 +970,11 @@ impl App {
             }
             Message::Lock => {
                 // A wipe in flight runs on; locking would only hide its answer.
-                if self.wiping {
+                // A wipe, passphrase change or import in flight runs on regardless; locking
+                // would only hide its answer (a changed passphrase never confirmed).
+                let busy = matches!(&self.screen, Screen::Home(h)
+                    if h.settings.vault.busy || h.manage.import.as_ref().is_some_and(|i| i.busy));
+                if self.wiping || busy {
                     return Task::none();
                 }
                 let (Screen::Home(_), Some(conn)) = (&self.screen, &self.conn) else {
@@ -1391,6 +1424,55 @@ impl App {
                     Message::Wiped,
                 )
             }
+            Message::VaultPassOld(Typed(s)) => self.vault_field(|v| &mut v.old, s),
+            Message::VaultPassNew(Typed(s)) => self.vault_field(|v| &mut v.new, s),
+            Message::VaultPassAgain(Typed(s)) => self.vault_field(|v| &mut v.again, s),
+            Message::ChangeVaultPass => {
+                let (socket, epoch) = (self.socket.clone(), self.epoch);
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let v = &mut home.settings.vault;
+                if v.busy || v.old.is_empty() || setup::pass_ok(&v.new, &v.again).is_err() {
+                    return Task::none();
+                }
+                v.busy = true;
+                v.error = None;
+                let params = ungov_ipc::ChangePassphrase {
+                    old: Passphrase(SecretString::from(v.old.as_str())),
+                    new: Passphrase(SecretString::from(v.new.as_str())),
+                };
+                v.old = Zeroizing::default();
+                v.new = Zeroizing::default();
+                v.again = Zeroizing::default();
+                // Argon2id twice in the daemon: a connection of its own.
+                Task::perform(alone(socket, "vault.change_passphrase", params), move |r| {
+                    Message::VaultPassChanged(epoch, r)
+                })
+            }
+            Message::VaultPassChanged(epoch, _) if epoch != self.epoch => Task::none(),
+            Message::VaultPassChanged(_, r) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let v = &mut home.settings.vault;
+                if !v.busy {
+                    return Task::none();
+                }
+                v.busy = false;
+                match r {
+                    Ok(()) => {
+                        v.done = true;
+                        Task::none()
+                    }
+                    Err(Fail::Gone(e)) => self.lost(e),
+                    Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
+                    Err(e) => {
+                        v.error = Some(e.to_string());
+                        operation::focus(settings::VAULT_OLD_ID)
+                    }
+                }
+            }
             // Only an answer to a wipe this app sent.
             Message::Wiped(_) if !self.wiping => Task::none(),
             Message::Wiped(r) => {
@@ -1481,22 +1563,18 @@ impl App {
             Message::IdentityPanel(open) => {
                 if let Screen::Home(home) = &mut self.screen {
                     // A delete already sent can't be called back: never look as if it were.
-                    if home
-                        .manage
-                        .panel
-                        .as_ref()
-                        .is_some_and(ident::Panel::deleting)
-                    {
+                    if home.manage.panel.as_ref().is_some_and(ident::Panel::held) {
                         return Task::none();
                     }
                     // Closing one, or opening another, drops the old one's passphrase and key.
                     home.manage.panel = open.map(|(id, kind)| ident::Panel::new(id, kind));
-                    if home.manage.panel.is_some() {
-                        return operation::focus(ident::PASS_ID);
+                    if let Some((id, kind)) = open {
+                        return ident::open_panel(self, id, kind);
                     }
                 }
                 Task::none()
             }
+            Message::Ident(m) => self.ident_update(m),
             Message::IdentityPass(Typed(s)) => {
                 if let Screen::Home(home) = &mut self.screen
                     && let Some(p) = &mut home.manage.panel
@@ -1515,6 +1593,9 @@ impl App {
                     return Task::none();
                 };
                 if p.busy || p.pass.is_empty() || p.key.is_some() {
+                    return Task::none();
+                }
+                if !matches!(p.kind, ident::Kind::Export | ident::Kind::Delete) {
                     return Task::none();
                 }
                 if p.kind == ident::Kind::Delete && blocked {
@@ -1536,6 +1617,7 @@ impl App {
                             Message::Exported(epoch, id, r)
                         })
                     }
+                    ident::Kind::Share | ident::Kind::Profile => Task::none(),
                     ident::Kind::Delete => {
                         let params = ungov_ipc::IdentityDelete {
                             id,
@@ -2941,7 +3023,7 @@ mod tests {
         let _ = app.update(Message::IdentityPanel(None));
         let _ = app.update(Message::CloseSwitcher);
         assert!(
-            panel(&app).unwrap().deleting(),
+            panel(&app).unwrap().held(),
             "a delete underway is not called off"
         );
     }
@@ -3586,5 +3668,200 @@ mod tests {
             Ok(vec![]),
         )));
         assert!(home(&app).feed.posted.is_none());
+    }
+
+    fn typed(s: &str) -> Typed {
+        Typed(Zeroizing::new(s.into()))
+    }
+
+    fn id_msg(m: ident::IdentMsg) -> Message {
+        Message::Ident(m)
+    }
+
+    #[test]
+    fn import_wipes_its_secrets_and_takes_only_its_answer() {
+        let mut app = app_on_home();
+        let _ = app.update(id_msg(ident::IdentMsg::ImportOpen(true)));
+        let _ = app.update(id_msg(ident::IdentMsg::ImportKey(typed("ncryptsec1abc"))));
+        let _ = app.update(id_msg(ident::IdentMsg::ImportPass(typed("old pass"))));
+        let _ = app.update(id_msg(ident::IdentMsg::ImportName("Old me".into())));
+        let _ = app.update(id_msg(ident::IdentMsg::Import));
+        let im = home(&app).manage.import.as_ref().unwrap();
+        assert!(im.busy && im.key.is_empty() && im.pass.is_empty());
+        // Cancel waits while it is with the daemon.
+        let _ = app.update(id_msg(ident::IdentMsg::ImportOpen(false)));
+        assert!(home(&app).manage.import.is_some());
+
+        let _ = app.update(id_msg(ident::IdentMsg::Imported(
+            0,
+            Err(Fail::WrongPassphrase),
+        )));
+        let im = home(&app).manage.import.as_ref().unwrap();
+        assert!(!im.busy && im.error.as_deref().unwrap().contains("Wrong passphrase"));
+        // Nothing in flight: a late answer is dropped.
+        let _ = app.update(id_msg(ident::IdentMsg::Imported(0, Ok(info(9)))));
+        assert!(home(&app).manage.import.is_some() && home(&app).manage.created.is_none());
+
+        let _ = app.update(id_msg(ident::IdentMsg::ImportKey(typed("ncryptsec1abc"))));
+        let _ = app.update(id_msg(ident::IdentMsg::ImportPass(typed("old pass"))));
+        let _ = app.update(id_msg(ident::IdentMsg::Import));
+        let _ = app.update(id_msg(ident::IdentMsg::Imported(0, Ok(info(9)))));
+        let m = &home(&app).manage;
+        assert!(m.import.is_none() && m.created == Some(9));
+        assert_eq!(
+            home(&app).identities[home(&app).active].id,
+            1,
+            "not made active"
+        );
+    }
+
+    #[test]
+    fn changing_the_vault_passphrase_checks_the_form_and_wipes_it() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::VaultPassOld(typed("current one")));
+        let _ = app.update(Message::VaultPassNew(typed("short")));
+        let _ = app.update(Message::VaultPassAgain(typed("short")));
+        let _ = app.update(Message::ChangeVaultPass);
+        assert!(!home(&app).settings.vault.busy, "too short: nothing sent");
+
+        let _ = app.update(Message::VaultPassNew(typed("a much longer one")));
+        let _ = app.update(Message::VaultPassAgain(typed("a much longer one")));
+        let _ = app.update(Message::ChangeVaultPass);
+        let v = &home(&app).settings.vault;
+        assert!(v.busy && v.old.is_empty() && v.new.is_empty() && v.again.is_empty());
+
+        // From before a lock: dropped.
+        let _ = app.update(Message::VaultPassChanged(app.epoch + 1, Ok(())));
+        assert!(home(&app).settings.vault.busy);
+        let _ = app.update(Message::VaultPassChanged(
+            app.epoch,
+            Err(Fail::WrongPassphrase),
+        ));
+        let v = &home(&app).settings.vault;
+        assert!(!v.busy && !v.done && v.error.is_some());
+    }
+
+    #[test]
+    fn profile_and_share_panels_fill_from_their_own_answers() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((1, ident::Kind::Profile))));
+        let prof = ungov_ipc::ProfileInfo {
+            author: ungov_ipc::Author {
+                npub: "npub11".into(),
+                name: Some("Me".into()),
+                fingerprint: "abcd ef01".into(),
+            },
+            about: Some("Hello".into()),
+        };
+        // For another identity: ignored.
+        let _ = app.update(id_msg(ident::IdentMsg::Profile(0, 2, Ok(prof.clone()))));
+        assert!(home(&app).manage.panel.as_ref().unwrap().loading);
+        let _ = app.update(id_msg(ident::IdentMsg::Profile(0, 1, Ok(prof))));
+        let p = home(&app).manage.panel.as_ref().unwrap();
+        assert!(!p.loading && p.name == "Me" && p.about.text().starts_with("Hello"));
+
+        let _ = app.update(id_msg(ident::IdentMsg::ProfileName("x".repeat(65))));
+        assert_eq!(
+            home(&app).manage.panel.as_ref().unwrap().name,
+            "Me",
+            "over 64: refused"
+        );
+        let _ = app.update(id_msg(ident::IdentMsg::SaveProfile));
+        assert!(home(&app).manage.panel.as_ref().unwrap().busy);
+        let _ = app.update(id_msg(ident::IdentMsg::ProfileSaved(
+            0,
+            1,
+            Ok(Published { id: None }),
+        )));
+        assert!(home(&app).manage.panel.as_ref().unwrap().saved);
+
+        // Share: only its own panel takes the answer.
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Share))));
+        let shared = |np: &str| {
+            Ok(ungov_ipc::Shared {
+                nprofile: np.into(),
+            })
+        };
+        let _ = app.update(id_msg(ident::IdentMsg::Shared(0, 1, shared("nprofile1a"))));
+        assert!(home(&app).manage.panel.as_ref().unwrap().shared.is_none());
+        let _ = app.update(id_msg(ident::IdentMsg::Shared(0, 2, shared("nprofile1b"))));
+        assert_eq!(
+            home(&app).manage.panel.as_ref().unwrap().shared.as_deref(),
+            Some("nprofile1b")
+        );
+    }
+
+    #[test]
+    fn a_profile_save_in_flight_is_held_and_a_failed_load_offers_no_form() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(Message::IdentityPanel(Some((1, ident::Kind::Profile))));
+        // Loading failed: nothing to save, so an empty profile can't be published.
+        let _ = app.update(id_msg(ident::IdentMsg::Profile(
+            0,
+            1,
+            Err(Fail::Other("busy".into())),
+        )));
+        let _ = app.update(id_msg(ident::IdentMsg::SaveProfile));
+        assert!(!home(&app).manage.panel.as_ref().unwrap().busy);
+
+        let _ = app.update(Message::IdentityPanel(Some((1, ident::Kind::Profile))));
+        let info = ungov_ipc::ProfileInfo {
+            author: ungov_ipc::Author {
+                npub: "npub11".into(),
+                name: Some("Me\u{202e}gnp".into()),
+                fingerprint: "abcd ef01".into(),
+            },
+            about: None,
+        };
+        let _ = app.update(id_msg(ident::IdentMsg::Profile(0, 1, Ok(info))));
+        assert!(
+            !home(&app)
+                .manage
+                .panel
+                .as_ref()
+                .unwrap()
+                .name
+                .contains('\u{202e}')
+        );
+        let _ = app.update(id_msg(ident::IdentMsg::SaveProfile));
+        // Esc, another panel and another tab all wait for the answer.
+        let _ = app.update(Message::CloseSwitcher);
+        let _ = app.update(Message::IdentityPanel(Some((2, ident::Kind::Share))));
+        let _ = app.update(Message::Tab(Tab::Home));
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let p = home(&app).manage.panel.as_ref().unwrap();
+        assert!(p.kind == ident::Kind::Profile && p.busy);
+    }
+
+    #[test]
+    fn typed_secrets_go_when_leaving_and_lock_waits_for_a_change() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Tab(Tab::Identities));
+        let _ = app.update(id_msg(ident::IdentMsg::ImportOpen(true)));
+        let _ = app.update(id_msg(ident::IdentMsg::ImportKey(typed("ncryptsec1abc"))));
+        let _ = app.update(Message::Tab(Tab::Settings));
+        assert!(home(&app).manage.import.is_none());
+        let _ = app.update(Message::VaultPassOld(typed("current one")));
+        let _ = app.update(Message::Tab(Tab::Home));
+        assert!(home(&app).settings.vault.old.is_empty());
+
+        let _ = app.update(Message::Tab(Tab::Settings));
+        let _ = app.update(Message::VaultPassOld(typed("current one")));
+        let _ = app.update(Message::VaultPassNew(typed("a much longer one")));
+        let _ = app.update(Message::VaultPassAgain(typed("a much longer one")));
+        let _ = app.update(Message::ChangeVaultPass);
+        let (_d, _l, w) = watcher();
+        app.conn = Some(w);
+        // Lock sends nothing while the change is with the daemon, so its answer still counts.
+        let epoch = app.epoch;
+        let _ = app.update(Message::Lock);
+        assert_eq!(app.epoch, epoch);
+        let _ = app.update(Message::VaultPassChanged(app.epoch, Ok(())));
+        assert!(
+            home(&app).settings.vault.done,
+            "the change is confirmed, not hidden"
+        );
     }
 }

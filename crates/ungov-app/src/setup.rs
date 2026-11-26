@@ -15,7 +15,7 @@ pub const AGAIN_ID: &str = "create-again";
 pub const MIN_PASS: usize = 12;
 
 const SHORT: &str = "Use at least 12 characters. A few unrelated words work well.";
-const DIFFERENT: &str = "The two passphrases don't match.";
+pub const DIFFERENT: &str = "The two passphrases don't match.";
 
 /// A passphrase the vault may be created with.
 pub fn pass_ok(pass: &str, again: &str) -> Result<(), &'static str> {

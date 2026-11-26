@@ -1,20 +1,31 @@
-//! Identities screen (guide 12.2): create, switch, export, delete.
+//! Identities screen (guide 12.2): create, import, switch, share, profile, export, delete.
 //! Export and delete ask for the vault passphrase again; the daemon checks it.
 
 use std::time::Duration;
 
-use iced::widget::{Column, Space, button, column, container, row, text as label, text_input};
+use iced::widget::{
+    Column, Space, button, column, container, operation, row, text as label, text_editor,
+    text_input,
+};
 use iced::{Alignment, Color, Element, Length, Task};
-use ungov_ipc::IdentityInfo;
+use secrecy::SecretString;
+use ungov_ipc::{
+    IdentityImport, IdentityInfo, IdentityRef, KeyRef, Passphrase, ProfileInfo, ProfileSet,
+    Published, Shared,
+};
 use zeroize::Zeroizing;
 
 use crate::theme as t;
-use crate::{Home, Ident, Message, Typed, ident_entry};
+use crate::{App, Fail, Home, Ident, Message, Screen, Typed, VaultState, alone, call, ident_entry};
 
 /// The daemon's limit (`MAX_LABEL` in ungov-cored).
 pub const NAME_CHARS: usize = 64;
 pub const NAME_ID: &str = "identity-name";
 pub const PASS_ID: &str = "identity-pass";
+pub const PROFILE_NAME_ID: &str = "profile-name";
+pub const IMPORT_KEY_ID: &str = "import-key";
+/// The daemon's limit on a profile's about (`social::MAX_ABOUT`).
+pub const ABOUT_CHARS: usize = 1024;
 /// How long a copied key stays on the clipboard.
 pub const CLIPBOARD_SECS: u64 = 60;
 
@@ -25,14 +36,48 @@ pub struct Manage {
     /// Just created: it has no relays yet, so say where to add them.
     pub created: Option<i64>,
     pub error: Option<String>,
-    /// Export or delete, for one identity at a time.
+    /// Export, delete, share or profile, for one identity at a time.
     pub panel: Option<Panel>,
+    pub import: Option<Import>,
+}
+
+/// "Import an identity": an `ncryptsec` and the passphrase it was made with.
+#[derive(Default)]
+pub struct Import {
+    pub key: Zeroizing<String>,
+    pub pass: Zeroizing<String>,
+    pub name: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// What the Identities screen sends beyond the export and delete panels.
+#[derive(Debug, Clone)]
+pub enum IdentMsg {
+    /// lock epoch, identity, answer.
+    Shared(u64, i64, Result<Shared, Fail>),
+    CopyShare,
+    Profile(u64, i64, Result<ProfileInfo, Fail>),
+    ProfileName(String),
+    ProfileAbout(crate::feed::EditAction),
+    SaveProfile,
+    ProfileSaved(u64, i64, Result<Published, Fail>),
+    ImportOpen(bool),
+    ImportKey(Typed),
+    ImportPass(Typed),
+    ImportName(String),
+    Import,
+    Imported(u64, Result<IdentityInfo, Fail>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Export,
     Delete,
+    /// The identity's `nprofile`, to give to others.
+    Share,
+    /// Its own name and about (kind 0).
+    Profile,
 }
 
 pub struct Panel {
@@ -43,12 +88,22 @@ pub struct Panel {
     pub error: Option<String>,
     /// The exported `ncryptsec`, shown until Hide, leaving the screen or Lock.
     pub key: Option<Secret>,
+    /// Share and Profile: waiting for what they show.
+    pub loading: bool,
+    pub shared: Option<String>,
+    pub name: String,
+    pub about: text_editor::Content,
+    /// Profile: saved since the panel opened.
+    pub saved: bool,
+    /// Profile: the current values arrived; without them there is no form to save.
+    pub loaded: bool,
 }
 
 impl Panel {
-    /// A delete is with the daemon.
-    pub fn deleting(&self) -> bool {
-        self.busy && self.kind == Kind::Delete
+    /// A delete or a profile save is with the daemon: neither can be called back, so the
+    /// panel stays until its answer (never looks cancelled, never reopened on stale values).
+    pub fn held(&self) -> bool {
+        self.busy && matches!(self.kind, Kind::Delete | Kind::Profile)
     }
 
     pub fn new(id: i64, kind: Kind) -> Self {
@@ -59,6 +114,12 @@ impl Panel {
             busy: false,
             error: None,
             key: None,
+            loading: matches!(kind, Kind::Share | Kind::Profile),
+            shared: None,
+            name: String::new(),
+            about: text_editor::Content::new(),
+            saved: false,
+            loaded: false,
         }
     }
 }
@@ -145,6 +206,7 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
     if let Some(e) = &m.error {
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
+    col = col.push(import_view(m, accent));
     col = col.push(Space::new().height(t::S3));
     if home.identities.is_empty() {
         col = col.push(
@@ -183,6 +245,14 @@ fn entry<'a>(home: &'a Home, i: usize, ident: &'a Ident) -> Element<'a, Message>
     let head = row![
         container(ident_entry(ident, active.then_some(ident.hue))).width(Length::Fill),
         switch,
+        button(small("Share".into()))
+            .padding([t::S1, t::S2])
+            .style(t::rail_item(false, ident.hue))
+            .on_press(open(Kind::Share)),
+        button(small("Profile".into()))
+            .padding([t::S1, t::S2])
+            .style(t::rail_item(false, ident.hue))
+            .on_press(open(Kind::Profile)),
         button(small("Export".into()))
             .padding([t::S1, t::S2])
             .style(t::rail_item(false, ident.hue))
@@ -222,6 +292,11 @@ fn entry<'a>(home: &'a Home, i: usize, ident: &'a Ident) -> Element<'a, Message>
 }
 
 fn panel<'a>(p: &'a Panel, ident: &'a Ident, busy: bool) -> Element<'a, Message> {
+    match p.kind {
+        Kind::Share => return share_panel(p, ident),
+        Kind::Profile => return profile_panel(p, ident),
+        Kind::Export | Kind::Delete => {}
+    }
     let (warning, go, going, colour) = match p.kind {
         Kind::Export => (
             export_warning(&ident.label),
@@ -229,7 +304,7 @@ fn panel<'a>(p: &'a Panel, ident: &'a Ident, busy: bool) -> Element<'a, Message>
             "Decrypting…",
             ident.hue,
         ),
-        Kind::Delete => (
+        Kind::Delete | Kind::Share | Kind::Profile => (
             delete_warning(&ident.label),
             format!("Delete {}", ident.label),
             "Deleting…",
@@ -292,7 +367,7 @@ fn panel<'a>(p: &'a Panel, ident: &'a Ident, busy: bool) -> Element<'a, Message>
                 }))
                 .padding([t::S1, t::S3])
                 .style(t::rail_item(false, ident.hue))
-                .on_press_maybe((!p.deleting()).then_some(Message::IdentityPanel(None))),
+                .on_press_maybe((!p.held()).then_some(Message::IdentityPanel(None))),
             ]
             .spacing(t::S2),
         );
@@ -317,4 +392,483 @@ pub fn idents(list: Vec<IdentityInfo>) -> Vec<Ident> {
             hue,
         })
         .collect()
+}
+
+fn small<'a>(words: impl Into<String>, colour: Color) -> Element<'a, Message> {
+    label(words.into())
+        .size(t::META)
+        .color(colour)
+        .line_height(t::LEADING)
+        .into()
+}
+
+fn close<'a>(hue: Color, enabled: bool) -> Element<'a, Message> {
+    button(label("Close"))
+        .padding([t::S1, t::S3])
+        .style(t::rail_item(false, hue))
+        .on_press_maybe(enabled.then_some(Message::IdentityPanel(None)))
+        .into()
+}
+
+fn share_panel<'a>(p: &'a Panel, ident: &'a Ident) -> Element<'a, Message> {
+    let mut col = column![small(
+        format!(
+            "Give this to people so they can follow {0} or message {0}. It names {0}'s relays, \
+             so share it only where that's fine.",
+            ident.label
+        ),
+        t::TEXT
+    )]
+    .spacing(t::S2);
+    match (&p.shared, &p.error) {
+        (Some(np), _) => {
+            col = col.push(
+                label(np.as_str())
+                    .font(t::MONO)
+                    .size(t::META)
+                    .wrapping(iced::widget::text::Wrapping::Glyph),
+            );
+        }
+        (None, Some(e)) => col = col.push(small(e.clone(), t::FAILED)),
+        (None, None) => col = col.push(small("Loading…", t::QUIET)),
+    }
+    col = col.push(
+        row![
+            button(label("Copy"))
+                .padding([t::S1, t::S3])
+                .style(t::primary(ident.hue))
+                .on_press_maybe(
+                    p.shared
+                        .is_some()
+                        .then_some(Message::Ident(IdentMsg::CopyShare))
+                ),
+            close(ident.hue, true),
+        ]
+        .spacing(t::S2),
+    );
+    container(col).padding(t::S2).style(t::raised).into()
+}
+
+fn profile_panel<'a>(p: &'a Panel, ident: &'a Ident) -> Element<'a, Message> {
+    let hue = ident.hue;
+    let mut col = column![small(
+        format!(
+            "What others see for {}. Published to its write relays; anyone can read it.",
+            ident.label
+        ),
+        t::TEXT
+    )]
+    .spacing(t::S2);
+    if p.loading {
+        col = col.push(small("Loading…", t::QUIET));
+    } else if !p.loaded {
+        // An empty form saved would wipe the published profile.
+        col = col
+            .push(small(p.error.clone().unwrap_or_default(), t::FAILED))
+            .push(close(hue, true));
+    } else {
+        let ready = !p.busy && name_ok(&p.name);
+        col = col
+            .push(
+                text_input("Name", &p.name)
+                    .id(PROFILE_NAME_ID)
+                    .on_input(|s| Message::Ident(IdentMsg::ProfileName(s)))
+                    .padding(t::S2)
+                    .size(t::BODY)
+                    .style(t::input(hue)),
+            )
+            .push(
+                text_editor(&p.about)
+                    .placeholder("About (optional)")
+                    .on_action(|a| {
+                        Message::Ident(IdentMsg::ProfileAbout(crate::feed::EditAction(a)))
+                    })
+                    .height(100)
+                    .padding(t::S2)
+                    .size(t::BODY)
+                    .style(t::editor(hue)),
+            );
+        if let Some(e) = &p.error {
+            col = col.push(small(e.clone(), t::FAILED));
+        } else if p.saved {
+            col = col.push(small("Saved.", t::SENT));
+        }
+        col = col.push(
+            row![
+                button(label(if p.busy { "Saving…" } else { "Save" }))
+                    .padding([t::S1, t::S3])
+                    .style(t::primary(hue))
+                    .on_press_maybe(ready.then_some(Message::Ident(IdentMsg::SaveProfile))),
+                close(hue, !p.busy),
+            ]
+            .spacing(t::S2),
+        );
+    }
+    container(col).padding(t::S2).style(t::raised).into()
+}
+
+/// "Import an identity", under Create.
+fn import_view<'a>(m: &'a Manage, accent: Color) -> Element<'a, Message> {
+    let Some(im) = &m.import else {
+        return button(label("Import an identity…").size(t::META))
+            .padding([t::S1, t::S3])
+            .style(t::rail_item(false, accent))
+            .on_press(Message::Ident(IdentMsg::ImportOpen(true)))
+            .into();
+    };
+    let ready = !im.busy && !im.key.is_empty() && !im.pass.is_empty() && name_ok(&im.name);
+    let mut col = column![
+        label("Import an identity").font(t::SANS_BOLD),
+        small(
+            "From an encrypted key (ncryptsec1…) exported by ungov or another Nostr app, and \
+             the passphrase it was encrypted with, which need not be this vault's.",
+            t::QUIET
+        ),
+        text_input("ncryptsec1…", &im.key)
+            .id(IMPORT_KEY_ID)
+            .secure(true)
+            .on_input(|s| Message::Ident(IdentMsg::ImportKey(Typed(Zeroizing::new(s)))))
+            .padding(t::S2)
+            .size(t::BODY)
+            .style(t::input(accent)),
+        text_input("Its passphrase", &im.pass)
+            .secure(true)
+            .on_input(|s| Message::Ident(IdentMsg::ImportPass(Typed(Zeroizing::new(s)))))
+            .on_submit_maybe(ready.then_some(Message::Ident(IdentMsg::Import)))
+            .padding(t::S2)
+            .size(t::BODY)
+            .style(t::input(accent)),
+        text_input("Name (optional)", &im.name)
+            .on_input(|s| Message::Ident(IdentMsg::ImportName(s)))
+            .padding(t::S2)
+            .size(t::BODY)
+            .style(t::input(accent)),
+    ]
+    .spacing(t::S2);
+    if let Some(e) = &im.error {
+        col = col.push(small(e.clone(), t::FAILED));
+    }
+    col.push(
+        row![
+            button(label(if im.busy { "Importing…" } else { "Import" }))
+                .padding([t::S1, t::S3])
+                .style(t::primary(accent))
+                .on_press_maybe(ready.then_some(Message::Ident(IdentMsg::Import))),
+            button(label("Cancel"))
+                .padding([t::S1, t::S3])
+                .style(t::rail_item(false, accent))
+                .on_press_maybe((!im.busy).then_some(Message::Ident(IdentMsg::ImportOpen(false)))),
+        ]
+        .spacing(t::S2),
+    )
+    .into()
+}
+
+/// What opening a panel asks the daemon for: Share its `nprofile`, Profile its current kind 0.
+pub fn open_panel(app: &App, id: i64, kind: Kind) -> Task<Message> {
+    let (Screen::Home(home), Some(conn)) = (&app.screen, &app.conn) else {
+        return Task::none();
+    };
+    let epoch = app.epoch;
+    match kind {
+        Kind::Export | Kind::Delete => operation::focus(PASS_ID),
+        Kind::Share => Task::perform(
+            call(conn, "identity.share", IdentityRef { identity: id }),
+            move |r| Message::Ident(IdentMsg::Shared(epoch, id, r)),
+        ),
+        Kind::Profile => {
+            let Some(npub) = home
+                .identities
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.npub.clone())
+            else {
+                return Task::none();
+            };
+            Task::perform(
+                call(conn, "profile.get", KeyRef { pubkey: npub }),
+                move |r| Message::Ident(IdentMsg::Profile(epoch, id, r)),
+            )
+        }
+    }
+}
+
+impl App {
+    /// The open panel of `kind` for identity `id`, if any.
+    fn panel_of(&mut self, id: i64, kind: Kind) -> Option<&mut Panel> {
+        match &mut self.screen {
+            Screen::Home(home) => home
+                .manage
+                .panel
+                .as_mut()
+                .filter(|p| p.id == id && p.kind == kind),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ident_update(&mut self, m: IdentMsg) -> Task<Message> {
+        match m {
+            IdentMsg::Shared(epoch, ..)
+            | IdentMsg::Profile(epoch, ..)
+            | IdentMsg::ProfileSaved(epoch, ..)
+            | IdentMsg::Imported(epoch, ..)
+                if epoch != self.epoch =>
+            {
+                Task::none()
+            }
+            IdentMsg::Shared(_, id, r) => {
+                if let Err(Fail::Gone(e)) = &r {
+                    return self.lost(e.clone());
+                }
+                if let Some(p) = self.panel_of(id, Kind::Share) {
+                    p.loading = false;
+                    match r {
+                        Ok(s) => p.shared = Some(s.nprofile),
+                        Err(e) => p.error = Some(e.to_string()),
+                    }
+                }
+                Task::none()
+            }
+            IdentMsg::CopyShare => {
+                let Screen::Home(home) = &self.screen else {
+                    return Task::none();
+                };
+                // Public: no clearing, unlike an exported key.
+                match home.manage.panel.as_ref().and_then(|p| p.shared.clone()) {
+                    Some(np) => iced::clipboard::write(np),
+                    None => Task::none(),
+                }
+            }
+            IdentMsg::Profile(_, id, r) => {
+                match &r {
+                    Err(Fail::Gone(e)) => return self.lost(e.clone()),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    _ => {}
+                }
+                let Some(p) = self.panel_of(id, Kind::Profile).filter(|p| p.loading) else {
+                    return Task::none();
+                };
+                p.loading = false;
+                match r {
+                    // Our own profile, as this device has it: what was last published.
+                    // Outside text, even from our own key (a profile another app made before
+                    // an import): through the sanitiser, as every name and about shown.
+                    Ok(info) => {
+                        p.name = crate::text::line(
+                            info.author.name.as_deref().unwrap_or_default(),
+                            NAME_CHARS,
+                        );
+                        let about = crate::text::block(
+                            info.about.as_deref().unwrap_or_default(),
+                            ABOUT_CHARS,
+                            usize::MAX,
+                        );
+                        p.about = text_editor::Content::with_text(&about);
+                        p.loaded = true;
+                    }
+                    Err(e) => {
+                        p.error = Some(e.to_string());
+                        return Task::none();
+                    }
+                }
+                operation::focus(PROFILE_NAME_ID)
+            }
+            IdentMsg::ProfileName(s) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(p) = home
+                        .manage
+                        .panel
+                        .as_mut()
+                        .filter(|p| p.kind == Kind::Profile)
+                    && !p.busy
+                {
+                    if name_ok(&s) {
+                        p.name = s;
+                        p.error = None;
+                    } else {
+                        p.error = Some(format!(
+                            "A name is at most {NAME_CHARS} characters on one line."
+                        ));
+                    }
+                    p.saved = false;
+                }
+                Task::none()
+            }
+            IdentMsg::ProfileAbout(crate::feed::EditAction(a)) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(p) = home
+                        .manage
+                        .panel
+                        .as_mut()
+                        .filter(|p| p.kind == Kind::Profile)
+                    && (!p.busy || !a.is_edit())
+                {
+                    let before = p.about.text();
+                    let edit = a.is_edit();
+                    p.about.perform(a);
+                    if edit {
+                        p.saved = false;
+                        if p.about.text().chars().count() > ABOUT_CHARS {
+                            p.about = text_editor::Content::with_text(&before);
+                            p.error = Some(format!("About is at most {ABOUT_CHARS} characters."));
+                        } else {
+                            p.error = None;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            IdentMsg::SaveProfile => {
+                let socket = self.socket.clone();
+                let epoch = self.epoch;
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let Some(p) = home
+                    .manage
+                    .panel
+                    .as_mut()
+                    .filter(|p| p.kind == Kind::Profile)
+                else {
+                    return Task::none();
+                };
+                if p.busy || !p.loaded || !name_ok(&p.name) {
+                    return Task::none();
+                }
+                p.busy = true;
+                p.error = None;
+                let name = p.name.trim().to_owned();
+                let about = p.about.text().trim().to_owned();
+                let params = ProfileSet {
+                    identity: p.id,
+                    name: (!name.is_empty()).then_some(name),
+                    about: (!about.is_empty()).then_some(about),
+                };
+                let id = p.id;
+                // Mines its proof of work: a connection of its own.
+                Task::perform(alone(socket, "profile.set", params), move |r| {
+                    Message::Ident(IdentMsg::ProfileSaved(epoch, id, r))
+                })
+            }
+            IdentMsg::ProfileSaved(_, id, r) => {
+                match &r {
+                    Err(Fail::Gone(e)) => return self.lost(e.clone()),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    _ => {}
+                }
+                if let Some(p) = self.panel_of(id, Kind::Profile).filter(|p| p.busy) {
+                    p.busy = false;
+                    match r {
+                        Ok(_) => p.saved = true,
+                        Err(e) => p.error = Some(e.to_string()),
+                    }
+                }
+                Task::none()
+            }
+            IdentMsg::ImportOpen(open) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && !home.manage.import.as_ref().is_some_and(|i| i.busy)
+                {
+                    // Closing drops what was typed.
+                    home.manage.import = open.then(Import::default);
+                    if open {
+                        return operation::focus(IMPORT_KEY_ID);
+                    }
+                }
+                Task::none()
+            }
+            IdentMsg::ImportKey(Typed(s)) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(im) = home.manage.import.as_mut().filter(|i| !i.busy)
+                {
+                    // The old buffer is wiped when its Zeroizing drops.
+                    im.key = s;
+                    im.error = None;
+                }
+                Task::none()
+            }
+            IdentMsg::ImportPass(Typed(s)) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(im) = home.manage.import.as_mut().filter(|i| !i.busy)
+                {
+                    im.pass = s;
+                    im.error = None;
+                }
+                Task::none()
+            }
+            IdentMsg::ImportName(s) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(im) = home.manage.import.as_mut().filter(|i| !i.busy)
+                {
+                    if name_ok(&s) {
+                        im.name = s;
+                        im.error = None;
+                    } else {
+                        im.error = Some(format!(
+                            "A name is at most {NAME_CHARS} characters on one line."
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            IdentMsg::Import => {
+                let socket = self.socket.clone();
+                let epoch = self.epoch;
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let Some(im) = home.manage.import.as_mut() else {
+                    return Task::none();
+                };
+                if im.busy || im.key.is_empty() || im.pass.is_empty() || !name_ok(&im.name) {
+                    return Task::none();
+                }
+                im.busy = true;
+                im.error = None;
+                // Copied into exact-size boxes; the typed buffers are wiped.
+                let key = SecretString::from(im.key.trim());
+                let pass = SecretString::from(im.pass.as_str());
+                im.key = Zeroizing::default();
+                im.pass = Zeroizing::default();
+                let name = im.name.trim();
+                let params = IdentityImport {
+                    ncryptsec: Passphrase(key),
+                    passphrase: Passphrase(pass),
+                    label: (!name.is_empty()).then(|| name.to_owned()),
+                };
+                // scrypt in the daemon: a connection of its own.
+                Task::perform(alone(socket, "identity.import", params), move |r| {
+                    Message::Ident(IdentMsg::Imported(epoch, r))
+                })
+            }
+            IdentMsg::Imported(_, r) => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let Some(im) = home.manage.import.as_mut().filter(|i| i.busy) else {
+                    return Task::none();
+                };
+                match r {
+                    Ok(info) => {
+                        home.manage.import = None;
+                        // Not made active, as with Create: it says it has no relays yet.
+                        home.manage.created = Some(info.id);
+                        self.load_identities()
+                    }
+                    Err(Fail::Gone(e)) => self.lost(e),
+                    Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
+                    Err(e) => {
+                        im.busy = false;
+                        im.error = Some(match e {
+                            Fail::WrongPassphrase => {
+                                "Wrong passphrase for this key. Try again.".into()
+                            }
+                            e => e.to_string(),
+                        });
+                        operation::focus(IMPORT_KEY_ID)
+                    }
+                }
+            }
+        }
+    }
 }

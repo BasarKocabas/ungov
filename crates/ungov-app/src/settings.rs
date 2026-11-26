@@ -27,7 +27,22 @@ pub struct State {
     /// First run: bridges opened by hand while Tor is still connecting.
     pub show_bridges: bool,
     pub wipe: Option<Wipe>,
+    pub vault: VaultPass,
 }
+
+/// Changing the vault passphrase: the current one, the new one twice.
+#[derive(Default)]
+pub struct VaultPass {
+    pub old: Zeroizing<String>,
+    pub new: Zeroizing<String>,
+    pub again: Zeroizing<String>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+pub const VAULT_OLD_ID: &str = "vault-old";
+pub const VAULT_NEW_ID: &str = "vault-new";
 
 #[derive(Default)]
 pub struct Wipe {
@@ -163,6 +178,9 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
         ));
     col = col
         .push(Space::new().height(t::S3))
+        .push(heading("Vault passphrase"))
+        .push(vault_pass(&st.vault, accent))
+        .push(Space::new().height(t::S3))
         .push(heading("Wipe all data"))
         .push(wipe(st));
     col.into()
@@ -283,4 +301,67 @@ pub fn setup_tor<'a>(
                 .into(),
         ),
     }
+}
+
+fn vault_pass(v: &VaultPass, accent: Color) -> Element<'_, Message> {
+    let ready = !v.busy && !v.old.is_empty() && crate::setup::pass_ok(&v.new, &v.again).is_ok();
+    let field = |hint: &'static str, value: &str, id: &'static str, on: fn(Typed) -> Message| {
+        text_input(hint, value)
+            .id(id)
+            .secure(true)
+            .on_input(move |s| on(Typed(Zeroizing::new(s))))
+            .on_submit_maybe(ready.then_some(Message::ChangeVaultPass))
+            .padding(t::S2)
+            .size(t::BODY)
+            .style(t::input(accent))
+    };
+    let mut col = column![
+        small(
+            "Changing it re-encrypts only the vault's key; nothing else is touched. Exported \
+             keys keep the passphrase they were exported with.",
+            t::QUIET
+        ),
+        field(
+            "Current passphrase",
+            &v.old,
+            VAULT_OLD_ID,
+            Message::VaultPassOld
+        ),
+        field(
+            "New passphrase",
+            &v.new,
+            VAULT_NEW_ID,
+            Message::VaultPassNew
+        ),
+        field(
+            "Repeat the new one",
+            &v.again,
+            "vault-again",
+            Message::VaultPassAgain
+        ),
+    ]
+    .spacing(t::S2);
+    // Hints only once they can be acted on, as on first run.
+    if let Err(h) = crate::setup::pass_ok(&v.new, &v.again)
+        && !v.new.is_empty()
+        && (h != crate::setup::DIFFERENT || v.again.chars().count() >= v.new.chars().count())
+    {
+        col = col.push(small(h, t::QUEUED));
+    }
+    if let Some(e) = &v.error {
+        col = col.push(small(e.clone(), t::FAILED));
+    } else if v.done {
+        col = col.push(small("Changed.", t::SENT));
+    }
+    col.push(
+        button(label(if v.busy {
+            "Changing…"
+        } else {
+            "Change passphrase"
+        }))
+        .padding([t::S1, t::S3])
+        .style(t::primary(accent))
+        .on_press_maybe(ready.then_some(Message::ChangeVaultPass)),
+    )
+    .into()
 }
