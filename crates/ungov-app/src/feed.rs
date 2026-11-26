@@ -12,7 +12,7 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Task};
 use ungov_ipc::{
     Author, AuthorPage, Contact, Delivery, EventRef, FeedPage, IdentityRef, KeyRef, NotePublish,
-    Page, ProfileInfo, Published, ReactionSet, ThreadView,
+    Page, ProfileInfo, Published, ReactionSet, RelayInfo, ThreadView,
 };
 
 use crate::theme as t;
@@ -66,6 +66,47 @@ pub struct Feed {
     pub older_window: bool,
     /// Unique to this feed: a page asked for by a feed since reset is dropped.
     pub epoch: FeedEpoch,
+    /// A note posted while an older window is shown: where it went, until "Go to it" or ×.
+    pub posted: Option<Posted>,
+}
+
+/// The confirmation over Home's list. App words only, never the note's text: user text must
+/// never sit in something styled as app chrome.
+#[derive(Debug, Clone)]
+pub struct Posted {
+    pub words: String,
+    pub failed: bool,
+    /// Slides and fades in (200 ms); closing is instant.
+    pub shown: iced::animation::Animation<bool>,
+}
+
+impl Posted {
+    fn new(words: String, failed: bool, now: std::time::Instant) -> Self {
+        let shown = iced::animation::Animation::new(false)
+            .quick()
+            .easing(iced::animation::Easing::EaseOut)
+            .go(true, now);
+        Posted {
+            words,
+            failed,
+            shown,
+        }
+    }
+}
+
+/// What the confirmation says, from the identity's relays: only what can be backed.
+pub fn posted_words(relays: &Result<Vec<RelayInfo>, Fail>) -> (String, bool) {
+    match relays {
+        Ok(list) => match list.iter().filter(|r| r.write).count() {
+            0 => (
+                "Your note wasn't queued: this identity has no write relays.".into(),
+                true,
+            ),
+            1 => ("Your note is queued for 1 relay.".into(), false),
+            n => (format!("Your note is queued for {n} relays."), false),
+        },
+        Err(_) => ("Your note is saved.".into(), false),
+    }
 }
 
 /// Every feed gets its own number, so a reply for an earlier one (an identity switched away
@@ -213,6 +254,11 @@ pub enum FeedMsg {
     /// Home: the window after this one (past `WINDOW` notes), or back to the newest.
     NextWindow,
     Newest,
+    /// A note posted in an older window: the identity's relays, for what the confirmation says.
+    PostedState(i64, FeedEpoch, Result<Vec<RelayInfo>, Fail>),
+    /// The confirmation's "Go to it" (the newest notes) and ×.
+    GoToPost,
+    ClosePosted,
     /// identity, relay, whether it is a next page.
     RelayLoaded(i64, String, bool, Result<Page, Fail>),
     /// identity, profile contact, whether it is a next page.
@@ -550,6 +596,9 @@ impl App {
                         f.notes = Notes::Loaded(notes);
                         f.next = page.next;
                         f.older_window = !newest;
+                        if newest {
+                            f.posted = None;
+                        }
                         return operation::snap_to(SCROLL_ID, scrollable::RelativeOffset::START);
                     }
                 }
@@ -607,6 +656,17 @@ impl App {
                 match r {
                     Ok(_) => {
                         c.content = text_editor::Content::new();
+                        // In an older window the note lands out of sight: say where it went.
+                        if let (Screen::Home(h), Some(conn), Target::Note, Pane::Home) =
+                            (&self.screen, &self.conn, target, pane)
+                            && h.feed.older_window
+                        {
+                            let epoch = h.feed.epoch;
+                            return Task::perform(
+                                call(conn, "relay.list", IdentityRef { identity }),
+                                move |r| msg(pane, FeedMsg::PostedState(identity, epoch, r)),
+                            );
+                        }
                         let thread = match &self.screen {
                             Screen::Home(h) => match &h.pane(pane).view {
                                 View::Thread(th) if target == Target::Reply => Some(th.id.clone()),
@@ -1002,6 +1062,36 @@ impl App {
                     msg(pane, FeedMsg::RelayLoaded(identity, url.clone(), true, r))
                 })
             }
+            FeedMsg::PostedState(identity, epoch, r) => {
+                if !for_active(self, identity) {
+                    return Task::none();
+                }
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                if r.as_ref().is_err_and(|e| matches!(e, Fail::Gone(_))) {
+                    return self.lost(r.err().map(|e| e.to_string()).unwrap_or_default());
+                }
+                let f = &mut home.feed;
+                // Only the feed it was posted in, and only while that note is still out of sight.
+                if epoch != f.epoch || !f.older_window {
+                    return Task::none();
+                }
+                let (words, failed) = posted_words(&r);
+                let now = std::time::Instant::now();
+                home.now = now;
+                home.feed.posted = Some(Posted::new(words, failed, now));
+                Task::none()
+            }
+            FeedMsg::ClosePosted => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.feed.posted = None;
+                }
+                Task::none()
+            }
+            // Closes when the newest notes have arrived (`Load::Window(true)`), not before: a
+            // load that fails leaves it, and its button, where they were.
+            FeedMsg::GoToPost => self.feed_update(Pane::Home, FeedMsg::Newest),
             FeedMsg::NextWindow | FeedMsg::Newest => {
                 let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
                     return Task::none();
@@ -1181,14 +1271,73 @@ pub fn view<'a>(home: &'a Home, pane: Pane, accent: Color) -> Element<'a, Messag
         (View::Thread(th), _) => thread_view(f, th, me, accent),
         (View::Profile(p), _) => profile_view(f, p, accent),
     };
-    scrollable(
+    let list = scrollable(
         container(container(content).max_width(t::COLUMN))
             .padding([t::S3, t::S4])
             .width(Length::Fill),
     )
     .id(SCROLL_ID)
-    .height(Length::Fill)
-    .into()
+    .height(Length::Fill);
+    match (&f.posted, pane, &f.view) {
+        (Some(p), Pane::Home, View::Feed) => {
+            let busy = f.older || f.loading;
+            iced::widget::stack![list, posted_banner(p, busy, home.now, accent)].into()
+        }
+        _ => list.into(),
+    }
+}
+
+/// The confirmation, over the top of the list: the list under it doesn't move.
+fn posted_banner<'a>(
+    p: &Posted,
+    busy: bool,
+    now: std::time::Instant,
+    accent: Color,
+) -> Element<'a, Message> {
+    let alpha: f32 = p.shown.interpolate(0.0, 1.0, now);
+    let drop: f32 = p.shown.interpolate(-12.0, 0.0, now);
+    let tone = if p.failed { t::FAILED } else { accent };
+    let fade = move |c: Color| Color {
+        a: c.a * alpha,
+        ..c
+    };
+    let body = row![
+        label(p.words.clone())
+            .size(t::META)
+            .color(fade(if p.failed { t::FAILED } else { t::TEXT }))
+            .width(Length::Fill),
+        button(label("Go to it").size(t::META).color(fade(t::TEXT)))
+            .padding([t::S1, t::S3])
+            .style(t::rail_item(false, tone))
+            .on_press_maybe((!busy).then_some(msg(Pane::Home, FeedMsg::GoToPost))),
+        button(label("×").size(t::META).color(fade(t::QUIET)))
+            .padding([t::S1, t::S2])
+            .style(t::rail_item(false, tone))
+            .on_press(msg(Pane::Home, FeedMsg::ClosePosted)),
+    ]
+    .spacing(t::S2)
+    .align_y(Alignment::Center);
+    let card = container(body)
+        .padding([t::S2, t::S3])
+        .max_width(480)
+        .style(move |_: &iced::Theme| container::Style {
+            background: Some(fade(t::RAISED).into()),
+            border: iced::Border {
+                color: fade(tone),
+                width: 1.0,
+                radius: t::RADIUS.into(),
+            },
+            ..container::Style::default()
+        });
+    // Opaque: a click on its words must never reach a Like or the composer under it.
+    container(iced::widget::opaque(card))
+        .width(Length::Fill)
+        .center_x(Length::Fill)
+        .padding(iced::Padding {
+            top: (t::S3 + drop).max(0.0),
+            ..iced::Padding::ZERO
+        })
+        .into()
 }
 
 fn composer<'a>(

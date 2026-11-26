@@ -137,6 +137,8 @@ struct Home {
     /// "Getting started" instead of the tabs: set when Home first opens with no identity.
     setup: bool,
     settings: settings::State,
+    /// The time animations are drawn at, refreshed every frame only while one runs.
+    now: std::time::Instant,
 }
 
 impl Home {
@@ -200,6 +202,8 @@ enum Message {
     Notified(u64, Conn, Result<Notification, Fail>),
     /// Every `TICK`: redraw and reload the shown tab.
     Tick,
+    /// A frame while an animation runs: its time.
+    Animate(std::time::Instant),
     PassChanged(Typed),
     Unlock,
     Unlocked(Result<(), Fail>),
@@ -703,6 +707,12 @@ impl App {
                 self.lost(e.to_string())
             }
             Message::Tick => Task::batch([self.refresh_tab(), Self::tick()]),
+            Message::Animate(at) => {
+                if let Screen::Home(home) = &mut self.screen {
+                    home.now = at;
+                }
+                Task::none()
+            }
             Message::PassChanged(Typed(s)) => {
                 if let Screen::Unlock { pass, error, .. } = &mut self.screen {
                     // The old buffer is wiped when the Zeroizing it was in drops. iced's own
@@ -822,6 +832,7 @@ impl App {
                     back,
                     setup,
                     settings,
+                    now: std::time::Instant::now(),
                 }));
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
@@ -881,6 +892,11 @@ impl App {
                     if home.setup {
                     } else if home.switcher_open {
                         home.switcher_open = false;
+                    } else if home.tab == Tab::Home
+                        && home.feed.posted.is_some()
+                        && matches!(home.feed.view, feed::View::Feed)
+                    {
+                        home.feed.posted = None;
                     } else if home.tab == Tab::Settings {
                         // A wipe already sent can't be called back.
                         if !home.settings.wiping() {
@@ -1727,11 +1743,26 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        match self.screen {
+        let keys = match self.screen {
             Screen::Home(_) => keyboard::listen().filter_map(shortcut),
             Screen::Create { .. } => keyboard::listen().filter_map(tab_key),
             _ => Subscription::none(),
-        }
+        };
+        // Frames only while something moves: otherwise the window stays idle.
+        let moving = match &self.screen {
+            Screen::Home(h) => h
+                .feed
+                .posted
+                .as_ref()
+                .is_some_and(|p| p.shown.is_animating(h.now)),
+            _ => false,
+        };
+        let animate = if moving {
+            iced::window::frames().map(Message::Animate)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([keys, animate])
     }
 
     fn network(&self) -> Element<'_, Message> {
@@ -3419,5 +3450,117 @@ mod tests {
             Ok(page(&["x"], None)),
         )));
         assert!(ids(&home(&app).feed.notes).is_empty());
+    }
+
+    fn posted_state(app: &mut App, r: Result<Vec<RelayInfo>, Fail>) {
+        let epoch = home(app).feed.epoch;
+        let _ = app.update(Message::Feed(feed::FeedMsg::PostedState(1, epoch, r)));
+    }
+
+    #[test]
+    fn a_post_in_an_older_window_says_where_it_went() {
+        let mut app = app_on_home();
+        loaded(&mut app, feed::Load::Refresh, &named("n", 0..50), Some("c"));
+        // In the newest window the note is on top already: nothing to say.
+        posted_state(&mut app, Ok(vec![]));
+        assert!(home(&app).feed.posted.is_none());
+
+        loaded(
+            &mut app,
+            feed::Load::Window(false),
+            &named("o", 0..50),
+            Some("d"),
+        );
+        posted_state(&mut app, Ok(vec![relay("ws://a.onion", true, true, false)]));
+        let p = home(&app).feed.posted.clone().unwrap();
+        assert_eq!(
+            (p.words.as_str(), p.failed),
+            ("Your note is queued for 1 relay.", false)
+        );
+        // Esc closes it first.
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(home(&app).feed.posted.is_none());
+
+        posted_state(
+            &mut app,
+            Ok(vec![relay("ws://a.onion", true, false, false)]),
+        );
+        let p = home(&app).feed.posted.clone().unwrap();
+        assert!(p.failed && p.words.contains("wasn't queued"), "{}", p.words);
+        let _ = app.update(Message::Feed(feed::FeedMsg::ClosePosted));
+        assert!(home(&app).feed.posted.is_none());
+
+        posted_state(&mut app, Err(Fail::Other("x".into())));
+        assert_eq!(
+            home(&app).feed.posted.as_ref().map(|p| p.words.as_str()),
+            Some("Your note is saved.")
+        );
+        // Back at the newest notes it has done its job.
+        loaded(
+            &mut app,
+            feed::Load::Window(true),
+            &named("n", 0..50),
+            Some("c"),
+        );
+        assert!(home(&app).feed.posted.is_none());
+    }
+
+    #[test]
+    fn go_to_post_closes_it_and_asks_for_the_newest_notes() {
+        let mut app = app_on_home();
+        let (_d, _l, w) = watcher();
+        app.conn = Some(w);
+        loaded(
+            &mut app,
+            feed::Load::Window(false),
+            &named("o", 0..50),
+            Some("d"),
+        );
+        posted_state(&mut app, Ok(vec![]));
+        let _ = app.update(Message::Feed(feed::FeedMsg::GoToPost));
+        let f = &home(&app).feed;
+        assert!(
+            f.posted.is_some() && f.older,
+            "newest window asked for, shown until it comes"
+        );
+        loaded(
+            &mut app,
+            feed::Load::Window(true),
+            &named("n", 0..50),
+            Some("c"),
+        );
+        assert!(home(&app).feed.posted.is_none());
+        loaded(
+            &mut app,
+            feed::Load::Window(false),
+            &named("o", 0..50),
+            Some("d"),
+        );
+        posted_state(&mut app, Ok(vec![]));
+
+        // In a thread, Esc goes back; the confirmation waits on the feed.
+        home_mut(&mut app).feed.view = feed::View::Thread(feed::Thread {
+            id: "o1".into(),
+            notes: vec![],
+            more: false,
+            loading: false,
+            error: None,
+            reply_to: "o1".into(),
+            reply: feed::Compose::default(),
+        });
+        let _ = app.update(Message::CloseSwitcher);
+        let f = &home(&app).feed;
+        assert!(matches!(f.view, feed::View::Feed) && f.posted.is_some());
+
+        // A confirmation for an earlier feed is dropped.
+        let old = home(&app).feed.epoch;
+        let _ = app.update(Message::Select(1));
+        let _ = app.update(Message::Select(0));
+        let _ = app.update(Message::Feed(feed::FeedMsg::PostedState(
+            1,
+            old,
+            Ok(vec![]),
+        )));
+        assert!(home(&app).feed.posted.is_none());
     }
 }
