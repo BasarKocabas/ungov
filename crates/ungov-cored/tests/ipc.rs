@@ -815,6 +815,9 @@ async fn wipe_needs_the_passphrase_then_deletes_everything_and_exits() {
     let file = env.dir.path().join("config/config.toml");
     ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
     ok(&env.sock, "identity.create", json!({})).await;
+    // As if a save had been cut off before its rename.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file.with_extension("toml.new"), "bridges = []").unwrap();
     ok(
         &env.sock,
         "settings.set",
@@ -839,6 +842,7 @@ async fn wipe_needs_the_passphrase_then_deletes_everything_and_exits() {
         .expect("the daemon exits after a wipe")
         .unwrap();
     assert!(!data.exists() && !file.exists());
+    assert!(!file.parent().unwrap().exists(), "its empty folder too");
     assert!(env.dir.path().exists());
     // Until it is gone, nothing can start again on the empty folder.
     assert_eq!(

@@ -181,7 +181,7 @@ pub fn bridges<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
     let can = st.pending.is_none() && changed;
     let col = column![
         text_editor(&st.bridges)
-            .placeholder("obfs4 192.0.2.1:443 0123…ABCD cert=… iat-mode=0")
+            .placeholder("Paste bridge lines here, one per line")
             .on_action(|a| Message::BridgesEdit(feed::EditAction(a)))
             .font(t::MONO)
             .size(t::META)

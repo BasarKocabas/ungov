@@ -930,10 +930,18 @@ impl Daemon {
             Ok(false) => fs::remove_dir(dir),
             Err(e) => Err(e),
         })?;
-        match self.opts.config_path.as_deref() {
-            Some(c) => gone(fs::remove_file(c)),
-            None => Ok(()),
+        let Some(c) = self.opts.config_path.as_deref() else {
+            return Ok(());
+        };
+        // A save cut off before its rename leaves the new file, bridge lines and all.
+        gone(fs::remove_file(c.with_extension("toml.new")))?;
+        gone(fs::remove_file(c))?;
+        // Its folder too, but only if empty (`remove_dir` refuses otherwise); the data is
+        // gone already, so an error here doesn't fail the wipe.
+        if let Some(d) = c.parent() {
+            let _ = fs::remove_dir(d);
         }
+        Ok(())
     }
 
     fn prune(&self, s: &State) {
