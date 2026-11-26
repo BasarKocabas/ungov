@@ -74,6 +74,7 @@
 - Settings, daemon side (task 9 A): `settings.get` / `settings.set` (privacy preset, bridges, retention, saved to `config.toml` and applied at once), retention pruning, `vault.wipe`.
 - Settings screen (task 9 B): privacy preset, bridges, retention, wipe all data; First run offers bridges when Tor can't connect.
 - Live updates, daemon side (task 10 A): `status.subscribe` with `status.changed` and `data.changed` notifications; read timeout and notifications in `ungov_ipc::Client`.
+- Live updates in the app (task 10 B): no more 2 s polling; screens update on `status.changed` and `data.changed`; 120 s read timeout on the shared connection; a 30 s tick keeps relative times current.
 
 ### Phase 3 — Client daemon and social basics
 

@@ -871,7 +871,7 @@ impl App {
                         )
                     });
                 }
-                // Home's list is refreshed on every poll; its paging comes later.
+                // Home's list is refreshed on every `data.changed`; its paging comes later.
                 if pane != Pane::Discover || f.older {
                     return Task::none();
                 }

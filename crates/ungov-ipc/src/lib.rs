@@ -633,11 +633,15 @@ impl Client {
         let line = self.line()?;
         let resp: In =
             serde_json::from_slice(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        // The id first: a late answer to an earlier call (error or not) is never this one's.
+        // Errors about a line the daemon could not read carry no id.
+        if resp.id.is_some_and(|id| id != self.next_id)
+            || (resp.id.is_none() && resp.error.is_none())
+        {
+            return Err(ClientError::Protocol("response id does not match".into()));
+        }
         if let Some(e) = resp.error {
             return Err(e.into());
-        }
-        if resp.id != Some(self.next_id) {
-            return Err(ClientError::Protocol("response id does not match".into()));
         }
         let raw = resp.result.as_deref().map_or("null", RawValue::get);
         serde_json::from_str(raw).map_err(|e| ClientError::Protocol(e.to_string()))
@@ -649,6 +653,12 @@ impl Client {
     pub fn set_read_timeout(&self, t: Option<std::time::Duration>) -> io::Result<()> {
         // One socket under both halves: the option holds for the reader too.
         self.writer.set_read_timeout(t)
+    }
+
+    /// Another handle on the socket, so a reader blocked in [`Client::next_notification`]
+    /// can be woken (`shutdown`) from elsewhere.
+    pub fn try_clone_socket(&self) -> io::Result<UnixStream> {
+        self.writer.try_clone()
     }
 
     /// Turn this connection into a notification stream; returns the status as of now.

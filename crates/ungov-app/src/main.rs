@@ -26,15 +26,22 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
 use ungov_ipc::{
     Client, ClientError, Conversation, Conversations, DmRef, DmSend, IdentityInfo, IdentityRef,
-    Network, NoParams, PassParams, Passphrase, Preset, Published, RelayAdd, RelayInfo, RelayRef,
-    Settings, Status, VaultState, code,
+    Network, NoParams, Notification, PassParams, Passphrase, Preset, Published, RelayAdd,
+    RelayInfo, RelayRef, Settings, Status, VaultState, code,
 };
 use zeroize::Zeroizing;
 
 use theme as t;
 
 const PASS_ID: &str = "passphrase";
-const POLL: Duration = Duration::from_secs(2);
+/// How long a call on the shared connection may wait for its answer: only to notice a daemon
+/// that hangs. The slowest there is `relay.add` / `relay.remove`, which mine the relay list
+/// under the daemon lock (tens of seconds at 24 bits), and other calls may wait behind them;
+/// slow calls use `alone`, without a limit.
+const TIMEOUT: Duration = Duration::from_secs(120);
+/// Redraw (relative times) and reload the shown tab this often, also catching a reload that
+/// was skipped because one was already running when `data.changed` came.
+const TICK: Duration = Duration::from_secs(30);
 // Display limits for outside text (sanitiser bounds).
 const NAME_CHARS: usize = 64;
 const NOTE_CHARS: usize = 4000;
@@ -44,7 +51,31 @@ const REASON_CHARS: usize = 120;
 // shortcut: one blocking Client behind a Mutex, requests serialised; fine because the daemon
 // serialises requests too (DECISIONS 10.6). Calls run on threads of their own (`off_ui`).
 #[derive(Clone)]
-struct Conn(Arc<Mutex<Client>>);
+/// `None` once a call on it failed with an I/O or protocol error (a timeout among them):
+/// calls queued behind it fail at once instead of reading a late answer as theirs.
+struct Conn(Arc<Mutex<Option<Client>>>);
+
+impl Conn {
+    fn new(c: Client) -> Self {
+        Conn(Arc::new(Mutex::new(Some(c))))
+    }
+
+    /// Run `f` on the client; an I/O or protocol failure retires it.
+    fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T, ClientError>) -> Result<T, Fail> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| Fail::Gone("client lock poisoned".into()))?;
+        let c = slot
+            .as_mut()
+            .ok_or_else(|| Fail::Gone("the connection failed earlier".into()))?;
+        let r = f(c);
+        if matches!(r, Err(ClientError::Io(_) | ClientError::Protocol(_))) {
+            *slot = None;
+        }
+        r.map_err(Fail::from)
+    }
+}
 
 impl std::fmt::Debug for Conn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,14 +87,14 @@ struct App {
     socket: PathBuf,
     conn: Option<Conn>,
     status: Option<Status>,
-    polling: bool,
     screen: Screen,
     /// Goes up on every lock; an identity list asked for before the last lock is dropped.
     epoch: u64,
-    /// Goes up on every connection: a status poll still running on a dead connection (calls
-    /// run off the UI thread, so one can outlive it by a poll interval) must not tear down
-    /// the new one.
+    /// Goes up on every connection: a notification read still running on a dead connection
+    /// (calls run off the UI thread, so one can outlive it) must not tear down the new one.
     link: u64,
+    /// The notification socket, to wake its blocked reader when the connection is left.
+    watching: Option<std::os::unix::net::UnixStream>,
     /// A `vault.wipe` is with the daemon: its answer counts whatever the screen.
     wiping: bool,
 }
@@ -163,7 +194,12 @@ struct Ident {
 enum Message {
     Retry,
     Connected(Result<(Conn, Status), String>),
-    Polled(u64, Result<Status, Fail>),
+    /// The notification connection is open (`status.subscribe`), with the status as of now.
+    Watching(u64, Result<(Conn, Status), Fail>),
+    /// One notification, read on the connection it came with; reading goes on from there.
+    Notified(u64, Conn, Result<Notification, Fail>),
+    /// Every `TICK`: redraw and reload the shown tab.
+    Tick,
     PassChanged(Typed),
     Unlock,
     Unlocked(Result<(), Fail>),
@@ -254,6 +290,15 @@ impl From<ClientError> for Fail {
             ClientError::Rpc(e) if e.code == code::LOCKED => Fail::Locked,
             ClientError::Rpc(e) if e.code == code::WRONG_PASSPHRASE => Fail::WrongPassphrase,
             ClientError::Rpc(e) => Fail::Other(text::line(&e.message, REASON_CHARS)),
+            // The read timeout of the shared connection (see `TIMEOUT`).
+            ClientError::Io(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Fail::Gone(format!("it didn't answer within {} s", TIMEOUT.as_secs()))
+            }
             e @ (ClientError::Io(_) | ClientError::Protocol(_)) => Fail::Gone(e.to_string()),
         }
     }
@@ -280,13 +325,7 @@ where
     R: serde::de::DeserializeOwned + Send + 'static,
 {
     let conn = conn.clone();
-    let work = off_ui(move || {
-        let mut c = conn
-            .0
-            .lock()
-            .map_err(|_| Fail::Gone("client lock poisoned".into()))?;
-        c.call(method, &params).map_err(Fail::from)
-    });
+    let work = off_ui(move || conn.with(|c| c.call(method, &params)));
     async move {
         work.await
             .unwrap_or_else(|| Err(Fail::Gone(WORKER_GONE.into())))
@@ -339,13 +378,13 @@ impl App {
             socket,
             conn: None,
             status: None,
-            polling: false,
             screen: Screen::Connecting,
             epoch: 0,
             link: 0,
             wiping: false,
+            watching: None,
         };
-        let task = app.connect();
+        let task = Task::batch([app.connect(), Self::tick()]);
         (app, task)
     }
 
@@ -353,10 +392,14 @@ impl App {
         let socket = self.socket.clone();
         let work = off_ui(move || {
             let mut c = Client::connect(&socket).map_err(|e| e.to_string())?;
+            // A daemon that stops answering must not hold this connection for ever: after a
+            // timeout the connection is dropped (`lost`), never reused.
+            c.set_read_timeout(Some(TIMEOUT))
+                .map_err(|e| e.to_string())?;
             let status: Status = c
                 .call("status.get", &NoParams {})
                 .map_err(|e| e.to_string())?;
-            Ok((Conn(Arc::new(Mutex::new(c))), status))
+            Ok((Conn::new(c), status))
         });
         Task::perform(
             async move { work.await.unwrap_or_else(|| Err(WORKER_GONE.into())) },
@@ -364,32 +407,46 @@ impl App {
         )
     }
 
-    fn poll(&mut self) -> Task<Message> {
-        let Some(conn) = &self.conn else {
-            return Task::none();
-        };
-        if self.polling {
-            return Task::none();
-        }
-        self.polling = true;
-        let link = self.link;
-        let conn = conn.clone();
-        // shortcut: polls status.get every 2 s; switch to status.subscribe when it exists.
-        // The wait and the call both run off the UI thread (see `off_ui`).
+    /// Open the notification connection (guide 10.6): no polling, the daemon says when the
+    /// status or the data changed. No read timeout there: silence is normal.
+    fn watch(&self) -> Task<Message> {
+        let (socket, link) = (self.socket.clone(), self.link);
         let work = off_ui(move || {
-            std::thread::sleep(POLL);
-            let mut c = conn
-                .0
-                .lock()
-                .map_err(|_| Fail::Gone("client lock poisoned".into()))?;
-            c.call("status.get", &NoParams {}).map_err(Fail::from)
+            let mut c = Client::connect(&socket).map_err(|e| Fail::Gone(e.to_string()))?;
+            let status = c.subscribe().map_err(Fail::from)?;
+            Ok((Conn::new(c), status))
         });
         Task::perform(
             async move {
                 work.await
                     .unwrap_or_else(|| Err(Fail::Gone(WORKER_GONE.into())))
             },
-            move |r| Message::Polled(link, r),
+            move |r| Message::Watching(link, r),
+        )
+    }
+
+    fn tick() -> Task<Message> {
+        Task::perform(off_ui(|| std::thread::sleep(TICK)), |_| Message::Tick)
+    }
+
+    /// Stop reading notifications on the old socket: its reader wakes with an error, dropped
+    /// by the connection number.
+    fn unwatch(&mut self) {
+        if let Some(s) = self.watching.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Wait for the next notification, off the UI thread.
+    fn next(link: u64, watcher: Conn) -> Task<Message> {
+        let on = watcher.clone();
+        let work = off_ui(move || on.with(Client::next_notification));
+        Task::perform(
+            async move {
+                work.await
+                    .unwrap_or_else(|| Err(Fail::Gone(WORKER_GONE.into())))
+            },
+            move |r| Message::Notified(link, watcher.clone(), r),
         )
     }
 
@@ -592,6 +649,9 @@ impl App {
     fn lost(&mut self, why: String) -> Task<Message> {
         self.conn = None;
         self.status = None;
+        // Whatever is still in flight on the old connections is now stale.
+        self.link += 1;
+        self.unwatch();
         if matches!(self.screen, Screen::WipeFailed(_)) {
             return Task::none();
         }
@@ -606,28 +666,43 @@ impl App {
                 self.connect()
             }
             Message::Connected(Ok((conn, status))) => {
+                self.unwatch();
                 self.conn = Some(conn);
                 self.link += 1;
-                self.polling = false;
                 let vault = status.vault;
                 self.status = Some(status);
-                Task::batch([self.follow_vault(vault), self.poll()])
+                Task::batch([self.follow_vault(vault), self.watch()])
             }
             Message::Connected(Err(e)) => self.lost(e),
-            // A poll from an earlier connection: its answer says nothing about this one.
-            Message::Polled(link, _) if link != self.link => Task::none(),
-            Message::Polled(_, r) => {
-                self.polling = false;
-                match r {
-                    Ok(status) => {
-                        let vault = status.vault;
-                        self.status = Some(status);
-                        Task::batch([self.follow_vault(vault), self.poll(), self.refresh_tab()])
-                    }
-                    Err(Fail::Gone(e)) => self.lost(e),
-                    Err(_) => self.poll(),
-                }
+            // From an earlier connection: says nothing about this one.
+            Message::Watching(link, _) | Message::Notified(link, ..) if link != self.link => {
+                Task::none()
             }
+            Message::Watching(link, Ok((watcher, status)))
+            | Message::Notified(link, watcher, Ok(Notification::Status(status))) => {
+                if self.watching.is_none() {
+                    // Not yet read from: the lock is free.
+                    self.watching = watcher
+                        .0
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.as_ref().and_then(|c| c.try_clone_socket().ok()));
+                }
+                let vault = status.vault;
+                self.status = Some(status);
+                Task::batch([
+                    self.follow_vault(vault),
+                    self.refresh_tab(),
+                    Self::next(link, watcher),
+                ])
+            }
+            Message::Notified(link, watcher, Ok(Notification::Data)) => {
+                Task::batch([self.refresh_tab(), Self::next(link, watcher)])
+            }
+            Message::Watching(_, Err(e)) | Message::Notified(_, _, Err(e)) => {
+                self.lost(e.to_string())
+            }
+            Message::Tick => Task::batch([self.refresh_tab(), Self::tick()]),
             Message::PassChanged(Typed(s)) => {
                 if let Screen::Unlock { pass, error, .. } = &mut self.screen {
                     // The old buffer is wiped when the Zeroizing it was in drops. iced's own
@@ -972,7 +1047,7 @@ impl App {
                     text: text.0.clone(),
                 };
                 // Finding the inbox over Tor and the proof of work can take tens of seconds: a
-                // connection of its own keeps polling and other calls from waiting behind it.
+                // connection of its own keeps other calls from waiting behind it.
                 Task::perform(alone(self.socket.clone(), "dm.send", params), move |r| {
                     Message::Sent(identity, contact.clone(), text.clone(), r)
                 })
@@ -1100,7 +1175,7 @@ impl App {
             // Leaving Home drops its identities and notes.
             Message::Locked(Ok(())) => self.follow_vault(VaultState::Locked),
             Message::Locked(Err(Fail::Gone(e))) => self.lost(e),
-            // The next poll shows the true vault state.
+            // The next `status.changed` shows the true vault state.
             Message::Locked(Err(_)) => Task::none(),
             Message::CreatePass(Typed(s)) => {
                 if let Screen::Create { pass, error, .. } = &mut self.screen {
@@ -1153,7 +1228,7 @@ impl App {
                     *busy = false;
                     *error = Some(e.to_string());
                 }
-                // Another client may have created it meanwhile: the next poll follows the vault.
+                // Another client may have created it meanwhile: `status.changed` follows the vault.
                 operation::focus(setup::PASS_ID)
             }
             Message::FocusNext(true) => operation::focus_next(),
@@ -1421,7 +1496,7 @@ impl App {
                 let secret = SecretString::from(p.pass.as_str());
                 p.pass = Zeroizing::default();
                 let (id, epoch, socket) = (p.id, self.epoch, self.socket.clone());
-                // scrypt in the daemon: a connection of its own, so polling goes on meanwhile.
+                // scrypt in the daemon: a connection of its own, so other calls go on meanwhile.
                 match p.kind {
                     ident::Kind::Export => {
                         let params = ungov_ipc::IdentityExport {
@@ -1979,11 +2054,11 @@ mod tests {
             socket: PathBuf::new(),
             conn: None,
             status: None,
-            polling: false,
             screen: Screen::Connecting,
             epoch: 0,
             link: 0,
             wiping: false,
+            watching: None,
         };
         let _ = app.update(Message::Identities(0, Ok(vec![info(1), info(2)])));
         app
@@ -2170,7 +2245,7 @@ mod tests {
         );
         let _ = app.update(Message::Conversations(1, empty()));
         assert!(home(&app).messages.empty_hint());
-        home_mut(&mut app).messages.list_loading = true; // a poll's refresh in flight
+        home_mut(&mut app).messages.list_loading = true; // a refresh in flight
         assert!(home(&app).messages.empty_hint());
     }
 
@@ -2503,14 +2578,97 @@ mod tests {
         assert_eq!(iced::futures::executor::block_on(work), Some(7));
     }
 
+    /// A real (idle) notification connection, for messages that carry one.
+    fn watcher() -> (tempfile::TempDir, std::os::unix::net::UnixListener, Conn) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let c = Client::connect(&path).unwrap();
+        (dir, listener, Conn::new(c))
+    }
+
     #[test]
-    fn a_poll_from_a_dead_connection_leaves_the_new_one_alone() {
+    fn notifications_from_a_dead_connection_leave_the_new_one_alone() {
         let mut app = app_on_home();
         app.link = 2;
-        let _ = app.update(Message::Polled(1, Err(Fail::Gone("old socket".into()))));
+        let (_d, _l, w) = watcher();
+        let _ = app.update(Message::Watching(1, Err(Fail::Gone("old socket".into()))));
+        let _ = app.update(Message::Notified(
+            1,
+            w.clone(),
+            Err(Fail::Gone("old socket".into())),
+        ));
         assert!(matches!(app.screen, Screen::Home(_)));
-        let _ = app.update(Message::Polled(2, Err(Fail::Gone("this socket".into()))));
+        let _ = app.update(Message::Notified(
+            2,
+            w,
+            Err(Fail::Gone("this socket".into())),
+        ));
         assert!(matches!(app.screen, Screen::NoDaemon(_)));
+    }
+
+    #[test]
+    fn status_and_data_notifications_drive_the_screens() {
+        let mut app = app_on_home();
+        let (_d, _l, w) = watcher();
+        let _ = app.update(Message::Tab(Tab::Relays));
+        let _ = app.update(Message::Notified(
+            app.link,
+            w.clone(),
+            Ok(Notification::Data),
+        ));
+        assert_eq!(
+            home(&app).tab,
+            Tab::Relays,
+            "data only reloads what is shown"
+        );
+        let locked = Status {
+            vault: VaultState::Locked,
+            network: Network::Off,
+        };
+        let _ = app.update(Message::Notified(
+            app.link,
+            w,
+            Ok(Notification::Status(locked.clone())),
+        ));
+        assert!(matches!(app.screen, Screen::Unlock { .. }));
+        assert_eq!(app.status, Some(locked));
+    }
+
+    #[test]
+    fn nothing_from_before_a_lost_connection_counts() {
+        let mut app = app_on_home();
+        let (_d, _l, w) = watcher();
+        let old = app.link;
+        let _ = app.lost("timed out".into());
+        // The old notification connection was still open: its news must not bring a dead
+        // Unlock screen over "No daemon".
+        let locked = Status {
+            vault: VaultState::Locked,
+            network: Network::Off,
+        };
+        let _ = app.update(Message::Notified(old, w, Ok(Notification::Status(locked))));
+        assert!(matches!(app.screen, Screen::NoDaemon(_)));
+    }
+
+    #[test]
+    fn a_failed_connection_is_never_used_again() {
+        let (_d, listener, w) = watcher();
+        drop(listener.accept().unwrap()); // the daemon side closes
+        let r: Result<Status, Fail> = w.with(|c| c.call("status.get", &NoParams {}));
+        assert!(matches!(r, Err(Fail::Gone(_))));
+        let r: Result<Status, Fail> = w.with(|c| c.call("status.get", &NoParams {}));
+        assert!(
+            matches!(&r, Err(Fail::Gone(e)) if e.contains("failed earlier")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_stops_answering_is_lost_after_the_timeout() {
+        let e = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let f = Fail::from(ClientError::Io(e));
+        assert!(matches!(&f, Fail::Gone(w) if w.contains("120 s")), "{f:?}");
     }
 
     #[test]
@@ -2910,11 +3068,11 @@ mod tests {
             socket: PathBuf::new(),
             conn: None,
             status: None,
-            polling: false,
             screen: Screen::Connecting,
             epoch: 0,
             link: 0,
             wiping: false,
+            watching: None,
         };
         let _ = app.follow_vault(VaultState::None);
         app
@@ -3115,7 +3273,7 @@ mod tests {
         ))));
         assert!(matches!(&app.screen, Screen::WipeFailed(w) if w.contains("some files")));
         // The daemon's exit that follows does not replace it.
-        let _ = app.update(Message::Polled(app.link, Err(Fail::Gone("eof".into()))));
+        let _ = app.update(Message::Watching(app.link, Err(Fail::Gone("eof".into()))));
         assert!(matches!(app.screen, Screen::WipeFailed(_)));
     }
 

@@ -133,7 +133,7 @@ pub fn view<'a>(
         ]
         .spacing(t::S1)
         .into(),
-        // Off: the poll from before the vault existed, or Tor about to start.
+        // Off: the status from before the vault existed, or Tor about to start.
         None | Some(Network::Off) => small("Starting…", t::QUIET),
         Some(Network::Offline { reason }) => column![
             small(
