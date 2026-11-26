@@ -1,9 +1,14 @@
 //! Desktop UI (phase 5): an IPC client of `ungov-cored`. Holds no keys, opens no network
 //! connections (INV-2). Fonts: see `fonts.rs`.
 
+#[cfg(all(feature = "dev", not(debug_assertions)))]
+compile_error!("INV-11: the `dev` feature must never be enabled in a release build");
+
 mod dm;
 mod feed;
 mod fonts;
+#[cfg(feature = "dev")]
+mod frames;
 mod ident;
 mod identicon;
 mod relays;
@@ -204,6 +209,9 @@ enum Message {
     Tick,
     /// A frame while an animation runs: its time.
     Animate(std::time::Instant),
+    /// Dev only: a frame was drawn (frame-time measurement).
+    #[cfg(feature = "dev")]
+    Frame(std::time::Instant),
     PassChanged(Typed),
     Unlock,
     Unlocked(Result<(), Fail>),
@@ -711,6 +719,11 @@ impl App {
                 if let Screen::Home(home) = &mut self.screen {
                     home.now = at;
                 }
+                Task::none()
+            }
+            #[cfg(feature = "dev")]
+            Message::Frame(at) => {
+                frames::tick(at);
                 Task::none()
             }
             Message::PassChanged(Typed(s)) => {
@@ -1762,7 +1775,7 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([keys, animate])
+        Subscription::batch([keys, animate, frame_log()])
     }
 
     fn network(&self) -> Element<'_, Message> {
@@ -1915,6 +1928,17 @@ fn body(home: &Home) -> Element<'_, Message> {
     )
     .height(Length::Fill)
     .into()
+}
+
+/// Dev only: every frame, for the frame-time log (`frames.rs`).
+#[cfg(feature = "dev")]
+fn frame_log() -> Subscription<Message> {
+    iced::window::frames().map(Message::Frame)
+}
+
+#[cfg(not(feature = "dev"))]
+fn frame_log() -> Subscription<Message> {
+    Subscription::none()
 }
 
 fn hint(words: &str) -> Element<'_, Message> {

@@ -76,6 +76,7 @@
 - Live updates, daemon side (task 10 A): `status.subscribe` with `status.changed` and `data.changed` notifications; read timeout and notifications in `ungov_ipc::Client`.
 - Live updates in the app (task 10 B): no more 2 s polling; screens update on `status.changed` and `data.changed`; 120 s read timeout on the shared connection; a 30 s tick keeps relative times current.
 - Paging on Home (task 11 A): older notes load as the end of the list nears, in windows of 300 notes; refreshes re-read what is shown; a post made in an older window is confirmed with a "Go to it".
+- Measurement tooling (task 11 B): a seed example for a 100,000-note test vault, a dev-only frame-time log, a `measure` build profile.
 
 ### Phase 3 — Client daemon and social basics
 

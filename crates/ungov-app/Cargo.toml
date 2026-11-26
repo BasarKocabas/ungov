@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# INV-11: the frame-time log (phase 5 measurement). Never in release; build it with
+# `--profile measure`.
+dev = []
+
 [dependencies]
 ungov-ipc.workspace = true
 secrecy.workspace = true
