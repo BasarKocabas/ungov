@@ -2,15 +2,39 @@
 //! percentile. Subscribing to frames redraws on every one, so each frame runs update, view,
 //! layout and draw: a worst case. Gaps over `IDLE` are pauses, not frames, and are left out.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_millis(250);
 const REPORT_EVERY: usize = 600;
 
 static FRAMES: Mutex<(Option<Instant>, Vec<Duration>)> = Mutex::new((None, Vec::new()));
+static START: OnceLock<Instant> = OnceLock::new();
+/// Cold start: 0 waiting, 1 Home's first page arrived, 2 reported.
+static FEED: AtomicU8 = AtomicU8::new(0);
+
+/// Process start, for the cold-start time (guide 13, phase 5: under one second).
+pub fn start() {
+    let _ = START.set(Instant::now());
+}
+
+/// Home's first page with notes is in: the next frame draws it.
+pub fn feed_ready() {
+    let _ = FEED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+}
 
 pub fn tick(now: Instant) {
+    if FEED
+        .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+        && let Some(start) = START.get()
+    {
+        eprintln!(
+            "cold start: {} ms to a drawn feed",
+            (now - *start).as_millis()
+        );
+    }
     let Ok(mut f) = FRAMES.lock() else {
         return;
     };

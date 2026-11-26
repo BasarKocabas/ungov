@@ -2134,6 +2134,8 @@ fn centred<'a>(content: Column<'a, Message>) -> Element<'a, Message> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "dev")]
+    frames::start();
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some("--font-self-test".as_ref()) {

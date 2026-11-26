@@ -582,6 +582,10 @@ impl App {
                     page.notes.into_iter().map(|n| note_view(n, &me)).collect();
                 match load {
                     Load::Refresh => {
+                        #[cfg(feature = "dev")]
+                        if !notes.is_empty() {
+                            crate::frames::feed_ready();
+                        }
                         f.notes = Notes::Loaded(notes);
                         f.next = page.next;
                     }
