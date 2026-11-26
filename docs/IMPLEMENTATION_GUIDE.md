@@ -707,7 +707,7 @@ Initial method set (extend per phase):
 | DMs (phase 4) | `dm.conversations`, `dm.messages`, `dm.send` |
 | Groups (phase 6) | `group.list`, `group.create`, `group.invite`, `group.leave`, `group.messages`, `group.send`, `channel.*` |
 | Communities (phase 7) | `community.list`, `community.create`, `community.posts`, `community.post`, `community.moderate`, `community.view.set` |
-| Notifications | `feed.updated`, `thread.updated`, `dm.message`, `group.message`, `status.changed`, `outbox.changed` |
+| Notifications | `status.changed`, `data.changed` (phase 5: one coalesced "the database changed"; per-topic ones such as `feed.updated`, `dm.message`, `group.message` when a client needs them) |
 
 Pagination uses opaque cursors. All calls that act for an identity take its ID explicitly.
 

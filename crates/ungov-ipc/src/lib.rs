@@ -572,6 +572,16 @@ pub enum ClientError {
     Protocol(String),
 }
 
+/// What a `status.subscribe` connection carries after its reply (guide 10.6). Changes are
+/// coalesced: at most one of each per second.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notification {
+    /// `status.changed`: the vault or network state is now this.
+    Status(Status),
+    /// `data.changed`: something in the database changed; reload what is shown.
+    Data,
+}
+
 /// Blocking client; one request at a time.
 pub struct Client {
     reader: BufReader<UnixStream>,
@@ -620,6 +630,60 @@ impl Client {
         buf.push(b'\n');
         self.writer.write_all(&buf)?;
 
+        let line = self.line()?;
+        let resp: In =
+            serde_json::from_slice(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if let Some(e) = resp.error {
+            return Err(e.into());
+        }
+        if resp.id != Some(self.next_id) {
+            return Err(ClientError::Protocol("response id does not match".into()));
+        }
+        let raw = resp.result.as_deref().map_or("null", RawValue::get);
+        serde_json::from_str(raw).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+
+    /// A call that waits longer than `t` for its answer fails with an I/O error; the
+    /// connection must then be dropped, as the late answer would be read as the next one's.
+    /// `None`: wait for ever.
+    pub fn set_read_timeout(&self, t: Option<std::time::Duration>) -> io::Result<()> {
+        // One socket under both halves: the option holds for the reader too.
+        self.writer.set_read_timeout(t)
+    }
+
+    /// Turn this connection into a notification stream; returns the status as of now.
+    /// Afterwards use only [`Client::next_notification`].
+    pub fn subscribe(&mut self) -> Result<Status, ClientError> {
+        self.call("status.subscribe", &NoParams {})
+    }
+
+    /// Block until the next notification. Unknown ones are skipped.
+    pub fn next_notification(&mut self) -> Result<Notification, ClientError> {
+        #[derive(Deserialize)]
+        struct In {
+            method: String,
+            #[serde(default)]
+            params: Option<Box<RawValue>>,
+        }
+        loop {
+            let line = self.line()?;
+            let n: In =
+                serde_json::from_slice(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
+            match n.method.as_str() {
+                "data.changed" => return Ok(Notification::Data),
+                "status.changed" => {
+                    let raw = n.params.as_deref().map_or("null", RawValue::get);
+                    let s = serde_json::from_str(raw)
+                        .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                    return Ok(Notification::Status(s));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One line from the daemon, at most [`MAX_LINE`] bytes.
+    fn line(&mut self) -> Result<Vec<u8>, ClientError> {
         let mut line = Vec::new();
         (&mut self.reader)
             .take(MAX_LINE as u64 + 1)
@@ -631,16 +695,7 @@ impl Client {
                 "response too long or cut off".into()
             }));
         }
-        let resp: In =
-            serde_json::from_slice(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        if let Some(e) = resp.error {
-            return Err(e.into());
-        }
-        if resp.id != Some(self.next_id) {
-            return Err(ClientError::Protocol("response id does not match".into()));
-        }
-        let raw = resp.result.as_deref().map_or("null", RawValue::get);
-        serde_json::from_str(raw).map_err(|e| ClientError::Protocol(e.to_string()))
+        Ok(line)
     }
 }
 
@@ -822,6 +877,51 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_str::<IdentityCreate>(r#"{"lable":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn notifications_and_read_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            assert!(line.contains("status.subscribe"));
+            let status = Status {
+                vault: VaultState::Locked,
+                network: Network::Off,
+            };
+            let lines = [
+                response_line(Some(1), Ok(status)),
+                r#"{"jsonrpc":"2.0","method":"later.thing","params":{}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"data.changed"}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"status.changed","params":{"vault":"unlocked","network":{"state":"ready"}}}"#.into(),
+            ];
+            for l in lines {
+                w.write_all(format!("{l}\n").as_bytes()).unwrap();
+            }
+            // Then silence, until the client gives up.
+            let _ = r.read_line(&mut line);
+        });
+        let mut c = Client::connect(&path).unwrap();
+        assert_eq!(c.subscribe().unwrap().vault, VaultState::Locked);
+        assert_eq!(c.next_notification().unwrap(), Notification::Data);
+        assert_eq!(
+            c.next_notification().unwrap(),
+            Notification::Status(Status {
+                vault: VaultState::Unlocked,
+                network: Network::Ready
+            })
+        );
+        c.set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        assert!(matches!(c.next_notification(), Err(ClientError::Io(_))));
+        drop(c);
+        server.join().unwrap();
     }
 
     #[test]

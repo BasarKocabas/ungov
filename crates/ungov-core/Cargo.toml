@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 ungov-proto.workspace = true
 nostr.workspace = true
-rusqlite = { workspace = true, features = ["bundled-sqlcipher", "cache"] }
+rusqlite = { workspace = true, features = ["bundled-sqlcipher", "cache", "hooks"] }
 argon2 = { workspace = true, default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { workspace = true, default-features = false, features = ["alloc", "zeroize"] }
 hkdf.workspace = true

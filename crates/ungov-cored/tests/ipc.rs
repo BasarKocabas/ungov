@@ -868,3 +868,70 @@ async fn wipe_leaves_files_it_did_not_make() {
         "mine"
     );
 }
+
+/// Read lines from a subscribed connection until `want` matches one, or `secs` pass.
+async fn wait_for(s: &mut BufReader<UnixStream>, want: &str, secs: u64) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        s.get_ref().set_read_timeout(Some(left)).unwrap();
+        let mut line = String::new();
+        let got = tokio::task::block_in_place(|| s.read_line(&mut line));
+        match got {
+            Ok(0) | Err(_) => return None,
+            Ok(_) if line.contains(want) => return Some(line),
+            Ok(_) => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscribers_hear_of_status_and_data_changes() {
+    let env = start(me());
+    let sock = UnixStream::connect(&env.sock).unwrap();
+    let mut sub = BufReader::new(sock.try_clone().unwrap());
+    (&sock)
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status.subscribe\"}\n")
+        .unwrap();
+    let reply = wait_for(&mut sub, "\"id\":1", 2).await.unwrap();
+    assert!(reply.contains("\"vault\":\"none\""), "{reply}");
+    // Nothing changed, nothing said.
+    assert!(wait_for(&mut sub, "jsonrpc", 2).await.is_none());
+
+    ok(&env.sock, "vault.create", json!({"passphrase": "pw"})).await;
+    let line = wait_for(&mut sub, "status.changed", 3).await.unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["params"]["vault"], "unlocked");
+    assert!(v.get("id").is_none(), "a notification has no id");
+
+    ok(&env.sock, "identity.create", json!({})).await;
+    assert!(wait_for(&mut sub, "data.changed", 3).await.is_some());
+
+    ok(&env.sock, "vault.lock", json!({})).await;
+    let line = wait_for(&mut sub, "status.changed", 3).await.unwrap();
+    assert!(line.contains("\"vault\":\"locked\""), "{line}");
+
+    // Anything sent on a subscribed connection ends it.
+    (&sock).write_all(b"x\n").unwrap();
+    sub.get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut rest = String::new();
+    let closed = tokio::task::block_in_place(|| sub.read_line(&mut rest));
+    assert_eq!(closed.unwrap(), 0, "the daemon closed it");
+
+    // Bytes sent together with the subscribe end it too.
+    let sock = UnixStream::connect(&env.sock).unwrap();
+    let mut sub = BufReader::new(sock.try_clone().unwrap());
+    (&sock)
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status.subscribe\"}\nx\n")
+        .unwrap();
+    assert!(wait_for(&mut sub, "\"id\":1", 2).await.is_some());
+    sub.get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut rest = String::new();
+    let closed = tokio::task::block_in_place(|| sub.read_line(&mut rest));
+    assert_eq!(closed.unwrap(), 0, "the daemon closed it");
+    env.daemon.shutdown().await;
+}

@@ -21,7 +21,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::block_in_place;
 use ungov_core::social;
 use ungov_core::sync::EngineConfig;
@@ -85,6 +85,61 @@ pub struct Daemon {
     /// reply has been written.
     wiped: AtomicBool,
     exit: Notify,
+    /// Goes up after every request that took the state lock, and when Tor's status moves:
+    /// subscribers then recompute the status and send it if it changed.
+    bump: watch::Sender<u64>,
+}
+
+/// What the connection does once a reply is written.
+enum After {
+    Reply,
+    /// `vault.wipe` ran: the daemon exits.
+    Exit,
+    /// `status.subscribe`: from now on only notifications, starting from these.
+    Subscribe(Watch),
+}
+
+/// What a subscriber watches, taken under the state lock together with the status it was told.
+struct Watch {
+    bump: watch::Receiver<u64>,
+    data: watch::Receiver<u64>,
+    told: Status,
+}
+
+/// Bursts (a sync, a restart) become one notification of each kind per interval.
+const COALESCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Bumps on drop, so every way out of a locked request counts, errors too.
+struct Bumped<'a>(&'a watch::Sender<u64>);
+
+impl Drop for Bumped<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+fn status(s: &State) -> Status {
+    let vault = if !s.core.is_locked() {
+        VaultState::Unlocked
+    } else if s.core.has_vault() {
+        VaultState::Locked
+    } else {
+        VaultState::None
+    };
+    let network = match &s.transport {
+        None => match &s.tor_error {
+            Some(reason) if !s.core.is_locked() => Network::Offline {
+                reason: reason.clone(),
+            },
+            _ => Network::Off,
+        },
+        Some(t) => match t.status().borrow().clone() {
+            TransportStatus::Bootstrapping { percent } => Network::Bootstrapping { percent },
+            TransportStatus::Ready => Network::Ready,
+            TransportStatus::Offline { reason } => Network::Offline { reason },
+        },
+    };
+    Status { vault, network }
 }
 
 /// All requests go through this one lock, so they run one at a time; that also keeps two
@@ -257,6 +312,7 @@ impl Daemon {
             }),
             wiped: AtomicBool::new(false),
             exit: Notify::new(),
+            bump: watch::Sender::new(0),
         }))
     }
 
@@ -347,22 +403,75 @@ impl Daemon {
             let line = Zeroizing::new(pending[..pos].to_vec());
             // Shifts the rest down in place; the spare capacity is wiped when `pending` drops.
             pending.drain(..=pos);
-            let mut exit = false;
-            let reply = self.handle(&line, &mut exit).await;
+            let mut after = After::Reply;
+            let reply = self.handle(&line, &mut after).await;
             let sent = w.write_all(format!("{reply}\n").as_bytes()).await;
-            // Only the connection that wiped: its reply is written before the daemon exits.
-            if exit {
-                self.exit.notify_one();
-                return;
+            match after {
+                // Only the connection that wiped: its reply is written before the daemon exits.
+                After::Exit => {
+                    self.exit.notify_one();
+                    return;
+                }
+                After::Subscribe(watch) if sent.is_ok() => {
+                    // Anything sent after the subscribe ends it, already-read bytes too.
+                    if !pending.is_empty() {
+                        return;
+                    }
+                    // The read buffers may hold an earlier passphrase: gone before a
+                    // subscription that can last for days.
+                    drop((pending, chunk, line));
+                    return self.notify(r, w, watch).await;
+                }
+                _ if sent.is_err() => return,
+                _ => {}
             }
-            if sent.is_err() {
+        }
+    }
+
+    /// A subscribed connection: `status.changed` when the status differs from what the
+    /// client was last told, `data.changed` when the database changed, each at most once
+    /// per [`COALESCE`]. Ends when the client closes or sends anything.
+    async fn notify(
+        &self,
+        mut r: tokio::net::unix::OwnedReadHalf,
+        mut w: tokio::net::unix::OwnedWriteHalf,
+        mut watch: Watch,
+    ) {
+        let mut byte = [0u8; 1];
+        loop {
+            // `changed` marks what it saw as seen: remember which one woke us.
+            let mut data = tokio::select! {
+                c = watch.bump.changed() => if c.is_err() { return } else { false },
+                c = watch.data.changed() => if c.is_err() { return } else { true },
+                _ = r.read(&mut byte) => return,
+            };
+            tokio::select! {
+                () = tokio::time::sleep(COALESCE) => {}
+                _ = r.read(&mut byte) => return,
+            }
+            data |= watch.data.has_changed().unwrap_or(false);
+            watch.data.mark_unchanged();
+            watch.bump.mark_unchanged();
+            let now = status(&*self.state.lock().await);
+            let mut out = String::new();
+            if now != watch.told {
+                let note = serde_json::json!({
+                    "jsonrpc": "2.0", "method": "status.changed", "params": now
+                });
+                out.push_str(&format!("{note}\n"));
+                watch.told = now;
+            }
+            if data {
+                out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"data.changed\"}\n");
+            }
+            if !out.is_empty() && w.write_all(out.as_bytes()).await.is_err() {
                 return;
             }
         }
     }
 
     /// One request line to one response line.
-    async fn handle(&self, line: &[u8], exit: &mut bool) -> String {
+    async fn handle(&self, line: &[u8], after: &mut After) -> String {
         let Ok(text) = std::str::from_utf8(line) else {
             return ungov_ipc::response_line::<()>(None, Err(err(code::PARSE, "not UTF-8")));
         };
@@ -379,7 +488,7 @@ impl Daemon {
         let result = if req.jsonrpc != "2.0" {
             Err(err(code::INVALID_REQUEST, "jsonrpc must be 2.0"))
         } else {
-            self.call(req.method, req.params, exit).await
+            self.call(req.method, req.params, after).await
         };
         let line = ungov_ipc::response_line(Some(req.id), result);
         if line.len() > MAX_LINE {
@@ -393,7 +502,7 @@ impl Daemon {
         &self,
         method: &str,
         p: Option<&RawValue>,
-        exit: &mut bool,
+        after: &mut After,
     ) -> Result<Value, RpcError> {
         if self.wiped.load(Ordering::SeqCst) {
             return Err(err(
@@ -404,6 +513,8 @@ impl Daemon {
         if let Some(r) = self.call_unlocked(method, p).await {
             return r;
         }
+        // Declared first, so it bumps after the lock below is released.
+        let _bumped = Bumped(&self.bump);
         let mut s = self.state.lock().await;
         let s = &mut *s;
         // `vault.wipe` may have finished while this request waited for the lock.
@@ -414,30 +525,20 @@ impl Daemon {
             ));
         }
         match method {
-            "status.get" => {
-                let vault = if !s.core.is_locked() {
-                    VaultState::Unlocked
-                } else if s.core.has_vault() {
-                    VaultState::Locked
-                } else {
-                    VaultState::None
-                };
-                let network = match &s.transport {
-                    None => match &s.tor_error {
-                        Some(reason) if !s.core.is_locked() => Network::Offline {
-                            reason: reason.clone(),
-                        },
-                        _ => Network::Off,
-                    },
-                    Some(t) => match t.status().borrow().clone() {
-                        TransportStatus::Bootstrapping { percent } => {
-                            Network::Bootstrapping { percent }
-                        }
-                        TransportStatus::Ready => Network::Ready,
-                        TransportStatus::Offline { reason } => Network::Offline { reason },
-                    },
-                };
-                json(Status { vault, network })
+            "status.get" => json(status(s)),
+            "status.subscribe" => {
+                // Both taken before the status is read: nothing can change in between unseen.
+                let mut bump = self.bump.subscribe();
+                bump.mark_unchanged();
+                let mut data = s.core.changes();
+                data.mark_unchanged();
+                let told = status(s);
+                *after = After::Subscribe(Watch {
+                    bump,
+                    data,
+                    told: told.clone(),
+                });
+                json(told)
             }
             "vault.create" => {
                 let p: PassParams = params(p)?;
@@ -478,7 +579,7 @@ impl Daemon {
                 // From here on nothing this daemon holds is valid: it exits after replying,
                 // even if a file could not be deleted.
                 self.wiped.store(true, Ordering::SeqCst);
-                *exit = true;
+                *after = After::Exit;
                 // Arti's runtime stops in the background: a state write still in flight can
                 // put a file back in `tor/`. One more pass after it has settled.
                 let gone = block_in_place(|| {
@@ -973,6 +1074,14 @@ impl Daemon {
                 return Ok(());
             }
         };
+        // Tor's progress reaches subscribers; the task ends with the transport.
+        let mut progress = t.status();
+        let bump = self.bump.clone();
+        tokio::spawn(async move {
+            while progress.changed().await.is_ok() {
+                bump.send_modify(|n| *n = n.wrapping_add(1));
+            }
+        });
         if let Err(e) = s.core.start_sync(t.clone(), self.engine(&s.config)) {
             s.core.lock().await;
             return Err(rpc(e));

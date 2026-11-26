@@ -73,6 +73,7 @@
 - First run (task 8): create the vault in the app, then "Getting started": Tor progress, the first identity and the first relay.
 - Settings, daemon side (task 9 A): `settings.get` / `settings.set` (privacy preset, bridges, retention, saved to `config.toml` and applied at once), retention pruning, `vault.wipe`.
 - Settings screen (task 9 B): privacy preset, bridges, retention, wipe all data; First run offers bridges when Tor can't connect.
+- Live updates, daemon side (task 10 A): `status.subscribe` with `status.changed` and `data.changed` notifications; read timeout and notifications in `ungov_ipc::Client`.
 
 ### Phase 3 — Client daemon and social basics
 

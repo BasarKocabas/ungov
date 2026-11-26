@@ -21,7 +21,7 @@ use nostr::key::PublicKey;
 use nostr::nips::nip19::ToBech32;
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
 
@@ -88,6 +88,9 @@ pub struct Core {
     dir: PathBuf,
     session: Option<Session>,
     policy: Policy,
+    /// Goes up on every row written to the database (guide 10.4 step 8): IPC tells clients
+    /// that what they show may be out of date.
+    changes: watch::Sender<u64>,
 }
 
 /// Relays read for a DM peer's inbox list (hints first, then their 10002, then ours).
@@ -129,6 +132,7 @@ impl Core {
             dir,
             session: None,
             policy: Policy::default(),
+            changes: watch::Sender::new(0),
         })
     }
 
@@ -164,6 +168,13 @@ impl Core {
 
     fn open(&mut self, key: &vault::DataKey) -> Result<(), Error> {
         let store = Store::open(&self.dir.join("main.db"), &key.subkey(vault::MAIN_DB_LABEL))?;
+        // One hook where every writer passes: sync, outbox, DMs, identities, relays.
+        let changes = self.changes.clone();
+        store.conn.update_hook(Some(
+            move |_: rusqlite::hooks::Action, _: &str, _: &str, _| {
+                changes.send_modify(|n| *n = n.wrapping_add(1));
+            },
+        ))?;
         self.session = Some(Session {
             store: Arc::new(Mutex::new(store)),
             engine: None,
@@ -203,6 +214,11 @@ impl Core {
     /// Check the vault passphrase without changing anything.
     pub fn check_passphrase(&self, pass: &SecretString) -> Result<(), Error> {
         vault::unlock(&self.vault_path(), pass).map(drop)
+    }
+
+    /// Changes when anything in the database does (see `changes` on [`Core`]).
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     pub fn set_policy(&mut self, policy: Policy) {
@@ -796,6 +812,21 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn every_database_write_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        let mut rx = core.changes();
+        core.create(&SecretString::from("pw"), vault::FLOOR)
+            .unwrap();
+        rx.mark_unchanged();
+        core.identity_create(None).unwrap();
+        assert!(rx.has_changed().unwrap());
+        rx.mark_unchanged();
+        let _ = core.store().unwrap().identity_list().unwrap();
+        assert!(!rx.has_changed().unwrap(), "reads are not changes");
     }
 
     #[test]
