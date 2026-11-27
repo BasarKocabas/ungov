@@ -471,7 +471,7 @@ impl Daemon {
     }
 
     /// One request line to one response line.
-    async fn handle(&self, line: &[u8], after: &mut After) -> String {
+    async fn handle(self: &Arc<Self>, line: &[u8], after: &mut After) -> String {
         let Ok(text) = std::str::from_utf8(line) else {
             return ungov_ipc::response_line::<()>(None, Err(err(code::PARSE, "not UTF-8")));
         };
@@ -499,7 +499,7 @@ impl Daemon {
     }
 
     async fn call(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         p: Option<&RawValue>,
         after: &mut After,
@@ -677,6 +677,10 @@ impl Daemon {
                 s.core
                     .relay_add(p.identity, &url, p.read, p.write, p.inbox)
                     .map_err(rpc)?;
+                if p.write {
+                    // The user's own step: publishing right after it links nothing new.
+                    s.core.key_package_refresh(p.identity).await.map_err(rpc)?;
+                }
                 json(())
             }
             "relay.remove" => {
@@ -986,7 +990,7 @@ impl Daemon {
 
     /// Check, save, then apply: a new preset restarts sync, new bridges restart Tor too, a
     /// new retention prunes. While locked, they apply at the next unlock.
-    async fn settings_set(&self, s: &mut State, p: Settings) -> Result<(), RpcError> {
+    async fn settings_set(self: &Arc<Self>, s: &mut State, p: Settings) -> Result<(), RpcError> {
         let mut next = s.config.clone();
         next.preset = p.preset;
         next.bridges = p
@@ -1047,15 +1051,14 @@ impl Daemon {
             _ => Ok(()),
         };
         let dir = &self.opts.data_dir;
-        for db in ["main.db", "mls.db"] {
-            for end in ["", "-wal", "-shm", "-journal"] {
-                gone(fs::remove_file(dir.join(format!("{db}{end}"))))?;
-            }
+        for end in ["", "-wal", "-shm", "-journal"] {
+            gone(fs::remove_file(dir.join(format!("main.db{end}"))))?;
         }
         for name in ["vault.json", "vault.json.tmp", "core.lock"] {
             gone(fs::remove_file(dir.join(name)))?;
         }
         gone(fs::remove_dir_all(dir.join("tor")))?;
+        gone(fs::remove_dir_all(dir.join("mls")))?;
         let link = fs::symlink_metadata(dir).map(|m| m.is_symlink());
         gone(match link {
             Ok(true) => fs::remove_file(dir),
@@ -1090,7 +1093,7 @@ impl Daemon {
     /// can't be made leaves the vault unlocked and offline, with the reason in `status.get`,
     /// so the bridges can be fixed in Settings (never a direct connection, INV-1). A sync that
     /// can't start locks again.
-    async fn start(&self, s: &mut State) -> Result<(), RpcError> {
+    async fn start(self: &Arc<Self>, s: &mut State) -> Result<(), RpcError> {
         s.tor_error = None;
         let t = match (self.opts.make_transport)(&self.arti(&s.config)) {
             Ok(t) => t,
@@ -1119,9 +1122,33 @@ impl Daemon {
         }
         s.transport = Some(t);
         self.prune(s);
+        self.refresh_key_packages(s);
         Ok(())
     }
+
+    /// Each identity checks its key package (guide 11.3) at its own random time within the
+    /// hour after unlock: identities due together must not publish together (P-11), and
+    /// `created_at` would show it.
+    fn refresh_key_packages(self: &Arc<Self>, s: &State) {
+        let ids = match s.core.store().and_then(|st| st.identity_list()) {
+            Ok(list) => list.into_iter().map(|i| i.id),
+            Err(e) => return tracing::warn!(error = %e, "identities not read"),
+        };
+        for id in ids {
+            let me = self.clone();
+            let wait = ungov_core::sync::outbox::os_rng() % KEY_PACKAGE_SPREAD_MS;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                // Locked, wiped or deleted meanwhile: nothing to do, and the error says so.
+                if let Err(e) = me.state.lock().await.core.key_package_refresh(id).await {
+                    tracing::debug!(error = %e, "key package not refreshed");
+                }
+            });
+        }
+    }
 }
+
+const KEY_PACKAGE_SPREAD_MS: u64 = 3_600_000;
 
 /// Append without ever freeing an unwiped copy: grow into a new `Zeroizing` buffer.
 fn append_wiped(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
