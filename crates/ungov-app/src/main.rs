@@ -1172,6 +1172,11 @@ impl App {
                 r.loading = false;
                 match res {
                     Ok(list) => {
+                        // It has relays now: the "no relays yet" note is done.
+                        if !list.is_empty() && home.manage.created == Some(identity) {
+                            home.manage.created = None;
+                        }
+                        let r = &mut home.relays;
                         r.list = relays::rows(list);
                         r.loaded = true;
                     }
@@ -2500,6 +2505,15 @@ mod tests {
             Some("blocked: evil"),
             "sanitised"
         );
+        // "Has no relays yet" goes once the new identity has one.
+        home_mut(&mut app).manage.created = Some(1);
+        let _ = app.update(Message::RelaysLoaded(1, Ok(vec![])));
+        assert_eq!(home(&app).manage.created, Some(1), "still no relays");
+        let _ = app.update(Message::RelaysLoaded(
+            1,
+            Ok(vec![relay("ws://a.onion", true, true, false)]),
+        ));
+        assert_eq!(home(&app).manage.created, None);
         let _ = app.update(Message::Select(1));
         assert!(home(&app).relays.list.is_empty());
     }
