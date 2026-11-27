@@ -82,6 +82,7 @@
 - Manual script findings, app side: a Following and Muted list on Home (each opens the profile); author names in the text colour; long words wrap in the compose, About and bridge boxes; right-to-left notes sit on the right; fingerprints, times and the Tor label no longer wrap in a narrow window; the Relays tab shows an inbox login failure. `docs/TESTING.md`, the manual script.
 - A profile saved before an identity has relays (the first run's name) is queued for each write relay added later.
 - Re-check findings, app side: a Message button on profiles and on each Following row opens that conversation; the name given when creating an identity is published as its profile, with a warning that anyone sees it and can take the same one.
+- `profile.fetch` (guide 10.5 "On demand"): an opened profile's name, about and recent notes are fetched on Oneshot connections, from the contact's hints, the author's announced relays and the identity's read relays; skipped for followed and own keys.
 
 ### Phase 3 — Client daemon and social basics
 

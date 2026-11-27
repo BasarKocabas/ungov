@@ -245,7 +245,7 @@ impl Engine {
     }
 
     /// Run an on-demand read (see [`crate::sync::fetch`]) as an engine task, so shutting the
-    /// engine down (lock) also stops it. The receiver yields the number of new events, or an
+    /// engine down (lock) also stops it. The receiver yields how many relays answered, or an
     /// error if the read was stopped.
     pub fn fetch(
         &mut self,

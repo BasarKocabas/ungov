@@ -262,3 +262,50 @@ async fn feed_never_names_an_own_note_before_the_relay_has_it() {
     }
     alice.lock().await;
 }
+
+/// Guide 10.5: an opened profile fetches what it is missing, from someone not followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opened_profile_fetches_name_and_notes() {
+    let net = Net::new(1).await;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut alice = vault_at(dirs.0.path(), &net).await;
+    let mut bob = vault_at(dirs.1.path(), &net).await;
+    let a = identity_on_all(&mut alice, &net, "a").await;
+    let b = identity_on_all(&mut bob, &net, "b").await;
+    bob.profile_set(b.id, Some("Bob"), None).unwrap();
+    let note = bob.post(b.id, "hello, stranger", None).unwrap();
+    let contact = bob.share(b.id).unwrap();
+
+    wait_until("Bob's profile and note are on the relay", || {
+        let s = bob.store().unwrap();
+        s.relays(b.id)
+            .unwrap()
+            .iter()
+            .all(|r| s.outbox_pending(b.id, "identity", r.id).unwrap().is_empty())
+    })
+    .await;
+    let rx = alice.fetch_profile(a.id, &contact).unwrap().unwrap();
+    assert_eq!(rx.await.unwrap(), 1, "the relay answered");
+    assert_eq!(
+        alice.profile(&b.pubkey).unwrap().author.name.as_deref(),
+        Some("Bob"),
+        "Bob's name arrived without a follow"
+    );
+    let page = alice.author_page(a.id, &contact, None, 50).unwrap();
+    assert!(page.notes.iter().any(|n| n.id == note));
+    // A request naming Bob never rode a connection that carries Alice (or Bob's own).
+    net.assert_inv6(&[a.pubkey, b.pubkey]);
+    net.assert_feed_class();
+    // Opened again soon after: no new circuits.
+    assert!(alice.fetch_profile(a.id, &contact).unwrap().is_none());
+    // Unless nobody answered last time.
+    alice.profile_fetch_unanswered(a.id, &contact).unwrap();
+    let again = alice.fetch_profile(a.id, &contact).unwrap().unwrap();
+    let _ = again.await;
+
+    // Nothing to fetch for a followed key or the vault's own.
+    alice.follow_add(a.id, &contact).unwrap();
+    assert!(alice.fetch_profile(a.id, &contact).unwrap().is_none());
+    let own = alice.share(a.id).unwrap();
+    assert!(alice.fetch_profile(a.id, &own).unwrap().is_none());
+}

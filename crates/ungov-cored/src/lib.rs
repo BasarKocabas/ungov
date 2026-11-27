@@ -852,6 +852,7 @@ impl Daemon {
             "dm.send" => self.dm_send(p).await,
             "feed.relay" => self.relay_view(p).await,
             "thread.get" => self.thread(p).await,
+            "profile.fetch" => self.profile_fetch(p).await,
             _ => return None,
         };
         Some(r)
@@ -935,6 +936,27 @@ impl Daemon {
             .relay_page(p.identity, &url, p.cursor.as_deref(), limit)
             .map_err(rpc)?;
         json(page_of(&s.core, p.identity, &page)?)
+    }
+
+    /// An opened profile (guide 10.5): fetch what it is missing on Oneshot connections; the
+    /// app then reads it with `profile.get` and `feed.author`.
+    async fn profile_fetch(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: Contact = params(p)?;
+        let rx = {
+            let mut s = self.state.lock().await;
+            known_identity(&*s.core.store().map_err(rpc)?, p.identity)?;
+            s.core.fetch_profile(p.identity, &p.contact).map_err(rpc)?
+        };
+        // Nobody answered (Tor not ready, relays down): the next open may try again.
+        if let Some(rx) = rx
+            && rx.await.unwrap_or(0) == 0
+        {
+            let mut s = self.state.lock().await;
+            s.core
+                .profile_fetch_unanswered(p.identity, &p.contact)
+                .map_err(rpc)?;
+        }
+        json(())
     }
 
     async fn thread(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {

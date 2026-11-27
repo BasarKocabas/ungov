@@ -120,7 +120,13 @@ impl Default for Policy {
 struct Session {
     store: SharedStore,
     engine: Option<sync::Engine>,
+    /// Profiles asked for lately, per identity and key: reopening one costs no new circuits
+    /// and tells its relays nothing again. Gone on lock, with the session.
+    profile_fetches: std::collections::HashMap<(i64, PublicKey), std::time::Instant>,
 }
+
+/// How long an opened profile's fetch counts as fresh.
+const PROFILE_FETCH_FRESH: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Core {
     /// Use `dir` for the vault and databases, creating it with mode 0700.
@@ -178,6 +184,7 @@ impl Core {
         self.session = Some(Session {
             store: Arc::new(Mutex::new(store)),
             engine: None,
+            profile_fetches: Default::default(),
         });
         Ok(())
     }
@@ -566,37 +573,96 @@ impl Core {
         identity: i64,
         contact: &str,
     ) -> Result<(PublicKey, Option<oneshot::Receiver<usize>>), Error> {
-        let (peer, mut urls) = social::parse_contact(contact)?;
-        let relays = {
-            let mut store = self.store()?;
+        let (peer, hints) = social::parse_contact(contact)?;
+        {
+            let store = self.store()?;
             store.identity_pubkey(identity)?;
             if store.identity_by_pubkey(&peer)?.is_some() {
                 return Err(Error::LinksIdentities);
             }
-            // P-7: announced relays count only if they are onion URLs.
-            urls.extend(
-                store
-                    .author_write_relays(&peer)?
-                    .iter()
-                    .filter_map(|u| u.trim_end_matches('/').parse().ok()),
-            );
-            urls.extend(
-                store
-                    .relays(identity)?
-                    .into_iter()
-                    .filter(|r| r.read)
-                    .map(|r| r.url),
-            );
-            let mut seen = std::collections::HashSet::new();
-            urls.retain(|u| seen.insert(u.to_string()));
-            // Hints and the 10002 come from the peer: a bounded number of circuits.
-            urls.truncate(MAX_LOOKUP_RELAYS);
-            urls.iter()
-                .map(|u| store.relay_row(u))
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        }
+        let relays = self.peer_relays(identity, &peer, hints)?;
         let inbox = Filter::new().author(peer).kind(Kind::InboxRelays).limit(1);
         Ok((peer, self.fetch_start(relays, vec![inbox])?))
+    }
+
+    /// Where to read someone else's events: the contact's onion hints, then their announced
+    /// write relays, then this identity's read relays; Oneshot rows, a bounded number.
+    fn peer_relays(
+        &mut self,
+        identity: i64,
+        peer: &PublicKey,
+        mut urls: Vec<OnionUrl>,
+    ) -> Result<Vec<store::RelayRow>, Error> {
+        let mut store = self.store()?;
+        // P-7: announced relays count only if they are onion URLs.
+        urls.extend(
+            store
+                .author_write_relays(peer)?
+                .iter()
+                .filter_map(|u| u.trim_end_matches('/').parse().ok()),
+        );
+        urls.extend(
+            store
+                .relays(identity)?
+                .into_iter()
+                .filter(|r| r.read)
+                .map(|r| r.url),
+        );
+        let mut seen = std::collections::HashSet::new();
+        urls.retain(|u| seen.insert(u.to_string()));
+        // Hints and the 10002 come from the peer: a bounded number of circuits.
+        urls.truncate(MAX_LOOKUP_RELAYS);
+        urls.iter().map(|u| store.relay_row(u)).collect()
+    }
+
+    /// An opened profile (guide 10.5 "On demand"): the author's profile and recent notes, on
+    /// Oneshot connections. Nothing for the vault's own keys (local) or a key this identity
+    /// follows (the standing sync brings those).
+    pub fn fetch_profile(
+        &mut self,
+        identity: i64,
+        contact: &str,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        let (pk, hints) = social::parse_contact(contact)?;
+        {
+            let store = self.store()?;
+            store.identity_pubkey(identity)?;
+            if store.identity_by_pubkey(&pk)?.is_some() || store.follows(identity)?.contains(&pk) {
+                return Ok(None);
+            }
+        }
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let now = std::time::Instant::now();
+        session
+            .profile_fetches
+            .retain(|_, at| now.duration_since(*at) < PROFILE_FETCH_FRESH);
+        if session.profile_fetches.contains_key(&(identity, pk)) {
+            return Ok(None);
+        }
+        let relays = self.peer_relays(identity, &pk, hints)?;
+        let filters = vec![
+            Filter::new().author(pk).kind(Kind::Metadata).limit(1),
+            Filter::new().author(pk).kind(Kind::TextNote).limit(50),
+        ];
+        let rx = self.fetch_start(relays, filters)?;
+        if rx.is_some()
+            && let Some(s) = self.session.as_mut()
+        {
+            s.profile_fetches
+                .insert((identity, pk), std::time::Instant::now());
+        }
+        Ok(rx)
+    }
+
+    /// A profile fetch no relay answered (Tor not ready, relays down): the next open of that
+    /// profile tries again instead of waiting out [`PROFILE_FETCH_FRESH`].
+    pub fn profile_fetch_unanswered(&mut self, identity: i64, contact: &str) -> Result<(), Error> {
+        let (pk, _) = social::parse_contact(contact)?;
+        if let Some(s) = self.session.as_mut() {
+            s.profile_fetches.remove(&(identity, pk));
+        }
+        Ok(())
     }
 
     /// Step 2: the rumor, once the peer's inbox list is stored. Then [`dm::Pending::mine`]

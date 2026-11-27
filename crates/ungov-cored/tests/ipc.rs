@@ -620,6 +620,11 @@ async fn social_methods_over_ipc() {
         (prof["author"]["name"].clone(), prof["about"].clone()),
         (json!("Al"), json!("hi"))
     );
+    // An opened profile: nothing to fetch for an own key; an unknown identity is refused.
+    let own = json!({"identity": i1, "contact": me1});
+    assert_eq!(go("profile.fetch", own).await, Ok(Value::Null));
+    let stranger = json!({"identity": 999, "contact": npub});
+    assert!(go("profile.fetch", stranger).await.is_err());
 
     // Bad input.
     let bad_id = json!({"identity": i1, "id": "nope"});

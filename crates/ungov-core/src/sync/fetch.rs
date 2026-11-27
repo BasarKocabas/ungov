@@ -18,8 +18,8 @@ use crate::sync::isolation::Isolation;
 /// Longest an on-demand read may take on one relay; relays are read in parallel.
 pub const FETCH_WAIT: Duration = Duration::from_secs(45);
 
-/// Fetch `filters` from every relay in `relays` at once and ingest what arrives. Returns the
-/// number of new events; relays that fail or are too slow are skipped.
+/// Fetch `filters` from every relay in `relays` at once and ingest what arrives. Returns how
+/// many relays answered; relays that fail or are too slow are skipped.
 pub async fn oneshot(
     store: &SharedStore,
     transport: &Arc<dyn Transport>,
@@ -42,21 +42,36 @@ pub async fn oneshot(
         let got = tokio::time::timeout(FETCH_WAIT, read).await.ok().flatten();
         transport.retire(&key).await;
         got.map_or(0, |raws| {
-            let raws = raws.into_iter().filter(|r| asked(filters, r)).collect();
-            ingest_all(store, relay, raws)
+            ingest_all(store, relay, asked(filters, raws));
+            1
         })
     };
     join_all(relays.iter().map(one)).await.into_iter().sum()
 }
 
-/// Whether `raw` matches one of the request's filters: a relay picked from a hint must not be
-/// able to fill the store with events nobody asked for.
-fn asked(filters: &[Filter], raw: &str) -> bool {
-    Event::from_json(raw).is_ok_and(|e| {
-        filters
-            .iter()
-            .any(|f| f.match_event(&e, MatchEventOptions::new()))
-    })
+/// What a relay sent, minus anything no filter asked for and anything past a filter's `limit`
+/// (the newest are kept): a relay picked from a hint must not be able to fill the store.
+fn asked(filters: &[Filter], raws: Vec<String>) -> Vec<String> {
+    let mut per: Vec<Vec<(u64, String)>> = vec![Vec::new(); filters.len()];
+    for raw in raws {
+        let Ok(e) = Event::from_json(&raw) else {
+            continue;
+        };
+        let matching = |f: &Filter| f.match_event(&e, MatchEventOptions::new());
+        if let Some(i) = filters.iter().position(matching) {
+            per[i].push((e.created_at.as_secs(), raw));
+        }
+    }
+    per.into_iter()
+        .zip(filters)
+        .flat_map(|(mut got, f)| {
+            if let Some(n) = f.limit {
+                got.sort_by_key(|a| std::cmp::Reverse(a.0));
+                got.truncate(n);
+            }
+            got.into_iter().map(|(_, raw)| raw)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -71,9 +86,48 @@ mod tests {
         let (b, other) = (Keys::generate(), Keys::generate());
         let want = [Filter::new().author(b.public_key()).kind(Kind::InboxRelays)];
         let ev = |k: &Keys, kind| EventBuilder::new(kind, "").finalize(k).unwrap().as_json();
-        assert!(asked(&want, &ev(&b, Kind::InboxRelays)));
-        assert!(!asked(&want, &ev(&other, Kind::InboxRelays)));
-        assert!(!asked(&want, &ev(&b, Kind::TextNote)));
-        assert!(!asked(&want, "not json"));
+        let one = |raw: String| asked(&want, vec![raw]).len() == 1;
+        assert!(one(ev(&b, Kind::InboxRelays)));
+        assert!(!one(ev(&other, Kind::InboxRelays)));
+        assert!(!one(ev(&b, Kind::TextNote)));
+        assert!(!one("not json".into()));
+    }
+
+    #[test]
+    fn a_filter_limit_holds_whatever_the_relay_sends() {
+        let b = Keys::generate();
+        let want = [
+            Filter::new()
+                .author(b.public_key())
+                .kind(Kind::Metadata)
+                .limit(1),
+            Filter::new()
+                .author(b.public_key())
+                .kind(Kind::TextNote)
+                .limit(2),
+        ];
+        let at = |kind, t: u64| {
+            EventBuilder::new(kind, format!("{t}"))
+                .custom_created_at(nostr::types::Timestamp::from_secs(t))
+                .finalize(&b)
+                .unwrap()
+                .as_json()
+        };
+        let sent: Vec<String> = (1..=5)
+            .map(|t| at(Kind::TextNote, t))
+            .chain((1..=3).map(|t| at(Kind::Metadata, t)))
+            .collect();
+        let kept: Vec<Event> = asked(&want, sent)
+            .iter()
+            .map(|r| Event::from_json(r).unwrap())
+            .collect();
+        let of = |k: Kind| -> Vec<u64> {
+            kept.iter()
+                .filter(|e| e.kind == k)
+                .map(|e| e.created_at.as_secs())
+                .collect()
+        };
+        assert_eq!(of(Kind::Metadata), [3], "the newest profile");
+        assert_eq!(of(Kind::TextNote), [5, 4], "the two newest notes");
     }
 }
