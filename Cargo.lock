@@ -1530,6 +1530,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -8433,6 +8434,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "transport-nostr-peeler"
+version = "0.20.0-dev"
+source = "git+https://github.com/marmot-protocol/mdk?rev=a3228a2c572f2c91bbc5948160bbe890f20888a2#a3228a2c572f2c91bbc5948160bbe890f20888a2"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "cgka-traits",
+ "chacha20poly1305 0.10.1",
+ "hex",
+ "nostr",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8548,6 +8568,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "transport-nostr-peeler",
  "ungov-proto",
  "ungov-relay",
  "ungov-transport",

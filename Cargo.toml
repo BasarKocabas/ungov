@@ -28,6 +28,7 @@ nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f6017837
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
 cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
 storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
+transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
 sha3 = { version = "=0.12.0", default-features = false }
 negentropy = "=0.5.3"
 base64 = { version = "=0.23.1", default-features = false }

@@ -577,7 +577,7 @@ Handle the uniqueness of replaceable kinds in code or with a second partial inde
 |---|---|---|
 | `$XDG_DATA_HOME/ungov/vault.json` | KDF parameters, salt, wrapped data key | Header is plain; the key inside is wrapped |
 | `$XDG_DATA_HOME/ungov/main.db` | Everything in section 10.3 | SQLCipher |
-| `$XDG_DATA_HOME/ungov/mls.db` | MLS group state (MDK storage) | SQLCipher |
+| `$XDG_DATA_HOME/ungov/mls/<identity id>.db` | MLS group state (MDK storage), one database per identity | SQLCipher |
 | `$XDG_DATA_HOME/ungov/tor/` | Arti state and cache | No (contains no user content) |
 | `$XDG_CONFIG_HOME/ungov/config.toml` | Privacy preset, bridges, UI preferences | No (contains no identities or relays) |
 | `$XDG_RUNTIME_DIR/ungov/core.sock` | IPC socket | — |
@@ -587,7 +587,7 @@ Directories are mode 0700. Relay lists and identities live in the database, not 
 ### 10.2 Vault
 
 - First run: the user chooses a passphrase. Generate a random 32-byte data key. Derive a wrapping key from the passphrase with Argon2id (tune to about one second on the machine; never below 64 MiB memory and 3 passes; store the parameters). Wrap the data key with XChaCha20-Poly1305 and write `vault.json`.
-- Derive sub-keys from the data key with HKDF-SHA256 and distinct labels: one for `main.db`, one for `mls.db`.
+- Derive sub-keys from the data key with HKDF-SHA256 and distinct labels: one for `main.db`, one for MLS, from which each identity's MLS database key is derived.
 - The daemon starts **locked**: no database open, no network. `vault.unlock` opens the databases and starts Tor. `vault.lock` closes everything and zeroises keys.
 - Changing the passphrase re-wraps the data key only.
 - Disable core dumps for the process. Use `zeroize` and `secrecy` for every secret. Never pass secrets in arguments or environment variables.
@@ -758,7 +758,7 @@ Follow the Marmot specs through MDK. Do not reimplement any of it.
 - **Create and invite.** The creator makes the MLS group, adds members using their key packages (fetched on Oneshot), publishes the commit as a group event, then sends each new member a welcome inside a gift wrap on Oneshot. Publish the commit before the welcome, as the spec requires.
 - **Messages.** Application messages are unsigned inner events, MLS-encrypted, then published as kind 445 under a fresh one-time key with the group's `h` tag, on the Groups class.
 - **Membership changes and key rotation.** Through MDK. Feed incoming group events to MDK in order; when an epoch is missing, fetch the gap before processing further. Follow the spec's rule for resolving competing commits.
-- **Storage.** MDK's encrypted SQLite storage in `mls.db`, keyed from the vault.
+- **Storage.** MDK's encrypted SQLite storage, one database per identity under `mls/` (MDK keeps one account per database), each keyed from the vault.
 - **Channels.** One MLS group is one workspace. Inner chat messages carry a `channel` tag with a channel ID. The channel directory is an inner kind 30078 event with a fixed `d` tag; the newest one from a group admin wins. All members can read all channels of that workspace. A private channel is a separate MLS group linked from the directory.
 - **What a relay sees.** Ciphertext, a group tag, sizes, and timing. It does not see members or senders. It can tell which messages belong to the same group.
 

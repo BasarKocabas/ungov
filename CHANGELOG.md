@@ -89,6 +89,7 @@
 
 - Phase start: pins refreshed (`hyper` 1.13.0, `sha2` 0.11.2, `toml` 1.2.3, `clap` 4.6.10); MDK source decided by the owner: `master` at `marmotkit-v0.20.0-rc.2`, pinned in the first task.
 - Marmot spec (replacing MIP-00…03) and NIP-78 vendored. MDK pinned at `marmotkit-v0.20.0-rc.2` (`cgka-traits`, `cgka-engine`, `storage-sqlite`); `nostr` moved to MDK's git revision; MDK's networking crates banned in `deny.toml`; system OpenSSL kept. An MLS smoke test: two Nostr keys share a group on encrypted storage.
+- Key packages (task 1): one encrypted MDK database per identity (`mls/<id>.db`, key derived from the vault), MDK's `transport-nostr-peeler` as the engine's peeler. Each identity publishes a kind 30443 key package to its write relays (on `relay.add` with write, and after unlock at a random time within the hour per identity) and replaces it once consumed, near expiry or out of date. `identity.delete` and `vault.wipe` remove the MLS state.
 
 ### Phase 3 — Client daemon and social basics
 

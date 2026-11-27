@@ -4,6 +4,7 @@
 //! `main.db` with a key derived from the vault; locking drops both (guide 10.2).
 
 pub mod dm;
+pub mod groups;
 pub mod ingest;
 pub mod social;
 pub mod store;
@@ -82,6 +83,8 @@ pub enum Error {
     WasDeleted,
     #[error("rejected: {0}")]
     Rejected(#[from] Rejected),
+    #[error("group state: {0}")]
+    Mls(String),
 }
 
 pub struct Core {
@@ -123,6 +126,7 @@ struct Session {
     /// Profiles asked for lately, per identity and key: reopening one costs no new circuits
     /// and tells its relays nothing again. Gone on lock, with the session.
     profile_fetches: std::collections::HashMap<(i64, PublicKey), std::time::Instant>,
+    mls: groups::Mls,
 }
 
 /// What [`Core::fetch_profile`] did.
@@ -195,6 +199,7 @@ impl Core {
             store: Arc::new(Mutex::new(store)),
             engine: None,
             profile_fetches: Default::default(),
+            mls: groups::Mls::new(self.dir.join("mls"), key.subkey(vault::MLS_DB_LABEL)),
         });
         Ok(())
     }
@@ -810,6 +815,34 @@ impl Core {
         );
     }
 
+    /// Publish a key package (kind 30443) to the identity's write relays unless the one it
+    /// published is still usable (guide 11.3): run after unlock, after joining a group, and
+    /// when the identity gains a write relay. Yields the new event's ID.
+    pub async fn key_package_refresh(&mut self, identity: i64) -> Result<Option<EventId>, Error> {
+        let (keys, published, has_write) = {
+            let store = self.store()?;
+            let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
+            let published = store.latest_event(&keys.public_key(), groups::KIND_KEY_PACKAGE)?;
+            let has_write = store.relays(identity)?.iter().any(|r| r.write);
+            (keys, published, has_write)
+        };
+        if !has_write {
+            return Ok(None);
+        }
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        if let Some(ev) = &published
+            && groups::still_good(engine, ev, now_ms() / 1000)?
+        {
+            return Ok(None);
+        }
+        let kp = cgka_traits::engine::CgkaEngine::fresh_key_package(engine)
+            .await
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let draft = groups::key_package_draft(&kp, &groups::slot_of(published.as_ref())?)?;
+        self.publish(self.prepare(identity, draft)?).map(Some)
+    }
+
     pub fn change_passphrase(&self, old: &SecretString, new: &SecretString) -> Result<(), Error> {
         vault::change_passphrase(&self.vault_path(), old, new)
     }
@@ -843,7 +876,8 @@ impl Core {
         let done = self.store()?.identity_delete(id);
         // Even if the checkpoint after the commit failed: its connections must stop.
         self.refresh_sync()?;
-        done
+        done?;
+        self.session.as_mut().ok_or(Error::Locked)?.mls.remove(id)
     }
 
     /// Add the key in a NIP-49 `ncryptsec` as a new identity. `pass` is the passphrase it was
@@ -888,6 +922,70 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn key_package_goes_to_write_relays_once_and_its_state_goes_with_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path().join("ungov")).unwrap();
+        let pass = SecretString::from("pw");
+        core.create(&pass, vault::FLOOR).unwrap();
+        let id = core.identity_create(None).unwrap();
+        assert_eq!(core.key_package_refresh(id.id).await.unwrap(), None);
+
+        let url = |n: u8| -> OnionUrl {
+            format!(
+                "ws://{}",
+                ungov_proto::OnionV3Addr::from_public_key([n; 32])
+            )
+            .parse()
+            .unwrap()
+        };
+        core.relay_add(id.id, &url(1), true, false, false).unwrap();
+        core.relay_add(id.id, &url(2), true, true, false).unwrap();
+        let eid = core.key_package_refresh(id.id).await.unwrap().unwrap();
+        assert_eq!(core.key_package_refresh(id.id).await.unwrap(), None);
+
+        let s = core.store().unwrap();
+        let ev = s.event(&eid).unwrap().unwrap();
+        assert_eq!(ev.kind, groups::KIND_KEY_PACKAGE);
+        let tag = |name: &str| {
+            ev.tags
+                .iter()
+                .find(|t| t.kind() == name)
+                .unwrap()
+                .as_slice()
+                .to_vec()
+        };
+        assert_eq!(tag("d")[1].len(), 64);
+        assert_eq!(tag("mls_protocol_version")[1], "1.0");
+        assert!(tag("app_components").contains(&"0x8009".to_string()));
+        assert!(ev.tags.iter().all(|t| t.kind() != "client"));
+        use base64::Engine as _;
+        let kp = cgka_traits::engine::KeyPackage::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(&ev.content)
+                .unwrap(),
+        )
+        .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
+        let meta = cgka_engine::key_package::key_package_metadata(&kp).unwrap();
+        assert_eq!(meta.credential_identity_hex, id.pubkey.to_hex());
+        assert_eq!(tag("i")[1], meta.key_package_ref_hex);
+        let relays = s.relays(id.id).unwrap();
+        let queued = |u: &OnionUrl| {
+            let r = relays.iter().find(|r| &r.url == u).unwrap().id;
+            s.outbox_pending(id.id, "identity", r)
+                .unwrap()
+                .iter()
+                .any(|row| row.event_raw.contains(&eid.to_hex()))
+        };
+        assert!(queued(&url(2)) && !queued(&url(1)));
+        drop(s);
+
+        let db = dir.path().join(format!("ungov/mls/{}.db", id.id));
+        assert!(!fs::read(&db).unwrap().starts_with(b"SQLite format 3\0"));
+        core.delete_identity(id.id, &pass).unwrap();
+        assert!(!db.exists());
+    }
 
     #[tokio::test]
     async fn locked_until_unlocked() {

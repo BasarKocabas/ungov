@@ -29,12 +29,12 @@ base64 = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
-
-[dev-dependencies]
-# MDK: only the smoke test uses it until group chats land in ungov-core (phase 6).
 cgka-traits.workspace = true
 cgka-engine.workspace = true
 storage-sqlite.workspace = true
+transport-nostr-peeler.workspace = true
+
+[dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

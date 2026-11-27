@@ -89,8 +89,8 @@ pub fn prepare(
     let mut created_at = preset.round_created_at(now_ms / 1000);
     // A replaceable event must be newer than the stored version, or NIP-01 keeps the old one.
     // Within one rounding window that means one second past it, which says no more than
-    // "edited again shortly after".
-    if draft.kind.is_replaceable()
+    // "edited again shortly after". The addressable kinds we publish use one `d` per identity.
+    if (draft.kind.is_replaceable() || draft.kind.is_addressable())
         && let Some(prev) = store.latest_replaceable(&keys.public_key(), draft.kind)?
         && prev >= created_at
     {
