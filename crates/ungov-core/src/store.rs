@@ -610,6 +610,22 @@ impl Store {
             .transpose()
     }
 
+    /// The newest stored event of `kind` by `author`.
+    pub fn latest_event(&self, author: &PublicKey, kind: Kind) -> Result<Option<Event>, Error> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT raw FROM event WHERE pubkey = ? AND kind = ? ORDER BY created_at DESC LIMIT 1",
+            )?
+            .query_row(
+                params![author.as_bytes().as_slice(), i64::from(kind.as_u16())],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|r| Event::from_json(r).map_err(|_| Error::BadDatabase))
+            .transpose()
+    }
+
     /// Write relays an author announced in their stored kind 10002 (NIP-65): `r` tags with
     /// no marker or with `write`.
     pub fn author_write_relays(&self, author: &PublicKey) -> Result<Vec<String>, Error> {

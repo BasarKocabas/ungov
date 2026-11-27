@@ -313,9 +313,43 @@ impl Core {
         if !read && !write {
             return Err(Error::Invalid("a relay must be read or write"));
         }
-        self.store()?.identity_pubkey(identity)?;
-        self.store()?.relay_add(identity, url, read, write, inbox)?;
-        self.relay_list_changed(identity)
+        let me = self.store()?.identity_pubkey(identity)?;
+        // Only a relay that just became a write relay: re-saving one (a flag change) must not
+        // queue the profile again (each row counts against its offer budget).
+        let was_write = self
+            .store()?
+            .relays(identity)?
+            .iter()
+            .any(|r| &r.url == url && r.write);
+        let relay = self.store()?.relay_add(identity, url, read, write, inbox)?;
+        let queued = if write && !was_write {
+            self.queue_profile(identity, &me, relay)
+        } else {
+            Ok(())
+        };
+        // The relay is attached either way: its list goes out before any error is reported.
+        self.relay_list_changed(identity)?;
+        queued
+    }
+
+    /// A profile saved before this relay (first run: the name comes before any relay) goes to
+    /// it too; outbox::finish only queued it for the write relays of that moment.
+    fn queue_profile(&self, identity: i64, me: &PublicKey, relay: i64) -> Result<(), Error> {
+        let mut store = self.store()?;
+        if let Some(profile) = store.latest_event(me, Kind::Metadata)? {
+            let delay = sync::outbox::uniform_ms(
+                self.policy.preset.public_delay(),
+                &mut sync::outbox::os_rng,
+            );
+            store.outbox_add(
+                identity,
+                sync::isolation::Class::Identity.as_str(),
+                relay,
+                &profile,
+                now_ms() + delay,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn relay_remove(&mut self, identity: i64, url: &OnionUrl) -> Result<bool, Error> {
@@ -835,6 +869,41 @@ mod tests {
         rx.mark_unchanged();
         let _ = core.store().unwrap().identity_list().unwrap();
         assert!(!rx.has_changed().unwrap(), "reads are not changes");
+    }
+
+    #[test]
+    fn a_profile_goes_to_write_relays_added_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        core.create(&SecretString::from("pw"), vault::FLOOR)
+            .unwrap();
+        let id = core.identity_create(Some("carol")).unwrap().id;
+        let profile = core.profile_set(id, Some("Carol"), None).unwrap();
+        let url = |n: u8| -> OnionUrl {
+            format!(
+                "ws://{}",
+                ungov_proto::OnionV3Addr::from_public_key([n; 32])
+            )
+            .parse()
+            .unwrap()
+        };
+        core.relay_add(id, &url(1), true, false, false).unwrap();
+        core.relay_add(id, &url(2), true, true, false).unwrap();
+        // A flag change on a write relay queues nothing new.
+        core.relay_add(id, &url(2), true, true, true).unwrap();
+        let s = core.store().unwrap();
+        let rows = |relay: i64| {
+            s.outbox_pending(id, "identity", relay)
+                .unwrap()
+                .iter()
+                .filter(|r| r.event_raw.contains(&profile.to_hex()))
+                .count()
+        };
+        let queued = |relay: i64| rows(relay) > 0;
+        let relays = s.relays(id).unwrap();
+        let by = |u: &OnionUrl| relays.iter().find(|r| &r.url == u).unwrap().id;
+        assert!(!queued(by(&url(1))), "read-only: nothing to publish");
+        assert_eq!(rows(by(&url(2))), 1);
     }
 
     #[test]
