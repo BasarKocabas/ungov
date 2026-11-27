@@ -152,6 +152,8 @@ struct State {
     /// Unlocked, but the Tor client could not be made (say, an obfs4 bridge whose binary was
     /// uninstalled): shown as offline, so the bridges can be fixed in Settings.
     tor_error: Option<String>,
+    /// Bumped by each `start`: key package tasks of an earlier round stop.
+    kp_round: u64,
 }
 
 /// `config.toml` (guide 10.1): no identities or relays, only how to reach the network and
@@ -309,6 +311,7 @@ impl Daemon {
                 transport: None,
                 config,
                 tor_error: None,
+                kp_round: 0,
             }),
             wiped: AtomicBool::new(false),
             exit: Notify::new(),
@@ -1127,21 +1130,34 @@ impl Daemon {
     }
 
     /// Each identity checks its key package (guide 11.3) at its own random time within the
-    /// hour after unlock: identities due together must not publish together (P-11), and
-    /// `created_at` would show it.
-    fn refresh_key_packages(self: &Arc<Self>, s: &State) {
+    /// hour after unlock, then every 6 to 7 hours: identities due together must not publish
+    /// together (P-11), and `created_at` would show it.
+    fn refresh_key_packages(self: &Arc<Self>, s: &mut State) {
+        s.kp_round += 1;
+        let round = s.kp_round;
         let ids = match s.core.store().and_then(|st| st.identity_list()) {
             Ok(list) => list.into_iter().map(|i| i.id),
             Err(e) => return tracing::warn!(error = %e, "identities not read"),
         };
+        let rng = ungov_core::sync::outbox::os_rng;
         for id in ids {
             let me = self.clone();
-            let wait = ungov_core::sync::outbox::os_rng() % KEY_PACKAGE_SPREAD_MS;
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-                // Locked, wiped or deleted meanwhile: nothing to do, and the error says so.
-                if let Err(e) = me.state.lock().await.core.key_package_refresh(id).await {
-                    tracing::debug!(error = %e, "key package not refreshed");
+                let mut wait = rng() % KEY_PACKAGE_SPREAD_MS;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                    let mut st = me.state.lock().await;
+                    if st.kp_round != round {
+                        return;
+                    }
+                    match st.core.key_package_refresh(id).await {
+                        Err(ungov_core::Error::Locked) => return,
+                        // A deleted identity says so here until the next round.
+                        Err(e) => tracing::debug!(error = %e, "key package not refreshed"),
+                        Ok(_) => {}
+                    }
+                    drop(st);
+                    wait = KEY_PACKAGE_EVERY_MS + rng() % KEY_PACKAGE_SPREAD_MS;
                 }
             });
         }
@@ -1149,6 +1165,9 @@ impl Daemon {
 }
 
 const KEY_PACKAGE_SPREAD_MS: u64 = 3_600_000;
+/// Between checks of one identity's key package, plus up to [`KEY_PACKAGE_SPREAD_MS`]: often
+/// enough to replace one within its 7-day renewal window and to retire old ones in time.
+const KEY_PACKAGE_EVERY_MS: u64 = 6 * 3_600_000;
 
 /// Append without ever freeing an unwiped copy: grow into a new `Zeroizing` buffer.
 fn append_wiped(buf: &mut Zeroizing<Vec<u8>>, data: &[u8]) {
