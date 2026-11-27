@@ -8,9 +8,11 @@ crates.io release on the pin date and must be re-verified (R-4) in the phase tha
 
 Phase 5 refresh (2026-11-23): every pin and the toolchain were already the newest stable release; nothing changed.
 
+Phase 6 refresh (2026-11-27): `hyper` 1.12.0 → 1.13.0, `sha2` 0.11.1 → 0.11.2, `toml` 1.2.2 → 1.2.3, `clap` 4.6.9 → 4.6.10; everything else and the toolchain were already newest. MDK: see Questions for the owner.
+
 | Crate / tool | Version | Date pinned | Notes |
 |---|---|---|---|
-| Rust toolchain | 1.100.0 | 2026-11-21 | Newest stable (re-checked phases 3, 4 and 5). Edition 2024, resolver 3. |
+| Rust toolchain | 1.100.0 | 2026-11-21 | Newest stable (re-checked phases 3, 4, 5 and 6). Edition 2024, resolver 3. |
 | `nostr` | 0.45.7 | 2026-11-17 | Checked. Newest stable. Features: `std`, `os-rng`, `nip44`, `nip49`, `nip59`. |
 | MDK | not pinned | — | Owner decision 2026-11-17: pin the newest MDK at phase 6. One newest `nostr` for the whole workspace; no older copy and no isolation module for MDK. If they cannot be combined, ask the owner. Guide section 5 updated. |
 | `negentropy` | 0.5.3 | 2026-11-17 | VERIFY against NIP-77 in phase 3. |
@@ -19,20 +21,20 @@ Phase 5 refresh (2026-11-23): every pin and the toolchain were already the newes
 | `getrandom` | 0.4.3 | 2026-11-20 | Newest; `default-features = false`. |
 | `tokio` | 1.54.1 | 2026-11-17 | |
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
-| `hyper` | 1.12.0 | 2026-11-17 | `default-features = false`; low-level connection API only. |
-| `rusqlite` | 0.40.2 | 2026-11-21 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` (re-checked phases 3, 4 and 5: still `>=0.36, <0.41`; arti-client 0.48.0 is the newest) and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
+| `hyper` | 1.13.0 | 2026-11-27 | `default-features = false`; low-level connection API only. Phase 6 refresh: 1.12.0 → 1.13.0 |
+| `rusqlite` | 0.40.2 | 2026-11-21 | **Held back** from 0.43.0: arti-client 0.48 (tor-dirmgr) needs `<0.41` (re-checked phases 3, 4, 5 and 6: still `>=0.36, <0.41`; arti-client 0.48.0 is the newest) and both link `sqlite3` (owner decision, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
 | `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
 | `tracing-subscriber` | 0.3.23 | 2026-11-18 | `default-features = false`; `fmt`, `std` in `ungov-relayd`. |
 | `futures-util` | 0.3.34 | 2026-11-18 | Already in the tree through `tokio-tungstenite`. Features `sink`, `std`. |
-| `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.1 | 2026-11-17 | Vault KDF and sub-keys (`ungov-core`). Dev profile builds argon2, blake2, scrypt, salsa20 at `opt-level = 3` so tests at the floor parameters stay fast. |
+| `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.2 | 2026-11-27 | Phase 6 refresh: sha2 0.11.1 → 0.11.2. Vault KDF and sub-keys (`ungov-core`). Dev profile builds argon2, blake2, scrypt, salsa20 at `opt-level = 3` so tests at the floor parameters stay fast. |
 | `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
 | `zeroize` / `secrecy` | 1.9.2 / 0.10.3 | 2026-11-20 | Phase 2 refresh: zeroize 1.9.1 → 1.9.2 |
-| `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.2 | 2026-11-21 | Phase 3 refresh: toml 1.2.1 → 1.2.2 |
+| `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.3 | 2026-11-27 | Phase 6 refresh: toml 1.2.2 → 1.2.3 |
 | `thiserror` / `tracing` | 2.0.21 / 0.1.44 | 2026-11-17 | |
 | `rustix` | 1.1.6 | 2026-11-21 | Newest; already in the tree via Arti and `tempfile`. `default-features = false`, `std`; `process` in `ungov-cored`, `termios` in `ungov-cli`. |
 | `base64` | 0.23.1 | 2026-11-21 | Newest; already in the tree. `default-features = false`, `alloc` (no `simd-unsafe`). |
-| `clap` | 4.6.9 | 2026-11-21 | Phase 3 refresh: 4.6.8 → 4.6.9 |
+| `clap` | 4.6.10 | 2026-11-27 | Phase 6 refresh: 4.6.9 → 4.6.10 |
 | `async-trait` | 0.1.92 | 2026-11-17 | For the `Transport` trait (section 8.1). |
 | `iced` | 0.14.0 | 2026-11-23 | Replaces `gpui` 0.2.2 (owner decision, see Deviations). `default-features = false`; `ungov-app` enables `wgpu`, `tiny-skia`, `wayland`, `crisp`, `thread-pool`, `advanced-shaping`. |
 | `unicode-segmentation` | 1.13.3 | 2026-11-23 | Newest; already in the tree through iced. The app's text sanitiser. |

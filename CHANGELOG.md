@@ -85,6 +85,10 @@
 - `profile.fetch` (guide 10.5 "On demand"): an opened profile's name, about and recent notes are fetched on Oneshot connections, from the contact's hints, the author's announced relays and the identity's read relays; skipped for followed and own keys.
 - Phase close: all phase 5 acceptance items met (evidence in DECISIONS.md: measurements, the manual script, the sanitiser tests, the dependency boundary). The review's fix: a publish still mining when its identity is deleted is no longer stored afterwards.
 
+### Phase 6 — Group chats
+
+- Phase start: pins refreshed (`hyper` 1.13.0, `sha2` 0.11.2, `toml` 1.2.3, `clap` 4.6.10); MDK not pinned yet, waiting on the owner (R-7).
+
 ### Phase 3 — Client daemon and social basics
 
 - Dependency pins refreshed: `clap` 4.6.9, `toml` 1.2.2; everything else, including Rust 1.100.0, is already the newest. `rusqlite` stays at 0.40.2 (Arti 0.48 still needs `<0.41`).
