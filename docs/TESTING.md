@@ -62,6 +62,7 @@ daemon and app tests). Write down the date, the commit and anything that does no
 
 | Step | Expected |
 |---|---|
+| In A, Home → Find: paste Bob's `nprofile`, Open (before following) | "Looking on relays…", then Bob's name and notes, without following. |
 | In A, Home → Find: paste Bob's `nprofile`, Open, Follow | Bob's profile with fingerprint; Follow turns into Unfollow. |
 | In B, post a note | It appears at once as "Queued", then "Sent to 1 of 1 relay". |
 | In A, Home | Bob's note arrives on its own (no refresh needed). |

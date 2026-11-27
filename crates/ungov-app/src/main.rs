@@ -3322,6 +3322,40 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_profile_looks_on_relays_once() {
+        let mut app = app_on_home();
+        let f = |m| Message::Feed(m);
+        let fetching = |app: &App| match &home(app).feed.view {
+            feed::View::Profile(p) => (p.fetching, p.fetch_failed),
+            _ => panic!(),
+        };
+        // One of the vault's own identities: nothing to look for.
+        let _ = app.update(f(feed::FeedMsg::OpenProfile("npub12".into())));
+        assert_eq!(fetching(&app), (false, false));
+
+        let _ = app.update(f(feed::FeedMsg::OpenProfile("npub1bob".into())));
+        assert_eq!(fetching(&app), (true, false));
+        // Another identity's or another profile's answer is dropped.
+        let _ = app.update(f(feed::FeedMsg::ProfileFetched(
+            2,
+            "npub1bob".into(),
+            Ok(()),
+        )));
+        let _ = app.update(f(feed::FeedMsg::ProfileFetched(
+            1,
+            "npub1eve".into(),
+            Ok(()),
+        )));
+        assert_eq!(fetching(&app), (true, false));
+        let _ = app.update(f(feed::FeedMsg::ProfileFetched(
+            1,
+            "npub1bob".into(),
+            Err(Fail::Other("tor".into())),
+        )));
+        assert_eq!(fetching(&app), (false, true));
+    }
+
+    #[test]
     fn message_opens_that_conversation() {
         let mut app = app_on_home();
         let _ = app.update(Message::Feed(feed::FeedMsg::OpenProfile("npub1bob".into())));

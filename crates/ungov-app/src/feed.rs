@@ -197,6 +197,10 @@ pub struct Profile {
     pub notes: Vec<NoteView>,
     pub next: Option<String>,
     pub older: bool,
+    /// Asking relays for what this device doesn't have (`profile.fetch`), and whether that
+    /// failed.
+    pub fetching: bool,
+    pub fetch_failed: bool,
 }
 
 /// A note, sanitised.
@@ -254,6 +258,8 @@ pub enum FeedMsg {
     ReplyTo(String),
     OpenProfile(String),
     ProfileLoaded(i64, String, Result<(ProfileInfo, bool, bool), Fail>),
+    /// identity, profile contact: `profile.fetch` is done.
+    ProfileFetched(i64, String, Result<(), Fail>),
     Follow(bool),
     Mute(bool),
     ProfileSaved(i64, String, Result<(), Fail>),
@@ -485,6 +491,25 @@ impl App {
         Task::perform(alone(self.socket.clone(), "thread.get", params), move |r| {
             msg(pane, FeedMsg::ThreadLoaded(identity, id.clone(), r))
         })
+    }
+
+    /// What relays have of an opened profile (guide 10.5), on a connection of its own: it
+    /// waits for Tor.
+    fn fetch_profile(&mut self, pane: Pane, contact: String) -> Task<Message> {
+        let Screen::Home(home) = &self.screen else {
+            return Task::none();
+        };
+        let Some((identity, _)) = active(home) else {
+            return Task::none();
+        };
+        let params = Contact {
+            identity,
+            contact: contact.clone(),
+        };
+        let done = move |r: Result<(), Fail>| {
+            msg(pane, FeedMsg::ProfileFetched(identity, contact.clone(), r))
+        };
+        Task::perform(alone(self.socket.clone(), "profile.fetch", params), done)
     }
 
     fn load_profile(&mut self, pane: Pane, contact: String) -> Task<Message> {
@@ -914,11 +939,42 @@ impl App {
                     notes: Vec::new(),
                     next: None,
                     older: false,
+                    fetching: !mine,
+                    fetch_failed: false,
                 });
                 if home.pane_mut(pane).find.trim() == contact {
                     home.pane_mut(pane).find.clear();
                 }
-                self.load_profile(pane, contact)
+                let local = self.load_profile(pane, contact.clone());
+                if mine {
+                    return local;
+                }
+                Task::batch([local, self.fetch_profile(pane, contact)])
+            }
+            FeedMsg::ProfileFetched(identity, contact, r) => {
+                if !for_active(self, identity) {
+                    return Task::none();
+                }
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let View::Profile(p) = &mut home.pane_mut(pane).view else {
+                    return Task::none();
+                };
+                if p.contact != contact || !p.fetching {
+                    return Task::none();
+                }
+                p.fetching = false;
+                match r {
+                    // Read again: the name, about and notes the relays had.
+                    Ok(()) => self.load_profile(pane, contact),
+                    Err(Fail::Gone(e)) => self.lost(e),
+                    Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
+                    Err(_) => {
+                        p.fetch_failed = true;
+                        Task::none()
+                    }
+                }
             }
             FeedMsg::ProfileLoaded(identity, contact, r) => {
                 if !for_active(self, identity) {
@@ -1742,6 +1798,15 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
     }
     if let Some(e) = &p.error {
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
+    }
+    if p.fetching {
+        col = col.push(label("Looking on relays…").size(t::META).color(t::QUIET));
+    } else if p.fetch_failed {
+        col = col.push(
+            label("Couldn't reach relays for more.")
+                .size(t::META)
+                .color(t::QUIET),
+        );
     }
     if p.who.is_some() {
         col = col
