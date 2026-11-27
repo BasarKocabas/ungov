@@ -47,12 +47,12 @@ the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, ta
   `nostr::nips::nip19::ToBech32`. Sign with `.finalize(&keys)`. `as_json`/`from_json` are
   inherent methods. Empty tag-value set in a `Filter` matches nothing.
 - MDK (git `marmot-protocol/mdk` @ `a3228a2c`, tag `marmotkit-v0.20.0-rc.2`): only `cgka-traits`,
-  `cgka-engine`, `storage-sqlite`; its networking crates are banned in `deny.toml` (`transport-nostr-peeler`
+  `cgka-engine`, `storage-sqlite`, `transport-nostr-peeler`; its networking crates are banned in `deny.toml` (`transport-nostr-peeler`
   is protocol code, not banned). Never open `SqliteSharedStorage` (unencrypted, cross-identity). `EngineBuilder` →
   `Engine` (`create_group`, `join_welcome`, `send`, `ingest`, `confirm_published`, `drain_events`); we
   supply the `TransportPeeler` and sign the identity proof with the identity's `Keys`.
   `SqliteAccountStorage::open_encrypted(path, &SqlCipherKey)` takes a raw key. Example:
-  `crates/ungov-core/tests/mls_smoke.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
+  `crates/ungov-core/tests/mls_smoke.rs`; per-identity engines and key packages: `ungov-core/src/groups.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
   vendored OpenSSL; we link the system one).
 - rusqlite **0.40.2, held back** for arti-client (tor-dirmgr needs <0.41; one `sqlite3` link per
   workspace). RUSTSEC-2026-0459 is ignored in deny.toml + .cargo/audit.toml until then: at each
