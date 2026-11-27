@@ -31,6 +31,9 @@ the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, ta
 - After adding a dependency: exact `=` pin in the root `Cargo.toml`, a justification row in
   DECISIONS.md (R-5), then `cargo update -w`.
 - Small commits (R-9); keep CHANGELOG.md and DECISIONS.md current.
+- Keep context small: run `./ci.sh > <scratchpad>/ci.log 2>&1` and show only step names, the test
+  summary and failures. Read dependency and spec sources with `grep` or narrow line ranges, never a
+  whole README, test file or long spec.
 - Never weaken a test, lint or invariant check to get green (R-6). Stop and ask on R-7 triggers.
 - `fuzz/` is its own workspace (nightly, `cargo +nightly fuzz run …`); its corpus is git-ignored.
 - Dev-only code (loopback transport, `--dev-listen`, `ungov-cli dev`) lives behind the `dev`
