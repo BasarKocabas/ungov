@@ -1733,11 +1733,15 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
             .spacing(t::S3)
             .align_y(Alignment::Center);
         let mut names = Column::new().spacing(2);
-        names = names.push(name(
-            label(w.name.as_deref().unwrap_or("No name"))
-                .font(t::SANS_BOLD)
-                .size(t::TITLE),
-        ));
+        names = names.push(match &w.name {
+            Some(n) => name(label(n).font(t::SANS_BOLD).size(t::TITLE)),
+            // App words in the quiet colour, never in the name's style.
+            None if p.fetching => label("Looking for their name…")
+                .size(t::TITLE)
+                .color(t::QUIET)
+                .into(),
+            None => name(label("No name").font(t::SANS_BOLD).size(t::TITLE)),
+        });
         names = names.push(
             label(&w.fingerprint)
                 .font(t::MONO)
