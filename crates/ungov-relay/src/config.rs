@@ -177,7 +177,9 @@ impl Default for Pow {
     fn default() -> Self {
         Self {
             default_min_bits: 16,
-            kind: BTreeMap::from([(1059, 20)]),
+            // Kind 445 cannot carry a nonce tag (Marmot `transports/nostr.md`), so it cannot
+            // be mined; rate limits bound it instead (owner, 2026-11-28).
+            kind: BTreeMap::from([(445, 0), (1059, 20)]),
         }
     }
 }
@@ -266,6 +268,7 @@ mod tests {
         assert_eq!(cfg.max_event_bytes(1059), 262_144);
         assert_eq!(cfg.max_event_bytes(1), 65_536);
         assert_eq!(cfg.min_pow(1059), 20);
+        assert_eq!(cfg.min_pow(445), 0);
         assert_eq!(cfg.min_pow(1), 16);
         assert_eq!(cfg.retention.kind[&445], 90);
         assert!(cfg.policy.reject_unscoped_filters);

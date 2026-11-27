@@ -37,6 +37,7 @@ max_event_bytes = 262144
 [pow]
 default_min_bits = 16
 [pow.kind]
+445 = 0
 1059 = 20
 
 [rate]

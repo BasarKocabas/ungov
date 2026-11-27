@@ -303,7 +303,7 @@ Nostr was designed for censorship resistance, not anonymity. These rules close t
 | P-7 | **Hints are untrusted.** Relay hints inside tags are used only if they parse as `OnionUrl`, and only as candidates for the user to add or for Oneshot lookups. They never cause an automatic long-lived connection. Write only onion hints, or none. |
 | P-8 | **Uniform handshake.** WebSocket and HTTP requests send the minimum required headers. No `User-Agent`, no `Origin`, no cookies. All clients must look the same on the wire. |
 | P-9 | **Kind allowlist.** The client stores and forwards only the kinds in section 6.2. Relays accept only an operator-configured allowlist that defaults to the same set. |
-| P-10 | **Proof of work everywhere.** Every published event carries NIP-13 proof of work at least as high as the target relay advertises. The client also applies its own minimum when counting likes or showing content from unknown authors. |
+| P-10 | **Proof of work everywhere.** Every published event carries NIP-13 proof of work at least as high as the target relay advertises. The one exception is kind 445: the Marmot spec allows no tag on it but `expiration`, so it cannot carry a nonce, and relays require none on it (owner, 2026-11-28). The client also applies its own minimum when counting likes or showing content from unknown authors. |
 | P-11 | **No cross-identity actions.** The app never tags, follows, messages, or mentions one local identity from another automatically, and never batches their publishes together. |
 
 ### 6.4 Privacy presets
@@ -501,7 +501,7 @@ All configurable in `relay.toml` and advertised through NIP-11 where the spec ha
 | `created_at_future_secs` | 900 |
 | `max_negentropy_records` per NIP-77 session | 100000 |
 | `max_negentropy_sessions` per connection / `max_negentropy_items_total` per relay | 2 / 2000000 |
-| `min_pow` | 16 bits; kind 1059: 20 bits |
+| `min_pow` | 16 bits; kind 1059: 20 bits; kind 445: 0 (P-10) |
 | Events per connection | 30 per minute, burst 10 |
 | `REQ` per connection | 60 per minute |
 | Events per author key | 120 per hour |
@@ -1141,6 +1141,7 @@ max_event_bytes = 262144
 [pow]
 default_min_bits = 16
 [pow.kind]
+445 = 0
 1059 = 20
 
 [rate]

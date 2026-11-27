@@ -93,6 +93,7 @@
 - Welcomes (task 2): engines advertise Nostr routing; welcome gift wraps carry the 20-bit PoW our relays require (MDK's own wrap cannot), through our NIP-59 code.
 - Group creation (task 2): `Core::group_create` fetches members' key packages and inbox lists on Oneshot, picks packages per the Marmot selection rules, creates the group on the creator's write relays and queues each welcome to the member's inbox relays.
 - Invitations (task 2): a received welcome waits as an invitation; `group_accept` joins through MDK and replaces the used key package, `group_decline` forgets it. Superseded key packages are deleted 16 hours after their replacement; the daemon checks key packages every 6–7 hours.
+- Relay: no proof of work required on kind 445 (Marmot forbids a nonce tag on it; owner decision), guide P-10 and 9.6 note the exception.
 
 ### Phase 3 — Client daemon and social basics
 
