@@ -506,6 +506,38 @@ async fn inbox_sync_finds_a_wrap_backdated_by_47_hours() {
         .filter(|c| c.auth.is_some())
         .collect();
     assert!(!inbox.is_empty() && inbox.iter().all(|c| c.auth == Some(bob.pubkey)));
+    let relay = b.store().unwrap().relays(bob.id).unwrap()[0].id;
+    assert_eq!(
+        b.inbox_error(bob.id, relay),
+        None,
+        "logged in: nothing to report"
+    );
     net.assert_feed_class();
+    b.lock().await;
+}
+
+/// A relay that refuses the inbox login (here: no onion address configured, as a phase 2
+/// relay.toml) is reported, not only retried (found in the phase 5 manual script).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_inbox_login_is_reported() {
+    let net = Net::with(1, |cfg| cfg.info.onion = None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = vault_at(dir.path());
+    let bob = b
+        .store()
+        .unwrap()
+        .identity_create(Some("bob"), now_ms() / 1000)
+        .unwrap();
+    b.store()
+        .unwrap()
+        .relay_add(bob.id, &net.relays[0].url, false, false, true)
+        .unwrap();
+    let relay = b.store().unwrap().relays(bob.id).unwrap()[0].id;
+    b.start_sync(net.transport.clone(), cfg()).unwrap();
+    wait_until("the refusal is recorded", || {
+        b.inbox_error(bob.id, relay)
+            .is_some_and(|e| e.starts_with("login refused: restricted:"))
+    })
+    .await;
     b.lock().await;
 }

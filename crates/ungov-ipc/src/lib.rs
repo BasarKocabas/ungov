@@ -402,6 +402,10 @@ pub struct RelayInfo {
     pub last_error: Option<String>,
     /// Failed attempts in a row on this relay (0 after a success).
     pub fail_streak: u32,
+    /// An inbox relay whose inbox can't be read now: a refused login (in the relay's words:
+    /// outside text) or "unreachable". `None` while it works, or if it isn't an inbox.
+    #[serde(default)]
+    pub inbox_error: Option<String>,
 }
 
 /// `identity.export`. Encrypted, but still key material: `Debug` never prints it (R-10).
@@ -797,7 +801,8 @@ mod tests {
                 queued: 1,
                 failed: 1,
                 last_error: Some("blocked: x".into()),
-                fail_streak: 0
+                fail_streak: 0,
+                inbox_error: Some("login refused: x".into())
             }),
             json!(Exported {
                 ncryptsec: "ncryptsec1".into()
@@ -970,5 +975,12 @@ mod tests {
             })
         ));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn relay_info_from_an_older_daemon_still_parses() {
+        let old = r#"{"url":"ws://x.onion","read":true,"write":true,"inbox":true,"last_synced_at":null,"queued":0,"failed":0,"last_error":null,"fail_streak":0}"#;
+        let r: RelayInfo = serde_json::from_str(old).unwrap();
+        assert!(r.inbox_error.is_none());
     }
 }

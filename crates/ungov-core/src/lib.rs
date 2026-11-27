@@ -216,6 +216,14 @@ impl Core {
         vault::unlock(&self.vault_path(), pass).map(drop)
     }
 
+    /// Why this identity's inbox on relay `relay` can't be read now, if it can't (and sync runs).
+    pub fn inbox_error(&self, identity: i64, relay: i64) -> Option<String> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.engine.as_ref())
+            .and_then(|e| e.inbox_error(identity, relay))
+    }
+
     /// Changes when anything in the database does (see `changes` on [`Core`]).
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()

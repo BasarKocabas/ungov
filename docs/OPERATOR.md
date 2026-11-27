@@ -49,16 +49,30 @@ sudo systemctl enable tor && sudo systemctl restart tor
 sudo cat /var/lib/tor/ungov_relay/hostname     # the relay URL is ws://<this>
 ```
 
+Then put that address into `/etc/ungov-relay/relay.toml` under `[info]` as
+`onion = "<address>"` and `sudo systemctl restart ungov-relayd`. Without it the relay refuses
+every NIP-42 login, so nobody can read their direct messages there; it says so in its log at
+start (`journalctl -u ungov-relayd`), and clients show "Inbox: login refused" on Relays.
+`deploy/check-local.sh` does this step.
+
 ## 4. Check
 
 ```sh
 systemctl is-active ungov-relayd tor
+sudo journalctl -u ungov-relayd -n 10 --no-pager  # no "info.onion is unset" warning
 sudo journalctl -u tor -n 30 --no-pager        # look for errors about the onion service
 sudo ausearch -m avc -ts recent                # SELinux denials, see below
 ```
 
 From any machine with tor, the relay answers HTTP on the onion address; a NIP-11 request
 (`Accept: application/nostr+json`) returns the relay information document.
+
+### After an update
+
+Run `deploy/check-local.sh` again (or steps 1 and 3 by hand): it rebuilds and reinstalls the
+relay and keeps `relay.toml`, which is only created when missing. An old binary keeps running
+otherwise, without the features newer clients expect (phase 5 found a phase 2 relay that had
+no NIP-42 at all).
 
 ## 5. Operate
 

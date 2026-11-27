@@ -2,6 +2,7 @@
 # Install the relay on this machine behind the system tor and report the result
 # (phase 2 task 3 live check). Run as your normal user from the repository root;
 # it calls sudo for the privileged steps. Undo: see docs/OPERATOR.md, "Remove".
+# Re-run it after every update: it reinstalls the current relay and keeps relay.toml.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,6 +39,29 @@ sudo systemctl restart ungov-relayd
 sudo tor --verify-config --defaults-torrc /usr/share/tor/defaults-torrc -f /etc/tor/torrc | tail -1
 sudo systemctl restart tor
 for _ in $(seq 30); do sudo test -s /var/lib/tor/ungov_relay/hostname && break; sleep 1; done
+
+step "relay address (NIP-42 needs it)"
+onion=$(sudo cat /var/lib/tor/ungov_relay/hostname 2>/dev/null || true)
+cfg=/etc/ungov-relay/relay.toml
+key='^[[:space:]]*onion[[:space:]]*='
+if [[ -z $onion ]]; then
+  echo "no onion hostname yet: run this again once tor has published the service"
+elif [[ ! $onion =~ ^[a-z2-7]{56}\.onion$ ]]; then
+  echo "unexpected content in /var/lib/tor/ungov_relay/hostname; set onion in $cfg by hand"
+else
+  want="onion = \"$onion\""
+  if ! sudo grep -qx "$want" "$cfg"; then
+    if sudo grep -q "$key" "$cfg"; then
+      sudo sed -i "s#$key.*#$want#" "$cfg"
+    elif sudo grep -q '^\[info\]' "$cfg"; then
+      sudo sed -i "/^\[info\]/a $want" "$cfg"
+    else
+      printf '\n[info]\n%s\n' "$want" | sudo tee -a "$cfg" >/dev/null
+    fi
+    sudo systemctl restart ungov-relayd
+  fi
+  sudo grep -qx "$want" "$cfg" && echo "$want" || echo "could not set onion in $cfg: set it by hand"
+fi
 
 step "report"
 systemctl is-active ungov-relayd tor || true

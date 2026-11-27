@@ -2413,6 +2413,7 @@ mod tests {
             failed: 0,
             last_error: Some("blocked: \u{202e}evil".into()),
             fail_streak: 0,
+            inbox_error: None,
         }
     }
 

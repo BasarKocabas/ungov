@@ -109,9 +109,32 @@ struct Ctx {
     /// Per (identity, relay): bumped to make that Feed session recompute its filters. Never
     /// shared, so one change does not move unrelated connections in step (INV-6).
     wakes: Mutex<HashMap<(i64, i64), watch::Sender<u64>>>,
+    /// Per (identity, inbox relay): why the inbox can't be read right now (a refused login,
+    /// an unreachable relay). The current connection's state, so memory only.
+    inbox_errors: Mutex<HashMap<(i64, i64), String>>,
 }
 
+/// Longest inbox error kept; the relay writes the reason.
+const INBOX_ERROR_CHARS: usize = 120;
+
 impl Ctx {
+    fn inbox_state(&self, identity: i64, relay: i64, error: Option<String>) {
+        let mut map = lock_map(&self.inbox_errors);
+        match error {
+            // The relay writes part of it: controls out here too, for every client.
+            Some(e) => {
+                let clean = e
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(INBOX_ERROR_CHARS);
+                map.insert((identity, relay), clean.collect());
+            }
+            None => {
+                map.remove(&(identity, relay));
+            }
+        }
+    }
+
     /// Wake this identity's Feed sessions: all of them, or only the one on `relay`.
     fn wake(&self, identity: i64, relay: Option<i64>) {
         for ((i, r), tx) in lock_map(&self.wakes).iter() {
@@ -146,6 +169,7 @@ impl Engine {
             iso: Isolation::new()?,
             cfg,
             wakes: Mutex::default(),
+            inbox_errors: Mutex::default(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(oneshot_task(ctx.clone()));
@@ -171,10 +195,13 @@ impl Engine {
             }
         }
         drop(store);
+        let ctx = &self.ctx;
         self.running.retain(|key, handles| {
             let keep = want.contains_key(key);
             if !keep {
                 handles.iter().for_each(AbortHandle::abort);
+                // Ids are reused: a stopped inbox's error must not show under a new one.
+                lock_map(&ctx.inbox_errors).remove(&(key.0, key.1));
             }
             keep
         });
@@ -208,6 +235,13 @@ impl Engine {
     /// instead of at the next resync (after a follow change).
     pub fn wake(&self, identity: i64) {
         self.ctx.wake(identity, None);
+    }
+
+    /// Why this identity's inbox on `relay` can't be read now, if it can't.
+    pub fn inbox_error(&self, identity: i64, relay: i64) -> Option<String> {
+        lock_map(&self.ctx.inbox_errors)
+            .get(&(identity, relay))
+            .cloned()
     }
 
     /// Run an on-demand read (see [`crate::sync::fetch`]) as an engine task, so shutting the
@@ -466,8 +500,12 @@ async fn inbox_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Rela
         .key(identity, Class::Identity, &relay.url.to_string());
     let mut failures = 0;
     loop {
-        if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
-            let _ = inbox_session(&ctx, &mut conn, identity, pubkey, &relay, &mut failures).await;
+        match RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
+            Ok(mut conn) => {
+                let _ =
+                    inbox_session(&ctx, &mut conn, identity, pubkey, &relay, &mut failures).await;
+            }
+            Err(_) => ctx.inbox_state(identity, relay.id, Some("unreachable".into())),
         }
         sleep(backoff(failures)).await;
         failures += 1;
@@ -486,8 +524,18 @@ async fn inbox_session(
         .identity_secret(identity)
         .map(Keys::new)
         .map_err(|e| ConnError::Protocol(e.to_string()))?;
-    conn.authenticate(&keys, &relay.url).await?;
+    let login = conn.authenticate(&keys, &relay.url).await;
     drop(keys);
+    // Said where the user looks (Relays), not only in a retry count: without a login the
+    // relay never hands over the inbox.
+    match &login {
+        Ok(()) => ctx.inbox_state(identity, relay.id, None),
+        Err(ConnError::Refused(why)) => {
+            ctx.inbox_state(identity, relay.id, Some(format!("login refused: {why}")))
+        }
+        Err(_) => ctx.inbox_state(identity, relay.id, Some("unreachable".into())),
+    }
+    login?;
     // The relay serves wraps only to a filter naming exactly the authenticated key (9.5).
     let filter = Filter::new().kind(Kind::GiftWrap).pubkey(pubkey);
     let ingest = |raw: &str| {

@@ -245,6 +245,9 @@ async fn session_never_returns_a_secret_key() {
     // The engine may already have failed to reach the made-up relay: timing, not checked.
     assert!(list[0]["fail_streak"].as_u64().is_some());
     list[0].as_object_mut().unwrap().remove("fail_streak");
+    // Same for the inbox: unreached so far, or already "unreachable".
+    let inbox = list[0].as_object_mut().unwrap().remove("inbox_error");
+    assert!(inbox == Some(Value::Null) || inbox == Some(json!("unreachable")));
     assert_eq!(
         list,
         json!([{"url": url, "read": true, "write": false, "inbox": true,

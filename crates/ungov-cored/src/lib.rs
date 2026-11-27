@@ -661,6 +661,10 @@ impl Daemon {
                             failed: h.failed,
                             last_error: h.last_error,
                             fail_streak: h.fail_streak,
+                            inbox_error: r
+                                .inbox
+                                .then(|| s.core.inbox_error(p.identity, r.id))
+                                .flatten(),
                         })
                     })
                     .collect::<Result<Vec<_>, RpcError>>()?;
