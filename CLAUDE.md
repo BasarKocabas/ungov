@@ -12,7 +12,7 @@ for the current task before writing code; don't re-read the whole file each sess
 Phases 0–4 are done (relay behind the system tor as an onion service; Arti and SOCKS
 transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
 feature 11.1; `ungov-cli` is an IPC client; NIP-17 DMs: Oneshot sending, NIP-42 inbox sync,
-the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, talking to the daemon over IPC only, with notifications, paging, settings and on-demand profiles). Phase 6 (group chats, MDK) is next. For any `ungov-app` design or UI code, invoke the
+the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, talking to the daemon over IPC only, with notifications, paging, settings and on-demand profiles). Phase 6 (group chats, MDK) is under way: key packages, group create/invite/accept and the Groups class (publish side) are done; 445 ingest, messages, channels, IPC and UI are next. For any `ungov-app` design or UI code, invoke the
 `ungov-ui` skill first; it applies the UI safety rules and then `frontend-design`. Check
 `CHANGELOG.md` and `git log` for where things stand.
 
@@ -52,7 +52,7 @@ the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, ta
   `Engine` (`create_group`, `join_welcome`, `send`, `ingest`, `confirm_published`, `drain_events`); we
   supply the `TransportPeeler` and sign the identity proof with the identity's `Keys`.
   `SqliteAccountStorage::open_encrypted(path, &SqlCipherKey)` takes a raw key. Example:
-  `crates/ungov-core/tests/mls_smoke.rs`; per-identity engines and key packages: `ungov-core/src/groups.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
+  `crates/ungov-core/tests/mls_smoke.rs`; per-identity engines, key packages, the PoW-welcome `Peeler` wrapper and key package selection: `ungov-core/src/groups.rs`; create/invite/accept and publish-before-apply (`group_publish_check`): `ungov-core/src/lib.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
   vendored OpenSSL; we link the system one).
 - rusqlite **0.40.2, held back** for arti-client (tor-dirmgr needs <0.41; one `sqlite3` link per
   workspace). RUSTSEC-2026-0459 is ignored in deny.toml + .cargo/audit.toml until then: at each
