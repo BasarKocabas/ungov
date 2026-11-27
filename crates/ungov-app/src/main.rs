@@ -1645,7 +1645,11 @@ impl App {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
                 };
-                let blocked = home.messages.sending() || home.posting();
+                // Nothing of the identity may be on its way (a like or deletion mines too).
+                let blocked = home.messages.sending()
+                    || home.posting()
+                    || !home.feed.busy.is_empty()
+                    || !home.discover.busy.is_empty();
                 let Some(p) = &mut home.manage.panel else {
                     return Task::none();
                 };

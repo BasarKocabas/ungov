@@ -224,7 +224,11 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
 
 fn entry<'a>(home: &'a Home, i: usize, ident: &'a Ident) -> Element<'a, Message> {
     let m = &home.manage;
-    let busy = home.messages.sending() || home.posting();
+    // As `IdentityGo` checks: nothing of an identity on its way (a like or deletion mines too).
+    let busy = home.messages.sending()
+        || home.posting()
+        || !home.feed.busy.is_empty()
+        || !home.discover.busy.is_empty();
     let active = i == home.active;
     let small = |words: String| label(words).size(t::META);
     let switch: Element<'a, Message> = if active {

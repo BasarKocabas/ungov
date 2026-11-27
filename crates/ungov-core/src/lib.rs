@@ -979,6 +979,18 @@ mod tests {
     }
 
     #[test]
+    fn a_publish_mined_across_a_delete_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        let pass = SecretString::from("pw");
+        core.create(&pass, vault::FLOOR).unwrap();
+        let id = core.identity_create(None).unwrap().id;
+        let mined = core.prepare_post(id, "late", None).unwrap().mine().unwrap();
+        core.delete_identity(id, &pass).unwrap();
+        assert!(matches!(core.finish(mined), Err(Error::NoSuchIdentity)));
+    }
+
+    #[test]
     fn delete_needs_the_passphrase() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = Core::new(dir.path()).unwrap();

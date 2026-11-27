@@ -398,6 +398,8 @@ pub(crate) fn finish(
     now_ms: u64,
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<EventId, Error> {
+    // Deleted while this was being mined: nothing of it is stored or queued.
+    store.identity_pubkey(m.identity)?;
     match ingest::ingest(store, &m.to_self.0.as_json(), None, now_ms / 1000)? {
         Ingested::Message { .. } | Ingested::Duplicate => {}
         other => return Err(Error::NotStored(format!("{other:?}"))),

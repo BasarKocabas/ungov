@@ -83,6 +83,7 @@
 - A profile saved before an identity has relays (the first run's name) is queued for each write relay added later.
 - Re-check findings, app side: a Message button on profiles and on each Following row opens that conversation; the name given when creating an identity is published as its profile, with a warning that anyone sees it and can take the same one.
 - `profile.fetch` (guide 10.5 "On demand"): an opened profile's name, about and recent notes are fetched on Oneshot connections, from the contact's hints, the author's announced relays and the identity's read relays; skipped for followed and own keys.
+- Phase close: all phase 5 acceptance items met (evidence in DECISIONS.md: measurements, the manual script, the sanitiser tests, the dependency boundary). The review's fix: a publish still mining when its identity is deleted is no longer stored afterwards.
 
 ### Phase 3 — Client daemon and social basics
 

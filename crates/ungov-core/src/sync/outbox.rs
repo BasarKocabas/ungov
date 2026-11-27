@@ -114,6 +114,10 @@ pub fn finish(
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<Event, Error> {
     let Mined { identity, event } = mined;
+    // Deleted while this was being mined: its events must not come back (identity.delete).
+    if store.identity_pubkey(identity)? != event.pubkey {
+        return Err(Error::NoSuchIdentity);
+    }
     match ingest::ingest(store, &event.as_json(), None, now_ms / 1000)? {
         Ingested::Stored(_) | Ingested::Duplicate => {}
         Ingested::Deleted => return Err(Error::WasDeleted),
