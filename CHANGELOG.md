@@ -91,6 +91,7 @@
 - Marmot spec (replacing MIP-00…03) and NIP-78 vendored. MDK pinned at `marmotkit-v0.20.0-rc.2` (`cgka-traits`, `cgka-engine`, `storage-sqlite`); `nostr` moved to MDK's git revision; MDK's networking crates banned in `deny.toml`; system OpenSSL kept. An MLS smoke test: two Nostr keys share a group on encrypted storage.
 - Key packages (task 1): one encrypted MDK database per identity (`mls/<id>.db`, key derived from the vault), MDK's `transport-nostr-peeler` as the engine's peeler. Each identity publishes a kind 30443 key package to its write relays (on `relay.add` with write, and after unlock at a random time within the hour per identity) and replaces it once consumed, near expiry or out of date. `identity.delete` and `vault.wipe` remove the MLS state.
 - Welcomes (task 2): engines advertise Nostr routing; welcome gift wraps carry the 20-bit PoW our relays require (MDK's own wrap cannot), through our NIP-59 code.
+- Group creation (task 2): `Core::group_create` fetches members' key packages and inbox lists on Oneshot, picks packages per the Marmot selection rules, creates the group on the creator's write relays and queues each welcome to the member's inbox relays.
 
 ### Phase 3 — Client daemon and social basics
 

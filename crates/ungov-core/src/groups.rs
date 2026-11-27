@@ -15,7 +15,7 @@ use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::key_package::key_package_metadata;
+use cgka_engine::key_package::{KeyPackageRequirements, key_package_metadata};
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::GroupRecoveryMessage;
 use cgka_traits::app_components::{
@@ -24,11 +24,12 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::engine::{KeyPackage, WelcomeMetadata};
 use cgka_traits::error::PeelerError;
+use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::PeeledMessage;
 use cgka_traits::peeler::{GroupMessageMetadata, PreparedGroupMessage, TransportPeeler};
 use cgka_traits::transport::{EncryptedPayload, TransportMessage};
-use cgka_traits::types::MemberId;
+use cgka_traits::types::{MemberId, MessageId};
 use hkdf::Hkdf;
 use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
 use nostr::key::{Keys, PublicKey};
@@ -39,9 +40,13 @@ use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 use transport_nostr_peeler::{KIND_MARMOT_WELCOME_RUMOR, NostrMlsPeeler, NostrTransportEvent};
 
 use ungov_proto::OnionUrl;
+use ungov_proto::policy::Preset;
 
 use crate::Error;
+use crate::store::{GroupRow, Store};
+use crate::sync::isolation::Class;
 use crate::sync::outbox::Draft;
+use crate::sync::outbox::uniform_ms;
 
 pub const KIND_KEY_PACKAGE: Kind = Kind::Custom(30443);
 
@@ -150,17 +155,121 @@ impl AccountIdentityProofSigner for ProofSigner {
 /// Most relays a group we create routes through: every member keeps a circuit to each.
 pub const MAX_GROUP_RELAYS: usize = 5;
 
-/// The `marmot.transport.nostr.routing.v1` component of a new group: a fresh random
-/// `nostr_group_id` (never derived from anything, spec "Required group state") and `relays`.
-pub fn routing_component(relays: &[OnionUrl]) -> Result<AppComponentData, Error> {
+/// The `marmot.transport.nostr.routing.v1` component of a new group, and the group as sync
+/// will see it: a fresh random `nostr_group_id` (never derived from anything, spec "Required
+/// group state") and the first [`MAX_GROUP_RELAYS`] of `relays`.
+pub fn routing_component(
+    group_id: Vec<u8>,
+    relays: &[OnionUrl],
+) -> Result<(AppComponentData, GroupRow), Error> {
     let mut id = [0u8; 32];
     getrandom::fill(&mut id).map_err(|_| Error::Random)?;
-    let relays = relays.iter().take(MAX_GROUP_RELAYS).map(|u| u.to_string());
-    let routing = NostrRoutingV1::new(id, relays.collect()).map_err(Error::Mls)?;
-    Ok(AppComponentData {
+    let relays = &relays[..relays.len().min(MAX_GROUP_RELAYS)];
+    let routing = NostrRoutingV1::new(id, relays.iter().map(|u| u.to_string()).collect())
+        .map_err(Error::Mls)?;
+    let component = AppComponentData {
         component_id: NOSTR_ROUTING_COMPONENT_ID,
         data: encode_nostr_routing_v1(&routing).map_err(Error::Mls)?,
-    })
+    };
+    Ok((
+        component,
+        GroupRow {
+            group_id,
+            nostr_group_id: id,
+            relays: relays.to_vec(),
+        },
+    ))
+}
+
+/// Candidates older than this are stale (`foundation/key-packages.md`, "Selection").
+pub const FRESH_SECS: u64 = 30 * 24 * 3600;
+/// Most key packages one commit adds for one account (same section).
+pub const MAX_PER_ACCOUNT: usize = 20;
+/// Longest `Lifetime` a candidate may carry: 84 days and an hour (same section).
+const MAX_LIFETIME_SECS: u64 = 7_261_200;
+
+/// The key packages to add `peer` with, from their stored kind 30443 events (one per slot):
+/// valid for `req`, bound to `peer`, current; non-last-resort first, then newest, then lower
+/// KeyPackageRef (`transports/nostr.md`); every fresh one up to [`MAX_PER_ACCOUNT`], else the
+/// single best stale one.
+// shortcut: kind 5 slot deletions are not fetched; a deleted slot's last package may be picked
+// and its Welcome go unread. Fetch them with the packages once multi-device matters.
+pub fn select(
+    events: &[Event],
+    peer: &PublicKey,
+    req: &KeyPackageRequirements,
+    now: u64,
+) -> Vec<KeyPackage> {
+    let mut valid: Vec<(bool, u64, String, KeyPackage)> = events
+        .iter()
+        .filter_map(|ev| {
+            if ev.pubkey != *peer || ev.kind != KIND_KEY_PACKAGE {
+                return None;
+            }
+            let bytes = BASE64.decode(&ev.content).ok()?;
+            let kp =
+                KeyPackage::with_source_event_id(bytes, MessageId::new(ev.id.to_bytes().to_vec()))
+                    .with_protocol_profile(ProtocolProfile::Current);
+            let meta = key_package_metadata(&kp).ok()?;
+            let i = ev
+                .tags
+                .iter()
+                .find(|t| t.kind() == "i")
+                .and_then(|t| t.content());
+            let ok = meta.credential_identity_hex == peer.to_hex()
+                && i == Some(meta.key_package_ref_hex.as_str())
+                && meta.not_before <= now
+                && now <= meta.not_after
+                && meta.not_after - meta.not_before <= MAX_LIFETIME_SECS
+                && req.validate(&kp).is_ok();
+            ok.then(|| {
+                (
+                    meta.last_resort,
+                    ev.created_at.as_secs(),
+                    meta.key_package_ref_hex,
+                    kp,
+                )
+            })
+        })
+        .collect();
+    valid.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let fresh: Vec<KeyPackage> = valid
+        .iter()
+        .filter(|v| v.1 + FRESH_SECS >= now)
+        .take(MAX_PER_ACCOUNT)
+        .map(|v| v.3.clone())
+        .collect();
+    if fresh.is_empty() {
+        valid.into_iter().take(1).map(|v| v.3).collect()
+    } else {
+        fresh
+    }
+}
+
+/// Queue each welcome gift wrap for its recipient's inbox relays on Oneshot, each copy with its
+/// own delay, as DMs are (guide 11.2 step 6). A recipient missing from `inboxes` gets nothing.
+pub fn queue_welcomes(
+    store: &mut Store,
+    identity: i64,
+    welcomes: &[TransportMessage],
+    inboxes: &HashMap<PublicKey, Vec<OnionUrl>>,
+    preset: Preset,
+    now_ms: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<(), Error> {
+    for w in welcomes {
+        let wrap = Event::from_json(&w.payload)
+            .map_err(|_| Error::Mls("a welcome is not a Nostr event".into()))?;
+        let Some(to) = wrap.tags.public_keys().next() else {
+            continue;
+        };
+        for url in inboxes.get(&to).into_iter().flatten() {
+            let relay = store.relay_row(url)?;
+            let at = now_ms + uniform_ms(preset.private_delay(), rng);
+            store.outbox_add(identity, Class::Oneshot.as_str(), relay.id, &wrap, at)?;
+        }
+    }
+    Ok(())
 }
 
 /// MDK's Nostr peeler, except that welcome gift wraps go through [`crate::dm::wrap`]: MDK's
@@ -338,8 +447,6 @@ pub fn key_package_draft(kp: &KeyPackage, d: &str) -> Result<Draft, Error> {
 mod tests {
     use super::*;
     use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
-    use cgka_traits::group::ProtocolProfile;
-    use cgka_traits::types::MessageId;
 
     const POW: u8 = 8;
 
@@ -370,7 +477,7 @@ mod tests {
                 description: String::new(),
                 members: vec![kp],
                 required_features: vec![],
-                app_components: vec![routing_component(&[relay]).unwrap()],
+                app_components: vec![routing_component(vec![], &[relay]).unwrap().0],
                 initial_admins: vec![],
             })
             .await
@@ -393,5 +500,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(joined, group);
+    }
+
+    #[tokio::test]
+    async fn select_keeps_valid_fresh_packages_bound_to_their_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = mls(dir.path());
+        let (ka, kb, kc) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let mut fresh =
+            async |id: i64, k: &Keys| m.engine(id, k).unwrap().fresh_key_package().await.unwrap();
+        let (b1, b2, c) = (
+            fresh(2, &kb).await,
+            fresh(2, &kb).await,
+            fresh(3, &kc).await,
+        );
+        let now = crate::sync::engine::now_ms() / 1000;
+        let ev = |k: &Keys, kp: &KeyPackage, at: u64| {
+            let d = key_package_draft(kp, &slot_of(None).unwrap()).unwrap();
+            EventBuilder::new(d.kind, d.content)
+                .tags(d.tags)
+                .custom_created_at(Timestamp::from_secs(at))
+                .finalize(k)
+                .unwrap()
+        };
+        let relay: OnionUrl = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([5; 32])
+        )
+        .parse()
+        .unwrap();
+        let req = m
+            .engine(1, &ka)
+            .unwrap()
+            .create_key_package_requirements(&CreateGroupRequest {
+                name: String::new(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![routing_component(vec![], &[relay]).unwrap().0],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let stale = now - FRESH_SECS - 60;
+        let bytes =
+            |kps: Vec<KeyPackage>| kps.iter().map(|k| k.bytes().to_vec()).collect::<Vec<_>>();
+        // Carol's package under Bob's key is not Bob's; the stale one waits while a fresh one exists.
+        let events = [ev(&kb, &b1, now), ev(&kb, &c, now), ev(&kb, &b2, stale)];
+        let pk = kb.public_key();
+        assert_eq!(
+            bytes(select(&events, &pk, &req, now)),
+            [b1.bytes().to_vec()]
+        );
+        assert_eq!(
+            bytes(select(&events[2..], &pk, &req, now)),
+            [b2.bytes().to_vec()]
+        );
+        assert!(select(&events, &kc.public_key(), &req, now).is_empty());
     }
 }

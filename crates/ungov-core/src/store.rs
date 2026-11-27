@@ -118,6 +118,13 @@ CREATE TABLE IF NOT EXISTS dm_wrap_relay (
   relay_id INTEGER NOT NULL REFERENCES relay(id) ON DELETE CASCADE,
   PRIMARY KEY (wrap_id, relay_id)
 );
+-- Groups an identity is in (guide 11.3). The MLS state is MDK's, in `mls/<identity>.db`; this
+-- is what sync needs: the group's `h` tag and its relays (onion URLs, one per line).
+CREATE TABLE IF NOT EXISTS mls_group (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  group_id BLOB NOT NULL, nostr_group_id BLOB NOT NULL, relays TEXT NOT NULL,
+  created_at INTEGER NOT NULL, PRIMARY KEY (identity_id, group_id)
+);
 
 -- Derived data, rebuilt from `event` if lost. Rows go with their event (cascade).
 CREATE TABLE IF NOT EXISTS profile (
@@ -144,6 +151,14 @@ CREATE TABLE IF NOT EXISTS note_stat (
 
 pub struct Store {
     pub(crate) conn: Connection,
+}
+
+/// A group of one identity: MDK's group id, the `h` tag of its kind 445 events, its relays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub group_id: Vec<u8>,
+    pub nostr_group_id: [u8; 32],
+    pub relays: Vec<OnionUrl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -611,6 +626,76 @@ impl Store {
     }
 
     /// The newest stored event of `kind` by `author`.
+    /// Up to `limit` stored events of `author` and `kind`, newest first.
+    pub fn events_by(
+        &self,
+        author: &PublicKey,
+        kind: Kind,
+        limit: u32,
+    ) -> Result<Vec<Event>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT raw FROM event WHERE pubkey = ? AND kind = ? ORDER BY created_at DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                author.as_bytes().as_slice(),
+                i64::from(kind.as_u16()),
+                limit
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
+        rows.map(|raw| Event::from_json(raw?).map_err(|_| Error::BadDatabase))
+            .collect()
+    }
+
+    pub fn mls_group_add(
+        &mut self,
+        identity: i64,
+        group: &GroupRow,
+        now: u64,
+    ) -> Result<(), Error> {
+        let relays: Vec<String> = group.relays.iter().map(|u| u.to_string()).collect();
+        self.conn.execute(
+            "INSERT INTO mls_group (identity_id, group_id, nostr_group_id, relays, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM identity WHERE id = ?1)",
+            params![
+                identity,
+                group.group_id,
+                group.nostr_group_id.as_slice(),
+                relays.join("\n"),
+                now as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The identity's groups, oldest first.
+    pub fn mls_groups(&self, identity: i64) -> Result<Vec<GroupRow>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT group_id, nostr_group_id, relays FROM mls_group WHERE identity_id = ?
+             ORDER BY created_at, group_id",
+        )?;
+        let rows = stmt.query_map([identity], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (group_id, h, relays) = row?;
+            Ok(GroupRow {
+                group_id,
+                nostr_group_id: h.try_into().map_err(|_| Error::BadDatabase)?,
+                relays: relays
+                    .lines()
+                    .map(|u| u.parse().map_err(|_| Error::BadDatabase))
+                    .collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+    }
+
     pub fn latest_event(&self, author: &PublicKey, kind: Kind) -> Result<Option<Event>, Error> {
         let raw: Option<String> = self
             .conn

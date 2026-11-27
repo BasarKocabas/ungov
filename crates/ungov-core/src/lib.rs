@@ -847,6 +847,134 @@ impl Core {
         self.publish(self.prepare(identity, draft)?).map(Some)
     }
 
+    /// Groups, step 1 (guide 11.3 "Create and invite"): fetch each contact's key packages and
+    /// inbox list (kinds 30443, 10050) on Oneshot connections, as [`Core::dm_lookup`] does.
+    async fn group_lookup(
+        &mut self,
+        identity: i64,
+        contacts: &[String],
+    ) -> Result<Vec<PublicKey>, Error> {
+        let mut peers = Vec::new();
+        let mut waits = Vec::new();
+        for contact in contacts {
+            let (peer, hints) = social::parse_contact(contact)?;
+            {
+                let store = self.store()?;
+                store.identity_pubkey(identity)?;
+                // Our own other identity: the group would tie the two together (INV-6).
+                if store.identity_by_pubkey(&peer)?.is_some() {
+                    return Err(Error::LinksIdentities);
+                }
+            }
+            let relays = self.peer_relays(identity, &peer, hints)?;
+            let filters = vec![
+                Filter::new()
+                    .author(peer)
+                    .kind(groups::KIND_KEY_PACKAGE)
+                    .limit(groups::MAX_PER_ACCOUNT),
+                Filter::new().author(peer).kind(Kind::InboxRelays).limit(1),
+            ];
+            waits.extend(self.fetch_start(relays, filters)?);
+            peers.push(peer);
+        }
+        for rx in waits {
+            let _ = rx.await;
+        }
+        peers.sort();
+        peers.dedup();
+        Ok(peers)
+    }
+
+    /// Create a group of this identity and `contacts` (guide 11.3). The creator is its only
+    /// admin and its relays are the identity's write relays; each member's welcome goes to
+    /// their inbox relays on Oneshot. Current-profile creation publishes no commit (MDK:
+    /// `FoundingGroupCreated`). Yields MDK's group id.
+    pub async fn group_create(
+        &mut self,
+        identity: i64,
+        name: &str,
+        contacts: &[String],
+    ) -> Result<Vec<u8>, Error> {
+        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
+        let peers = self.group_lookup(identity, contacts).await?;
+        let (keys, relays) = {
+            let store = self.store()?;
+            let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
+            let relays: Vec<OnionUrl> = store
+                .relays(identity)?
+                .into_iter()
+                .filter(|r| r.write)
+                .map(|r| r.url)
+                .collect();
+            (keys, relays)
+        };
+        if relays.is_empty() {
+            return Err(Error::Invalid(
+                "the identity needs a write relay for its groups",
+            ));
+        }
+        let (component, mut row) = groups::routing_component(Vec::new(), &relays)?;
+        let mut req = CreateGroupRequest {
+            name: name.to_string(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: vec![component],
+            initial_admins: Vec::new(),
+        };
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let requirements = session
+            .mls
+            .engine(identity, &keys)?
+            .create_key_package_requirements(&req)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let now = now_ms() / 1000;
+        let mut inboxes = std::collections::HashMap::new();
+        {
+            let store = sync::engine::lock(&session.store);
+            for peer in &peers {
+                let stored = store.events_by(peer, groups::KIND_KEY_PACKAGE, 100)?;
+                let kps = groups::select(&stored, peer, &requirements, now);
+                if kps.is_empty() {
+                    return Err(Error::Invalid("a contact has no usable key package"));
+                }
+                let mut inbox = store.inbox_relays(peer)?;
+                inbox.truncate(dm::MAX_INBOXES);
+                if inbox.is_empty() {
+                    return Err(Error::Invalid(
+                        "a contact has no inbox relays and cannot be invited yet",
+                    ));
+                }
+                inboxes.insert(*peer, inbox);
+                req.members.extend(kps);
+            }
+        }
+        let (group_id, created) = session
+            .mls
+            .engine(identity, &keys)?
+            .create_group(req)
+            .await
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            return Err(Error::Mls(format!(
+                "unexpected creation result {created:?}"
+            )));
+        };
+        row.group_id = group_id.as_slice().to_vec();
+        let mut store = sync::engine::lock(&session.store);
+        store.mls_group_add(identity, &row, now)?;
+        groups::queue_welcomes(
+            &mut store,
+            identity,
+            &welcomes,
+            &inboxes,
+            self.policy.preset,
+            now_ms(),
+            &mut sync::outbox::os_rng,
+        )?;
+        Ok(row.group_id)
+    }
+
     pub fn change_passphrase(&self, old: &SecretString, new: &SecretString) -> Result<(), Error> {
         vault::change_passphrase(&self.vault_path(), old, new)
     }
@@ -989,6 +1117,71 @@ mod tests {
         assert!(!fs::read(&db).unwrap().starts_with(b"SQLite format 3\0"));
         core.delete_identity(id.id, &pass).unwrap();
         assert!(!db.exists());
+    }
+
+    #[tokio::test]
+    async fn a_new_group_sends_each_member_a_welcome_on_oneshot() {
+        let url = |n: u8| -> OnionUrl {
+            format!(
+                "ws://{}",
+                ungov_proto::OnionV3Addr::from_public_key([n; 32])
+            )
+            .parse()
+            .unwrap()
+        };
+        let pass = SecretString::from("pw");
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut cores = [da.path(), db.path()].map(|d| {
+            let mut c = Core::new(d.join("ungov")).unwrap();
+            c.set_policy(Policy {
+                wrap_pow_bits: 8,
+                ..Policy::default()
+            });
+            c.create(&pass, vault::FLOOR).unwrap();
+            c
+        });
+        let [a, b] = &mut cores;
+        let alice = a.identity_create(None).unwrap();
+        let bob = b.identity_create(None).unwrap();
+        a.relay_add(alice.id, &url(1), true, true, false).unwrap();
+        b.relay_add(bob.id, &url(2), true, true, true).unwrap();
+        let contact = b.share(bob.id).unwrap();
+        assert!(matches!(
+            a.group_create(alice.id, "g", std::slice::from_ref(&contact))
+                .await,
+            Err(Error::Invalid(_))
+        ));
+        b.key_package_refresh(bob.id).await.unwrap().unwrap();
+        for kind in [groups::KIND_KEY_PACKAGE, Kind::InboxRelays] {
+            let ev = b
+                .store()
+                .unwrap()
+                .latest_event(&bob.pubkey, kind)
+                .unwrap()
+                .unwrap();
+            ingest::ingest(
+                &mut a.store().unwrap(),
+                &ev.as_json(),
+                None,
+                now_ms() / 1000,
+            )
+            .unwrap();
+        }
+
+        let group = a.group_create(alice.id, "g", &[contact]).await.unwrap();
+        let s = a.store().unwrap();
+        let rows = s.mls_groups(alice.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (&rows[0].group_id, &rows[0].relays),
+            (&group, &vec![url(1)])
+        );
+        let due = s.outbox_due_oneshot(i64::MAX as u64, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1, url(2));
+        let wrap = nostr::event::Event::from_json(&due[0].0.event_raw).unwrap();
+        assert_eq!(wrap.kind, Kind::GiftWrap);
+        assert_eq!(wrap.tags.public_keys().collect::<Vec<_>>(), [bob.pubkey]);
     }
 
     #[tokio::test]
