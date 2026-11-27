@@ -45,8 +45,31 @@ deny = [
   { crate = "attohttpc" },
   { crate = "nostr-sdk" },
   { crate = "nostr-relay-pool" },
+  # MDK's networking and platform crates (acceptance phase 6; owner, 2026-11-27). Not banned:
+  # transport-nostr-peeler, MDK's kind-445 / gift-wrap protocol code, which opens nothing.
+  { crate = "nostr-gossip" },
+  { crate = "nostr-relay-builder" },
+  { crate = "transport-nostr" },
+  { crate = "transport-nostr-adapter" },
+  { crate = "agent-connector" },
+  { crate = "agent-control" },
+  { crate = "async-wsocket" },
+  { crate = "webpki-roots" },
+  { crate = "rustls" },
+  { crate = "marmot-app" },
+  { crate = "marmot-account" },
+  { crate = "marmot-pairing" },
+  { crate = "marmot-uniffi" },
+  { crate = "keyring-core" },
+  { crate = "tokio-socks" },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# MDK and the revisions it pins (owner, 2026-11-27).
+allow-git = [
+  "https://github.com/marmot-protocol/mdk",
+  "https://github.com/nostrdevkit/nostr",
+  "https://github.com/openmls/openmls.git",
+]

@@ -1,0 +1,3 @@
+[env]
+# MDK enables openssl's `vendored` feature (openssl-src); link the system OpenSSL instead (owner, 2026-11-28).
+OPENSSL_NO_VENDOR = "1"

@@ -202,7 +202,7 @@ Owner's rule: every dependency is on its newest stable release. Pin the newest o
 | Nostr primitives | `nostr` crate (rust-nostr) | Always the newest stable release (0.45.7 when phase 0 ran); it describes itself as alpha with breaking API changes. Use it for event types, IDs, signatures, filters, NIP-44, NIP-49, NIP-59, and PoW. Enable only the feature flags you need; do not enable an "all NIPs" flag. **VERIFY** feature names. |
 | Nostr client SDK | **Not used** | Do not depend on `nostr-sdk` or `nostr-relay-pool`. Their connection pooling and automatic behaviours (for example automatic relay authentication) conflict with section 7. We write a thin sync layer over our own transport. |
 | Set reconciliation | `negentropy` crate | For NIP-77. **VERIFY** it matches the protocol version in the vendored NIP-77. |
-| Group encryption | MDK (Marmot Development Kit) | Not pinned until phase 6; pin the newest MDK then. In phase 0 the only crates.io release (`mdk-core` 0.8.0, May 2026) was outdated and tied to an old `nostr` (0.44), while current MDK lived only in its git repository as unpublished, renamed crates built on a fork of `nostr`. The workspace has exactly one version of every library, the newest: never build a second, older copy of `nostr` (or anything else) to satisfy MDK, and never wall MDK off behind a module for that purpose. If the newest MDK cannot build against the newest `nostr` at phase 6, that is a major issue: stop and ask the owner (R-7). Use only the protocol and storage crates. Never use any MDK component that opens relay connections itself. **VERIFY** the current crate layout, source (crates.io or a pinned git revision), and its `nostr` requirement at the start of phase 6. |
+| Group encryption | MDK (Marmot Development Kit) | Pinned at phase 6 by git revision (owner, 2026-11-27): MDK `master` at tag `marmotkit-v0.20.0-rc.2`, crates `cgka-traits`, `cgka-engine` and `storage-sqlite`; the crates.io release (`mdk-core` 0.8.0) is outdated and tied to `nostr` 0.44. The workspace has exactly one `nostr`, the revision MDK pins, and never walls MDK off behind a module. Our own crates use only the newest version of every library; older majors that MDK pulls in underneath are allowed and listed in DECISIONS.md (owner, 2026-11-28). If a newer MDK cannot build against the newest `nostr`, that is a major issue: stop and ask the owner (R-7). Use only the protocol and storage crates. Never use any MDK component that opens relay connections itself. **VERIFY** the crate layout, source and `nostr` requirement again at each `/phase-start`. |
 | Tor client | `arti-client` | 2.6+ on the design date. Features needed: onion-service client, vanguards, bridges and pluggable transports, tokio runtime. **VERIFY** feature names and defaults. |
 | Tor onion-service host | System `tor` daemon | See section 8.4. |
 | Async runtime | `tokio` | |
@@ -227,7 +227,7 @@ Owner's rule: every dependency is on its newest stable release. Pin the newest o
 Spec sources (vendor these into `docs/specs/` at a pinned commit in phase 0):
 
 - Nostr NIPs: `https://github.com/nostr-protocol/nips` (each spec is `<number>.md`).
-- Marmot MIPs: `https://github.com/marmot-protocol/marmot`.
+- Marmot spec: `https://github.com/marmot-protocol/marmot`.
 - MDK: `https://github.com/marmot-protocol/mdk`.
 - Blossom (phase 8): the BUD documents referenced by NIP-B7.
 
@@ -251,7 +251,7 @@ Spec sources (vendor these into `docs/specs/` at a pinned commit in phase 0):
 | NIP-49 | Passphrase-encrypted secret key export (`ncryptsec`). | 4 |
 | NIP-59 | Seals and gift wraps. | 4 |
 | NIP-17 | Private direct messages (kinds 14, 15 inside 13 inside 1059; inbox relay list kind 10050). | 4 |
-| Marmot MIP-00 to MIP-03 | MLS group chat over Nostr. | 6 |
+| Marmot spec (`foundation/`, `protocol-core/`, `app-components/`, `transports/nostr.md`; replaces MIP-00 to MIP-03, see its `mip-coverage.md`) | MLS group chat over Nostr. | 6 |
 | NIP-78 | Application data kind 30078, used only **inside** encrypted group messages for the channel directory. | 6 |
 | NIP-22 | Comments (kind 1111). | 7 |
 | NIP-72 | Communities (kind 34550 definitions, kind 4550 approvals). | 7 |
@@ -1208,6 +1208,6 @@ Resolve each before the phase shown.
 | 4 | Gift-wrap deletion rule in NIP-59 / NIP-17. |
 | 4 | Latest NIP-44 version and test vectors. |
 | 5 | UI toolkit version, Wayland feature flags, Fedora build dependencies, and that its dependency tree has no network client. |
-| 6 | Current MDK crate layout, API, storage encryption, audit findings and fixes; Marmot kind numbers and MIP status. |
+| 6 | Current MDK crate layout, API, storage encryption, audit findings and fixes; Marmot kind numbers and the status of each Marmot spec file. |
 | 9 | Sandbox mechanism compatible with iced on Wayland. |
 
