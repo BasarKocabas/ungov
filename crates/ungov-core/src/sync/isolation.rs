@@ -7,12 +7,13 @@ use ungov_transport::IsolationKey;
 
 use crate::Error;
 
-/// Connection classes of guide section 7 (Groups arrives in phase 6).
+/// Connection classes of guide section 7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Class {
     Identity,
     Feed,
     Oneshot,
+    Groups,
 }
 
 impl Class {
@@ -21,11 +22,12 @@ impl Class {
             Self::Identity => "identity",
             Self::Feed => "feed",
             Self::Oneshot => "oneshot",
+            Self::Groups => "groups",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Identity, Self::Feed, Self::Oneshot]
+        [Self::Identity, Self::Feed, Self::Oneshot, Self::Groups]
             .into_iter()
             .find(|c| c.as_str() == s)
     }

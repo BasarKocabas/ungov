@@ -49,6 +49,7 @@ use crate::sync::outbox::Draft;
 use crate::sync::outbox::uniform_ms;
 
 pub const KIND_KEY_PACKAGE: Kind = Kind::Custom(30443);
+pub const KIND_GROUP_EVENT: Kind = Kind::Custom(445);
 
 /// A published key package is replaced this long before it expires.
 pub const KEY_PACKAGE_RENEW_SECS: u64 = 7 * 24 * 3600;
@@ -246,25 +247,70 @@ pub fn select(
     }
 }
 
-/// Queue each welcome gift wrap for its recipient's inbox relays on Oneshot, each copy with its
-/// own delay, as DMs are (guide 11.2 step 6). A recipient missing from `inboxes` gets nothing.
+/// Inbox relays (kind 10050, at most [`crate::dm::MAX_INBOXES`]) of each member being added.
+pub type Inboxes = HashMap<PublicKey, Vec<OnionUrl>>;
+
+/// The key packages to add `peers` with ([`select`]) and their inbox relays, for creating a
+/// group or inviting to one. Fails if any of them lacks either.
+pub fn members(
+    store: &Store,
+    peers: &[PublicKey],
+    req: &KeyPackageRequirements,
+    now: u64,
+) -> Result<(Vec<KeyPackage>, Inboxes), Error> {
+    let (mut kps, mut inboxes) = (Vec::new(), Inboxes::new());
+    for peer in peers {
+        let stored = store.events_by(peer, KIND_KEY_PACKAGE, 100)?;
+        let chosen = select(&stored, peer, req, now);
+        if chosen.is_empty() {
+            return Err(Error::Invalid("a contact has no usable key package"));
+        }
+        let mut inbox = store.inbox_relays(peer)?;
+        inbox.truncate(crate::dm::MAX_INBOXES);
+        if inbox.is_empty() {
+            return Err(Error::Invalid(
+                "a contact has no inbox relays and cannot be invited yet",
+            ));
+        }
+        inboxes.insert(*peer, inbox);
+        kps.extend(chosen);
+    }
+    Ok((kps, inboxes))
+}
+
+/// Each welcome gift wrap (as JSON) with its recipient's inbox relays: what
+/// [`queue_welcomes`] sends, kept as is while an invite's commit waits for its relay's OK.
+pub fn addressed(
+    welcomes: &[TransportMessage],
+    inboxes: &Inboxes,
+) -> Result<Vec<(String, Vec<String>)>, Error> {
+    welcomes
+        .iter()
+        .map(|w| {
+            let wrap = Event::from_json(&w.payload)
+                .map_err(|_| Error::Mls("a welcome is not a Nostr event".into()))?;
+            let to = wrap.tags.public_keys().next();
+            let urls = to.and_then(|to| inboxes.get(&to)).into_iter().flatten();
+            Ok((wrap.as_json(), urls.map(|u| u.to_string()).collect()))
+        })
+        .collect()
+}
+
+/// Queue each welcome for its recipient's inbox relays on Oneshot, each copy with its own
+/// delay, as DMs are (guide 11.2 step 6).
 pub fn queue_welcomes(
     store: &mut Store,
     identity: i64,
-    welcomes: &[TransportMessage],
-    inboxes: &HashMap<PublicKey, Vec<OnionUrl>>,
+    welcomes: &[(String, Vec<String>)],
     preset: Preset,
     now_ms: u64,
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<(), Error> {
-    for w in welcomes {
-        let wrap = Event::from_json(&w.payload)
-            .map_err(|_| Error::Mls("a welcome is not a Nostr event".into()))?;
-        let Some(to) = wrap.tags.public_keys().next() else {
-            continue;
-        };
-        for url in inboxes.get(&to).into_iter().flatten() {
-            let relay = store.relay_row(url)?;
+    for (raw, urls) in welcomes {
+        let wrap = Event::from_json(raw).map_err(|_| Error::BadDatabase)?;
+        for url in urls {
+            let url: OnionUrl = url.parse().map_err(|_| Error::BadDatabase)?;
+            let relay = store.relay_row(&url)?;
             let at = now_ms + uniform_ms(preset.private_delay(), rng);
             store.outbox_add(identity, Class::Oneshot.as_str(), relay.id, &wrap, at)?;
         }

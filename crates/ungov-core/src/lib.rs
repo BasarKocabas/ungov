@@ -941,26 +941,13 @@ impl Core {
             .create_key_package_requirements(&req)
             .map_err(|e| Error::Mls(e.to_string()))?;
         let now = now_ms() / 1000;
-        let mut inboxes = std::collections::HashMap::new();
-        {
-            let store = sync::engine::lock(&session.store);
-            for peer in &peers {
-                let stored = store.events_by(peer, groups::KIND_KEY_PACKAGE, 100)?;
-                let kps = groups::select(&stored, peer, &requirements, now);
-                if kps.is_empty() {
-                    return Err(Error::Invalid("a contact has no usable key package"));
-                }
-                let mut inbox = store.inbox_relays(peer)?;
-                inbox.truncate(dm::MAX_INBOXES);
-                if inbox.is_empty() {
-                    return Err(Error::Invalid(
-                        "a contact has no inbox relays and cannot be invited yet",
-                    ));
-                }
-                inboxes.insert(*peer, inbox);
-                req.members.extend(kps);
-            }
-        }
+        let (kps, inboxes) = groups::members(
+            &sync::engine::lock(&session.store),
+            &peers,
+            &requirements,
+            now,
+        )?;
+        req.members = kps;
         let (group_id, created) = session
             .mls
             .engine(identity, &keys)?
@@ -973,18 +960,145 @@ impl Core {
             )));
         };
         row.group_id = group_id.as_slice().to_vec();
-        let mut store = sync::engine::lock(&session.store);
-        store.mls_group_add(identity, &row, now)?;
-        groups::queue_welcomes(
-            &mut store,
-            identity,
-            &welcomes,
-            &inboxes,
-            self.policy.preset,
-            now_ms(),
-            &mut sync::outbox::os_rng,
-        )?;
+        {
+            let mut store = sync::engine::lock(&session.store);
+            store.mls_group_add(identity, &row, now)?;
+            groups::queue_welcomes(
+                &mut store,
+                identity,
+                &groups::addressed(&welcomes, &inboxes)?,
+                self.policy.preset,
+                now_ms(),
+                &mut sync::outbox::os_rng,
+            )?;
+        }
+        self.refresh_sync()?;
         Ok(row.group_id)
+    }
+
+    /// Invite `contacts` to one of this identity's groups (guide 11.3). MDK stages the commit;
+    /// it goes out on the Groups class to every group relay, and the welcomes wait in
+    /// `mls_pending` until a relay has accepted the commit ([`Core::group_publish_check`]),
+    /// as the spec's publish-before-apply rule requires.
+    pub async fn group_invite(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        contacts: &[String],
+    ) -> Result<(), Error> {
+        use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
+        let peers = self.group_lookup(identity, contacts).await?;
+        let (keys, group) = {
+            let store = self.store()?;
+            let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
+            let group = store
+                .mls_groups(identity)?
+                .into_iter()
+                .find(|g| g.group_id == group_id);
+            (keys, group.ok_or(Error::Invalid("no such group"))?)
+        };
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let requirements = engine
+            .invite_key_package_requirements(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let (kps, inboxes) = groups::members(
+            &sync::engine::lock(&session.store),
+            &peers,
+            &requirements,
+            now_ms() / 1000,
+        )?;
+        let sent = engine
+            .send(SendIntent::Invite {
+                group_id: gid,
+                key_packages: kps,
+                initial_admins: Vec::new(),
+            })
+            .await
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let SendResult::GroupEvolution {
+            msg,
+            welcomes,
+            pending,
+        } = sent
+        else {
+            return Err(Error::Mls(format!("unexpected invite result {sent:?}")));
+        };
+        let commit = nostr::event::Event::from_json(&msg.payload)
+            .map_err(|_| Error::Mls("the commit is not a Nostr event".into()))?;
+        let welcomes = groups::addressed(&welcomes, &inboxes)?;
+        let mut store = sync::engine::lock(&session.store);
+        store.mls_pending_add(
+            identity,
+            pending.as_u64(),
+            &group.group_id,
+            &commit.id,
+            &welcomes,
+        )?;
+        let now = now_ms();
+        for url in &group.relays {
+            let relay = store.relay_row(url)?;
+            let at = now
+                + sync::outbox::uniform_ms(
+                    self.policy.preset.private_delay(),
+                    &mut sync::outbox::os_rng,
+                );
+            store.outbox_add(
+                identity,
+                sync::isolation::Class::Groups.as_str(),
+                relay.id,
+                &commit,
+                at,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Finish staged group changes whose commit a relay has now accepted: MDK applies it and
+    /// the welcomes are queued. One every relay refused is rolled back (MDK `publish_failed`),
+    /// its welcomes dropped. Run after outbox progress; returns how many were settled.
+    // shortcut: a commit whose relays are all unreachable stays staged (the group refuses new
+    // changes) until one answers; add a deadline if that proves common.
+    pub async fn group_publish_check(&mut self) -> Result<usize, Error> {
+        use cgka_traits::engine::CgkaEngine;
+        use cgka_traits::engine_state::PendingStateRef;
+        let rows = self.store()?.mls_pending_all()?;
+        let mut settled = 0;
+        for row in rows {
+            let (sent, open) = self.store()?.outbox_progress(
+                row.identity,
+                sync::isolation::Class::Groups.as_str(),
+                &row.commit_id,
+            )?;
+            if sent == 0 && open > 0 {
+                continue;
+            }
+            let keys = nostr::key::Keys::new(self.store()?.identity_secret(row.identity)?);
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            let engine = session.mls.engine(row.identity, &keys)?;
+            let pending = PendingStateRef::new(row.pending_ref);
+            let outcome = if sent > 0 {
+                engine.confirm_published(pending).await.map(drop)
+            } else {
+                engine.publish_failed(pending).await
+            };
+            let mut store = sync::engine::lock(&session.store);
+            store.mls_pending_remove(row.identity, row.pending_ref)?;
+            outcome.map_err(|e| Error::Mls(e.to_string()))?;
+            if sent > 0 {
+                groups::queue_welcomes(
+                    &mut store,
+                    row.identity,
+                    &row.welcomes,
+                    self.policy.preset,
+                    now_ms(),
+                    &mut sync::outbox::os_rng,
+                )?;
+            }
+            settled += 1;
+        }
+        Ok(settled)
     }
 
     /// Invitations waiting for an answer (owner, 2026-11-28: never joined on arrival).
@@ -1037,6 +1151,7 @@ impl Core {
                 .collect(),
         };
         sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
+        self.refresh_sync()?;
         self.key_package_publish(identity, true).await?;
         Ok(group.group_id)
     }
@@ -1314,6 +1429,54 @@ mod tests {
             b.group_decline(bob.id, &wrap.id),
             Err(Error::Invalid(_))
         ));
+
+        // An invite whose commit every relay refuses is rolled back; its welcome never leaves.
+        let carol = b.identity_create(None).unwrap();
+        b.relay_add(carol.id, &url(3), true, true, true).unwrap();
+        b.key_package_refresh(carol.id).await.unwrap().unwrap();
+        for kind in [groups::KIND_KEY_PACKAGE, Kind::InboxRelays] {
+            let ev = b
+                .store()
+                .unwrap()
+                .latest_event(&carol.pubkey, kind)
+                .unwrap()
+                .unwrap();
+            ingest::ingest(
+                &mut a.store().unwrap(),
+                &ev.as_json(),
+                None,
+                now_ms() / 1000,
+            )
+            .unwrap();
+        }
+        let to_carol = [b.share(carol.id).unwrap()];
+        a.group_invite(alice.id, &group, &to_carol).await.unwrap();
+        assert_eq!(a.group_publish_check().await.unwrap(), 0, "still queued");
+        let oneshot_rows = |a: &Core| {
+            a.store()
+                .unwrap()
+                .outbox_due_oneshot(i64::MAX as u64, 10)
+                .unwrap()
+                .len()
+        };
+        let before = oneshot_rows(a);
+        {
+            let mut s = a.store().unwrap();
+            let relay = s.relay_row(&url(1)).unwrap().id;
+            let rows = s.outbox_pending(alice.id, "groups", relay).unwrap();
+            assert_eq!(rows.len(), 1);
+            let commit = nostr::event::Event::from_json(&rows[0].event_raw).unwrap();
+            assert_eq!(commit.kind, groups::KIND_GROUP_EVENT);
+            assert_ne!(commit.pubkey, alice.pubkey, "signed by a one-time key");
+            s.outbox_update(rows[0].id, "failed", None, None, Some("blocked: test"))
+                .unwrap();
+        }
+        assert_eq!(a.group_publish_check().await.unwrap(), 1);
+        assert!(a.store().unwrap().mls_pending_all().unwrap().is_empty());
+        assert_eq!(oneshot_rows(a), before, "no welcome for a refused commit");
+        // The group takes a new change after the rollback.
+        a.group_invite(alice.id, &group, &to_carol).await.unwrap();
+        assert_eq!(a.store().unwrap().mls_pending_all().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ use ungov_proto::policy::Preset;
 use ungov_transport::Transport;
 
 use crate::Error;
+use crate::groups::KIND_GROUP_EVENT;
 use crate::ingest;
 use crate::store::{OutboxRow, RelayRow, Store};
 use crate::sync::conn::{ConnError, RelayConn};
@@ -98,6 +99,8 @@ pub struct Engine {
     /// Running tasks per (identity, relay, read, write, inbox), so [`Engine::sync`] touches
     /// only what changed.
     running: HashMap<(i64, i64, bool, bool, bool), Vec<AbortHandle>>,
+    /// Groups sessions per (identity, relay): one for each relay of the identity's groups.
+    groups: HashMap<(i64, i64), AbortHandle>,
     ctx: Arc<Ctx>,
 }
 
@@ -176,6 +179,7 @@ impl Engine {
         let mut engine = Self {
             tasks,
             running: HashMap::new(),
+            groups: HashMap::new(),
             ctx,
         };
         engine.sync()?;
@@ -187,14 +191,34 @@ impl Engine {
     /// as it is, so one identity's change is not visible on another's connections.
     pub fn sync(&mut self) -> Result<(), Error> {
         let mut want = HashMap::new();
-        let store = lock(&self.ctx.store);
+        let mut want_groups = HashMap::new();
+        let mut store = lock(&self.ctx.store);
         for identity in store.identity_list()? {
             for relay in store.relays(identity.id)? {
                 let key = (identity.id, relay.id, relay.read, relay.write, relay.inbox);
                 want.insert(key, (identity.pubkey, relay));
             }
+            for group in store.mls_groups(identity.id)? {
+                for url in &group.relays {
+                    let relay = store.relay_row(url)?;
+                    want_groups.insert((identity.id, relay.id), (identity.pubkey, relay));
+                }
+            }
         }
         drop(store);
+        self.groups.retain(|key, handle| {
+            let keep = want_groups.contains_key(key);
+            if !keep {
+                handle.abort();
+            }
+            keep
+        });
+        for (key, (pubkey, relay)) in want_groups {
+            if !self.groups.contains_key(&key) {
+                let task = send_task(self.ctx.clone(), Class::Groups, key.0, pubkey, relay);
+                self.groups.insert(key, self.tasks.spawn(task));
+            }
+        }
         let ctx = &self.ctx;
         self.running.retain(|key, handles| {
             let keep = want.contains_key(key);
@@ -212,10 +236,13 @@ impl Engine {
             let (ctx, id) = (&self.ctx, key.0);
             let mut handles = Vec::new();
             if relay.write {
-                handles.push(
-                    self.tasks
-                        .spawn(send_task(ctx.clone(), id, pubkey, relay.clone())),
-                );
+                handles.push(self.tasks.spawn(send_task(
+                    ctx.clone(),
+                    Class::Identity,
+                    id,
+                    pubkey,
+                    relay.clone(),
+                )));
             }
             if relay.inbox {
                 handles.push(
@@ -270,11 +297,12 @@ impl Engine {
 }
 
 /// Publish due Identity-class outbox rows to one relay on one long-lived connection.
-async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
-    let class = Class::Identity;
-    let key = ctx
-        .iso
-        .key(identity, Class::Identity, &relay.url.to_string());
+/// Send this identity's queued rows of `class` to `relay` in order, on one long-lived
+/// connection: Identity (its own events, guide 10.5 "Outbox") or Groups (kind 445 events,
+/// each signed by a one-time key, guide 11.3). Neither ever answers `AUTH` (section 7 rule 2).
+// shortcut: Groups sessions only publish; their `kinds:[445]`, `#h` subscription is task 3.
+async fn send_task(ctx: Arc<Ctx>, class: Class, identity: i64, pubkey: PublicKey, relay: RelayRow) {
+    let key = ctx.iso.key(identity, class, &relay.url.to_string());
     let mut conn: Option<RelayConn> = None;
     let mut failures = 0;
     loop {
@@ -292,13 +320,18 @@ async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Relay
         };
         // INV-7 / section 7: the Identity class only ever carries this identity's own events,
         // and never a gift wrap (signed by a one-time key, so the first check already holds).
-        if event.pubkey != pubkey || event.kind == Kind::GiftWrap {
+        // The Groups class carries only group events, never one signed by the identity key.
+        let fits = match class {
+            Class::Groups => event.kind == KIND_GROUP_EVENT && event.pubkey != pubkey,
+            _ => event.pubkey == pubkey && event.kind != Kind::GiftWrap,
+        };
+        if !fits {
             let _ = lock(&ctx.store).outbox_update(
                 row.id,
                 "failed",
                 None,
                 None,
-                Some("not this identity's event"),
+                Some("not an event of this class"),
             );
             continue;
         }

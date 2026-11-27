@@ -125,6 +125,14 @@ CREATE TABLE IF NOT EXISTS mls_group (
   group_id BLOB NOT NULL, nostr_group_id BLOB NOT NULL, relays TEXT NOT NULL,
   created_at INTEGER NOT NULL, PRIMARY KEY (identity_id, group_id)
 );
+-- Invites whose commit waits for a relay's OK before MDK applies it (publish-before-apply,
+-- Marmot `protocol-core/publish-lifecycle.md`). `welcomes`: JSON [[wrap, [inbox url…]]…], queued
+-- on Oneshot once the commit is accepted.
+CREATE TABLE IF NOT EXISTS mls_pending (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  pending_ref INTEGER NOT NULL, group_id BLOB NOT NULL, commit_id BLOB NOT NULL,
+  welcomes TEXT NOT NULL, PRIMARY KEY (identity_id, pending_ref)
+);
 -- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
 -- joined and no relay of the inviter's is contacted before that (owner, 2026-11-28).
 CREATE TABLE IF NOT EXISTS mls_invite (
@@ -158,6 +166,16 @@ CREATE TABLE IF NOT EXISTS note_stat (
 
 pub struct Store {
     pub(crate) conn: Connection,
+}
+
+/// A staged group change waiting for its commit to be accepted (`mls_pending`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCommit {
+    pub identity: i64,
+    pub pending_ref: u64,
+    pub group_id: Vec<u8>,
+    pub commit_id: EventId,
+    pub welcomes: Vec<(String, Vec<String>)>,
 }
 
 /// A pending invitation: the gift wrap's ID and who sealed it.
@@ -682,6 +700,84 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn mls_pending_add(
+        &mut self,
+        identity: i64,
+        pending_ref: u64,
+        group_id: &[u8],
+        commit_id: &EventId,
+        welcomes: &[(String, Vec<String>)],
+    ) -> Result<(), Error> {
+        let welcomes = serde_json::to_string(welcomes).map_err(|_| Error::BadDatabase)?;
+        self.conn.execute(
+            "INSERT INTO mls_pending (identity_id, pending_ref, group_id, commit_id, welcomes)
+             VALUES (?, ?, ?, ?, ?)",
+            params![
+                identity,
+                pending_ref as i64,
+                group_id,
+                commit_id.as_bytes().as_slice(),
+                welcomes
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every staged group change of every identity.
+    pub fn mls_pending_all(&self) -> Result<Vec<PendingCommit>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT identity_id, pending_ref, group_id, commit_id, welcomes FROM mls_pending
+             ORDER BY identity_id, pending_ref",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (identity, pending_ref, group_id, commit, welcomes) = row?;
+            Ok(PendingCommit {
+                identity,
+                pending_ref: pending_ref as u64,
+                group_id,
+                commit_id: EventId::from_slice(&commit).map_err(|_| Error::BadDatabase)?,
+                welcomes: serde_json::from_str(&welcomes).map_err(|_| Error::BadDatabase)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn mls_pending_remove(&mut self, identity: i64, pending_ref: u64) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM mls_pending WHERE identity_id = ? AND pending_ref = ?",
+            params![identity, pending_ref as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Of one event's outbox rows of `class`: how many a relay accepted, how many are still
+    /// queued.
+    pub fn outbox_progress(
+        &self,
+        identity: i64,
+        class: &str,
+        id: &EventId,
+    ) -> Result<(u32, u32), Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT coalesce(sum(state = 'sent'), 0), coalesce(sum(state = 'pending'), 0)
+                 FROM outbox WHERE identity_id = ? AND class = ? AND event_id = ?",
+            )?
+            .query_row(params![identity, class, id.as_bytes().as_slice()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
     }
 
     /// The identity's pending invitations, oldest first.
