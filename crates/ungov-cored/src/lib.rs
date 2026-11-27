@@ -152,8 +152,9 @@ struct State {
     /// Unlocked, but the Tor client could not be made (say, an obfs4 bridge whose binary was
     /// uninstalled): shown as offline, so the bridges can be fixed in Settings.
     tor_error: Option<String>,
-    /// Bumped by each `start`: key package tasks of an earlier round stop.
-    kp_round: u64,
+    /// Bumped by each `start`: background tasks of an earlier round (key packages, group
+    /// commits) stop.
+    round: u64,
 }
 
 /// `config.toml` (guide 10.1): no identities or relays, only how to reach the network and
@@ -311,7 +312,7 @@ impl Daemon {
                 transport: None,
                 config,
                 tor_error: None,
-                kp_round: 0,
+                round: 0,
             }),
             wiped: AtomicBool::new(false),
             exit: Notify::new(),
@@ -1125,16 +1126,45 @@ impl Daemon {
         }
         s.transport = Some(t);
         self.prune(s);
+        s.round += 1;
         self.refresh_key_packages(s);
+        self.settle_group_commits(s);
         Ok(())
+    }
+
+    /// Staged group changes are applied once a relay accepted their commit, and their
+    /// welcomes sent (`Core::group_publish_check`): checked once now (a restart may find them
+    /// done) and after store changes, which include every outbox update.
+    fn settle_group_commits(self: &Arc<Self>, s: &State) {
+        let (me, round) = (self.clone(), s.round);
+        let mut changes = s.core.changes();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let mut st = me.state.lock().await;
+                    if st.round != round {
+                        return;
+                    }
+                    match st.core.group_publish_check().await {
+                        Err(ungov_core::Error::Locked) => return,
+                        Err(e) => tracing::warn!(error = %e, "group commit not settled"),
+                        Ok(_) => {}
+                    }
+                    changes.mark_unchanged();
+                }
+                if changes.changed().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(GROUP_CHECK_SETTLE).await;
+            }
+        });
     }
 
     /// Each identity checks its key package (guide 11.3) at its own random time within the
     /// hour after unlock, then every 6 to 7 hours: identities due together must not publish
     /// together (P-11), and `created_at` would show it.
-    fn refresh_key_packages(self: &Arc<Self>, s: &mut State) {
-        s.kp_round += 1;
-        let round = s.kp_round;
+    fn refresh_key_packages(self: &Arc<Self>, s: &State) {
+        let round = s.round;
         let ids = match s.core.store().and_then(|st| st.identity_list()) {
             Ok(list) => list.into_iter().map(|i| i.id),
             Err(e) => return tracing::warn!(error = %e, "identities not read"),
@@ -1147,7 +1177,7 @@ impl Daemon {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                     let mut st = me.state.lock().await;
-                    if st.kp_round != round {
+                    if st.round != round {
                         return;
                     }
                     match st.core.key_package_refresh(id).await {
@@ -1165,6 +1195,8 @@ impl Daemon {
 }
 
 const KEY_PACKAGE_SPREAD_MS: u64 = 3_600_000;
+/// After a store change, wait this long for more before checking staged group commits.
+const GROUP_CHECK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Between checks of one identity's key package, plus up to [`KEY_PACKAGE_SPREAD_MS`]: often
 /// enough to replace one within its 7-day renewal window and to retire old ones in time.
 const KEY_PACKAGE_EVERY_MS: u64 = 6 * 3_600_000;
