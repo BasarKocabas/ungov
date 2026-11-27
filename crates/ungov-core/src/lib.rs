@@ -125,6 +125,16 @@ struct Session {
     profile_fetches: std::collections::HashMap<(i64, PublicKey), std::time::Instant>,
 }
 
+/// What [`Core::fetch_profile`] did.
+pub enum ProfileFetch {
+    /// Own key, followed key, or asked lately (maybe still on its way).
+    NotNeeded,
+    /// No relay to ask, or sync isn't running.
+    Unreachable,
+    /// Yields how many relays answered.
+    Started(oneshot::Receiver<usize>),
+}
+
 /// How long an opened profile's fetch counts as fresh.
 const PROFILE_FETCH_FRESH: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -619,17 +629,13 @@ impl Core {
     /// An opened profile (guide 10.5 "On demand"): the author's profile and recent notes, on
     /// Oneshot connections. Nothing for the vault's own keys (local) or a key this identity
     /// follows (the standing sync brings those).
-    pub fn fetch_profile(
-        &mut self,
-        identity: i64,
-        contact: &str,
-    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+    pub fn fetch_profile(&mut self, identity: i64, contact: &str) -> Result<ProfileFetch, Error> {
         let (pk, hints) = social::parse_contact(contact)?;
         {
             let store = self.store()?;
             store.identity_pubkey(identity)?;
             if store.identity_by_pubkey(&pk)?.is_some() || store.follows(identity)?.contains(&pk) {
-                return Ok(None);
+                return Ok(ProfileFetch::NotNeeded);
             }
         }
         let session = self.session.as_mut().ok_or(Error::Locked)?;
@@ -638,21 +644,21 @@ impl Core {
             .profile_fetches
             .retain(|_, at| now.duration_since(*at) < PROFILE_FETCH_FRESH);
         if session.profile_fetches.contains_key(&(identity, pk)) {
-            return Ok(None);
+            return Ok(ProfileFetch::NotNeeded);
         }
         let relays = self.peer_relays(identity, &pk, hints)?;
         let filters = vec![
             Filter::new().author(pk).kind(Kind::Metadata).limit(1),
             Filter::new().author(pk).kind(Kind::TextNote).limit(50),
         ];
-        let rx = self.fetch_start(relays, filters)?;
-        if rx.is_some()
-            && let Some(s) = self.session.as_mut()
-        {
+        let Some(rx) = self.fetch_start(relays, filters)? else {
+            return Ok(ProfileFetch::Unreachable);
+        };
+        if let Some(s) = self.session.as_mut() {
             s.profile_fetches
                 .insert((identity, pk), std::time::Instant::now());
         }
-        Ok(rx)
+        Ok(ProfileFetch::Started(rx))
     }
 
     /// A profile fetch no relay answered (Tor not ready, relays down): the next open of that

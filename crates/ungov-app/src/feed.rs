@@ -258,8 +258,9 @@ pub enum FeedMsg {
     ReplyTo(String),
     OpenProfile(String),
     ProfileLoaded(i64, String, Result<(ProfileInfo, bool, bool), Fail>),
-    /// identity, profile contact: `profile.fetch` is done.
-    ProfileFetched(i64, String, Result<(), Fail>),
+    /// identity, profile contact: `profile.fetch` is done; `true` if a relay answered (or
+    /// nothing had to be asked).
+    ProfileFetched(i64, String, Result<bool, Fail>),
     Follow(bool),
     Mute(bool),
     ProfileSaved(i64, String, Result<(), Fail>),
@@ -506,7 +507,7 @@ impl App {
             identity,
             contact: contact.clone(),
         };
-        let done = move |r: Result<(), Fail>| {
+        let done = move |r: Result<bool, Fail>| {
             msg(pane, FeedMsg::ProfileFetched(identity, contact.clone(), r))
         };
         Task::perform(alone(self.socket.clone(), "profile.fetch", params), done)
@@ -961,17 +962,22 @@ impl App {
                 let View::Profile(p) = &mut home.pane_mut(pane).view else {
                     return Task::none();
                 };
-                if p.contact != contact || !p.fetching {
+                if p.contact != contact {
                     return Task::none();
                 }
-                p.fetching = false;
+                let was_fetching = std::mem::take(&mut p.fetching);
                 match r {
-                    // Read again: the name, about and notes the relays had.
-                    Ok(()) => self.load_profile(pane, contact),
+                    // Read again: the name, about and notes the relays had. Any answer counts,
+                    // also one from before a reopen (the reopen's own fetch was not needed).
+                    Ok(true) => {
+                        p.fetch_failed = false;
+                        self.load_profile(pane, contact)
+                    }
                     Err(Fail::Gone(e)) => self.lost(e),
                     Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
-                    Err(_) => {
-                        p.fetch_failed = true;
+                    // Nobody answered: said, never shown as an empty profile.
+                    Ok(false) | Err(_) => {
+                        p.fetch_failed |= was_fetching;
                         Task::none()
                     }
                 }

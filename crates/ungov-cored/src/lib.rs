@@ -27,7 +27,7 @@ use ungov_core::social;
 use ungov_core::sync::EngineConfig;
 use ungov_core::sync::outbox::Pending;
 use ungov_core::vault::KdfParams;
-use ungov_core::{Core, Error};
+use ungov_core::{Core, Error, ProfileFetch};
 use ungov_ipc::{
     Author, AuthorPage, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations,
     Delivery, DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityDelete,
@@ -942,21 +942,26 @@ impl Daemon {
     /// app then reads it with `profile.get` and `feed.author`.
     async fn profile_fetch(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
         let p: Contact = params(p)?;
-        let rx = {
+        let started = {
             let mut s = self.state.lock().await;
             known_identity(&*s.core.store().map_err(rpc)?, p.identity)?;
             s.core.fetch_profile(p.identity, &p.contact).map_err(rpc)?
         };
-        // Nobody answered (Tor not ready, relays down): the next open may try again.
-        if let Some(rx) = rx
-            && rx.await.unwrap_or(0) == 0
-        {
+        // Whether a relay answered (or nothing had to be asked): false lets the app say so
+        // instead of showing an empty profile.
+        let answered = match started {
+            ProfileFetch::NotNeeded => true,
+            ProfileFetch::Unreachable => false,
+            ProfileFetch::Started(rx) => rx.await.unwrap_or(0) > 0,
+        };
+        if !answered {
+            // The next open may try again.
             let mut s = self.state.lock().await;
             s.core
                 .profile_fetch_unanswered(p.identity, &p.contact)
                 .map_err(rpc)?;
         }
-        json(())
+        json(answered)
     }
 
     async fn thread(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {

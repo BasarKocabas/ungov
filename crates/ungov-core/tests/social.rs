@@ -12,7 +12,7 @@ use nostr::event::EventId;
 use secrecy::SecretString;
 use ungov_core::social::NoteView;
 use ungov_core::sync::EngineConfig;
-use ungov_core::{Core, Identity, Policy, vault};
+use ungov_core::{Core, Identity, Policy, ProfileFetch, vault};
 use ungov_proto::policy::Preset;
 use ungov_transport::Transport;
 
@@ -284,7 +284,9 @@ async fn an_opened_profile_fetches_name_and_notes() {
             .all(|r| s.outbox_pending(b.id, "identity", r.id).unwrap().is_empty())
     })
     .await;
-    let rx = alice.fetch_profile(a.id, &contact).unwrap().unwrap();
+    let ProfileFetch::Started(rx) = alice.fetch_profile(a.id, &contact).unwrap() else {
+        panic!("a stranger's profile is fetched")
+    };
     assert_eq!(rx.await.unwrap(), 1, "the relay answered");
     assert_eq!(
         alice.profile(&b.pubkey).unwrap().author.name.as_deref(),
@@ -297,15 +299,26 @@ async fn an_opened_profile_fetches_name_and_notes() {
     net.assert_inv6(&[a.pubkey, b.pubkey]);
     net.assert_feed_class();
     // Opened again soon after: no new circuits.
-    assert!(alice.fetch_profile(a.id, &contact).unwrap().is_none());
+    assert!(matches!(
+        alice.fetch_profile(a.id, &contact).unwrap(),
+        ProfileFetch::NotNeeded
+    ));
     // Unless nobody answered last time.
     alice.profile_fetch_unanswered(a.id, &contact).unwrap();
-    let again = alice.fetch_profile(a.id, &contact).unwrap().unwrap();
+    let ProfileFetch::Started(again) = alice.fetch_profile(a.id, &contact).unwrap() else {
+        panic!("tried again")
+    };
     let _ = again.await;
 
     // Nothing to fetch for a followed key or the vault's own.
     alice.follow_add(a.id, &contact).unwrap();
-    assert!(alice.fetch_profile(a.id, &contact).unwrap().is_none());
+    assert!(matches!(
+        alice.fetch_profile(a.id, &contact).unwrap(),
+        ProfileFetch::NotNeeded
+    ));
     let own = alice.share(a.id).unwrap();
-    assert!(alice.fetch_profile(a.id, &own).unwrap().is_none());
+    assert!(matches!(
+        alice.fetch_profile(a.id, &own).unwrap(),
+        ProfileFetch::NotNeeded
+    ));
 }

@@ -3335,24 +3335,21 @@ mod tests {
 
         let _ = app.update(f(feed::FeedMsg::OpenProfile("npub1bob".into())));
         assert_eq!(fetching(&app), (true, false));
+        let done = |who: &str, id, r| f(feed::FeedMsg::ProfileFetched(id, who.into(), r));
         // Another identity's or another profile's answer is dropped.
-        let _ = app.update(f(feed::FeedMsg::ProfileFetched(
-            2,
-            "npub1bob".into(),
-            Ok(()),
-        )));
-        let _ = app.update(f(feed::FeedMsg::ProfileFetched(
-            1,
-            "npub1eve".into(),
-            Ok(()),
-        )));
+        let _ = app.update(done("npub1bob", 2, Ok(true)));
+        let _ = app.update(done("npub1eve", 1, Ok(true)));
         assert_eq!(fetching(&app), (true, false));
-        let _ = app.update(f(feed::FeedMsg::ProfileFetched(
-            1,
-            "npub1bob".into(),
-            Err(Fail::Other("tor".into())),
-        )));
+        // No relay answered: said so, never an empty profile.
+        let _ = app.update(done("npub1bob", 1, Ok(false)));
         assert_eq!(fetching(&app), (false, true));
+        // Reopened while the first fetch is still on its way: the reopen's own fetch is not
+        // needed and answers at once; the first one's later answer still counts.
+        let _ = app.update(f(feed::FeedMsg::OpenProfile("npub1bob".into())));
+        let _ = app.update(done("npub1bob", 1, Ok(true)));
+        assert_eq!(fetching(&app), (false, false));
+        let _ = app.update(done("npub1bob", 1, Ok(true)));
+        assert_eq!(fetching(&app), (false, false));
     }
 
     #[test]
