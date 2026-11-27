@@ -961,9 +961,8 @@ impl App {
                         Tab::Home => Some(feed::Pane::Home),
                         Tab::Discover => Some(feed::Pane::Discover),
                         _ => None,
-                    } && !home.pane(pane).posting()
-                    {
-                        home.pane_mut(pane).view = feed::View::Feed;
+                    } {
+                        return self.feed_update(pane, feed::FeedMsg::Back);
                     }
                 }
                 Task::none()
@@ -1819,14 +1818,18 @@ impl App {
                     label(&a.fingerprint)
                         .font(t::MONO)
                         .size(t::META)
-                        .color(t::QUIET),
+                        .color(t::QUIET)
+                        .wrapping(iced::widget::text::Wrapping::None),
                 ]
                 .spacing(t::S2)
                 .align_y(Alignment::Center)
             },
         );
         row![
-            label(home.tab.title()).size(t::TITLE).font(t::SANS_BOLD),
+            label(home.tab.title())
+                .size(t::TITLE)
+                .font(t::SANS_BOLD)
+                .wrapping(iced::widget::text::Wrapping::None),
             Space::new().width(t::S4),
             who,
             Space::new().width(Length::Fill),
@@ -1870,7 +1873,11 @@ impl App {
                 t::FAILED,
             ),
         };
-        label(words).size(t::META).color(color).into()
+        label(words)
+            .size(t::META)
+            .color(color)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into()
     }
 }
 
@@ -1975,7 +1982,8 @@ fn ident_entry(ident: &Ident, ring: Option<Color>) -> Element<'_, Message> {
             label(&ident.fingerprint)
                 .font(t::MONO)
                 .size(t::META)
-                .color(t::QUIET),
+                .color(t::QUIET)
+                .wrapping(iced::widget::text::Wrapping::None),
         ]
         .spacing(2),
     ]
@@ -3172,6 +3180,81 @@ mod tests {
         assert_eq!(h.active, 1);
         assert!(h.discover.relay.is_none() && matches!(h.discover.view, feed::View::Feed));
         assert_eq!(h.discover.pane, feed::Pane::Discover);
+    }
+
+    #[test]
+    fn following_lists_open_profiles_and_come_back() {
+        let mut app = app_on_home();
+        let f = |m| Message::Feed(m);
+        let who = |npub: &str, name: &str| ungov_ipc::Author {
+            npub: npub.into(),
+            name: Some(name.into()),
+            fingerprint: "abcd ef01".into(),
+        };
+        let _ = app.update(f(feed::FeedMsg::OpenFollowing));
+        let first = match &home(&app).feed.view {
+            feed::View::Following(fl) => fl.asked,
+            _ => panic!(),
+        };
+        let _ = app.update(f(feed::FeedMsg::OpenFollowing));
+        let epoch = match &home(&app).feed.view {
+            feed::View::Following(fl) => fl.asked,
+            _ => panic!(),
+        };
+        // An answer to an earlier load, or for another identity, is dropped.
+        let stale = first;
+        let _ = app.update(f(feed::FeedMsg::FollowingLoaded(
+            1,
+            stale,
+            Ok((vec![who("npub1x", "x")], vec![])),
+        )));
+        let _ = app.update(f(feed::FeedMsg::FollowingLoaded(
+            2,
+            epoch,
+            Ok((vec![who("npub1x", "x")], vec![])),
+        )));
+        let feed::View::Following(fl) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert!(fl.loading && fl.follows.is_empty());
+        let _ = app.update(f(feed::FeedMsg::FollowingLoaded(
+            1,
+            epoch,
+            Ok((
+                vec![who("npub1bob", "Bob\u{202e}")],
+                vec![who("npub1eve", "Eve")],
+            )),
+        )));
+        let feed::View::Following(fl) = &home(&app).feed.view else {
+            panic!()
+        };
+        assert!(!fl.loading);
+        assert_eq!(fl.follows[0].name.as_deref(), Some("Bob"), "sanitised");
+        assert_eq!(fl.mutes[0].npub, "npub1eve");
+
+        // A row opens the profile; Back (and Esc) return to Following.
+        let _ = app.update(f(feed::FeedMsg::OpenProfile("npub1bob".into())));
+        assert!(matches!(home(&app).feed.view, feed::View::Profile(_)));
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(matches!(
+            home(&app).feed.view,
+            feed::View::Following(feed::Following { loading: true, .. })
+        ));
+        let _ = app.update(Message::CloseSwitcher);
+        assert!(matches!(home(&app).feed.view, feed::View::Feed));
+        // A profile opened from Home goes back to Home.
+        let _ = app.update(f(feed::FeedMsg::OpenProfile("npub1bob".into())));
+        let _ = app.update(f(feed::FeedMsg::Back));
+        assert!(matches!(home(&app).feed.view, feed::View::Feed));
+    }
+
+    #[test]
+    fn an_inbox_login_failure_shows_sanitised() {
+        let mut r = relay("ws://a.onion", true, true, true);
+        r.inbox_error = Some("login refused: \u{202e}evil".into());
+        let rows = relays::rows(vec![r, relay("ws://b.onion", true, true, true)]);
+        assert_eq!(rows[0].inbox_error.as_deref(), Some("login refused: evil"));
+        assert!(rows[1].inbox_error.is_none());
     }
 
     #[test]

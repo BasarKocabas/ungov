@@ -79,6 +79,7 @@
 - Measurement tooling (task 11 B): a seed example for a 100,000-note test vault, a dev-only frame-time log, a `measure` build profile.
 - The last CLI-only flows in the UI (task 12): share an identity's `nprofile`, edit its profile, import an identity, change the vault passphrase.
 - Manual script findings, daemon side: `relay.list` reports an inbox whose login is refused or unreachable (`inbox_error`); `deploy/check-local.sh` sets the relay's onion address for NIP-42; OPERATOR.md: re-run it after every update.
+- Manual script findings, app side: a Following and Muted list on Home (each opens the profile); author names in the text colour; long words wrap in the compose, About and bridge boxes; right-to-left notes sit on the right; fingerprints, times and the Tor label no longer wrap in a narrow window; the Relays tab shows an inbox login failure. `docs/TESTING.md`, the manual script.
 
 ### Phase 3 — Client daemon and social basics
 

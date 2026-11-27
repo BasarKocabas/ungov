@@ -484,6 +484,7 @@ fn profile_panel<'a>(p: &'a Panel, ident: &'a Ident) -> Element<'a, Message> {
                         Message::Ident(IdentMsg::ProfileAbout(crate::feed::EditAction(a)))
                     })
                     .height(100)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .padding(t::S2)
                     .size(t::BODY)
                     .style(t::editor(hue)),

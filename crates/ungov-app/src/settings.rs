@@ -204,6 +204,7 @@ pub fn bridges<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
             .font(t::MONO)
             .size(t::META)
             .height(120)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .padding(t::S2)
             .style(t::editor(accent)),
         small(

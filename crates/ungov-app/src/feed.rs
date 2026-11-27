@@ -68,6 +68,8 @@ pub struct Feed {
     pub epoch: FeedEpoch,
     /// A note posted while an older window is shown: where it went, until "Go to it" or ×.
     pub posted: Option<Posted>,
+    /// The open profile was reached from Following: Back returns there.
+    pub from_following: bool,
 }
 
 /// The confirmation over Home's list. App words only, never the note's text: user text must
@@ -146,6 +148,18 @@ pub enum View {
     Feed,
     Thread(Thread),
     Profile(Profile),
+    Following(Following),
+}
+
+/// Who the active identity follows and mutes, sanitised. Local lists: never published (P-4).
+#[derive(Default)]
+pub struct Following {
+    pub follows: Vec<crate::dm::Who>,
+    pub mutes: Vec<crate::dm::Who>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Fresh for every load: an answer to an earlier one (read before a mute) is dropped.
+    pub asked: FeedEpoch,
 }
 
 #[derive(Default)]
@@ -244,6 +258,10 @@ pub enum FeedMsg {
     Mute(bool),
     ProfileSaved(i64, String, Result<(), Fail>),
     FindInput(String),
+    /// Home: open the Following and Muted list.
+    OpenFollowing,
+    /// identity, which load (`Following::asked`).
+    FollowingLoaded(i64, FeedEpoch, Result<(Vec<Author>, Vec<Author>), Fail>),
     Back,
     /// Discover: choose a relay (nothing is read yet).
     Browse(String),
@@ -508,6 +526,27 @@ impl App {
             move |r| msg(pane, FeedMsg::ProfileLoaded(identity, contact.clone(), r)),
         );
         Task::batch([info, notes])
+    }
+
+    fn load_following(&mut self, pane: Pane) -> Task<Message> {
+        let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+            return Task::none();
+        };
+        let Some((identity, _)) = active(home) else {
+            return Task::none();
+        };
+        let View::Following(fl) = &home.pane(pane).view else {
+            return Task::none();
+        };
+        let asked = fl.asked;
+        let (follows, mutes) = (
+            call::<_, Vec<Author>>(conn, "follow.list", IdentityRef { identity }),
+            call::<_, Vec<Author>>(conn, "mute.list", IdentityRef { identity }),
+        );
+        Task::perform(
+            async move { Ok((follows.await?, mutes.await?)) },
+            move |r| msg(pane, FeedMsg::FollowingLoaded(identity, asked, r)),
+        )
     }
 
     /// Discover: read `url` over Tor (on a connection of its own), then show its notes. Only
@@ -776,7 +815,7 @@ impl App {
                         match &mut home.pane_mut(pane).view {
                             View::Thread(th) => th.notes.retain(|(_, n)| n.id != id),
                             View::Profile(p) => p.notes.retain(|n| n.id != id),
-                            View::Feed => {}
+                            View::Feed | View::Following(_) => {}
                         }
                         self.load_feed()
                     }
@@ -856,6 +895,12 @@ impl App {
                     return Task::none();
                 };
                 let mine = home.identities.iter().any(|i| i.npub == contact);
+                let f = home.pane_mut(pane);
+                f.from_following = match f.view {
+                    View::Following(_) => true,
+                    View::Profile(_) => f.from_following,
+                    _ => false,
+                };
                 home.pane_mut(pane).view = View::Profile(Profile {
                     contact: contact.clone(),
                     who: None,
@@ -1193,12 +1238,64 @@ impl App {
                 }
                 Task::none()
             }
-            FeedMsg::Back => {
-                if let Screen::Home(home) = &mut self.screen
-                    && !home.pane_mut(pane).posting()
-                {
-                    home.pane_mut(pane).view = View::Feed;
+            FeedMsg::OpenFollowing => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let f = home.pane_mut(pane);
+                if pane != Pane::Home || f.posting() {
+                    return Task::none();
                 }
+                f.view = View::Following(Following {
+                    loading: true,
+                    ..Following::default()
+                });
+                f.from_following = false;
+                self.load_following(pane)
+            }
+            FeedMsg::FollowingLoaded(identity, asked, r) => {
+                if !for_active(self, identity) {
+                    return Task::none();
+                }
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let View::Following(fl) = &mut home.pane_mut(pane).view else {
+                    return Task::none();
+                };
+                if fl.asked != asked {
+                    return Task::none();
+                }
+                fl.loading = false;
+                match r {
+                    Ok((follows, mutes)) => {
+                        fl.follows = follows.into_iter().map(dm::Who::from).collect();
+                        fl.mutes = mutes.into_iter().map(dm::Who::from).collect();
+                        fl.error = None;
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(Fail::Locked) => return self.follow_vault(VaultState::Locked),
+                    Err(e) => fl.error = Some(e.to_string()),
+                }
+                Task::none()
+            }
+            FeedMsg::Back => {
+                let Screen::Home(home) = &mut self.screen else {
+                    return Task::none();
+                };
+                let f = home.pane_mut(pane);
+                if f.posting() {
+                    return Task::none();
+                }
+                // Back to Following, read again: a follow or mute may have changed there.
+                if std::mem::take(&mut f.from_following) && matches!(f.view, View::Profile(_)) {
+                    f.view = View::Following(Following {
+                        loading: true,
+                        ..Following::default()
+                    });
+                    return self.load_following(pane);
+                }
+                f.view = View::Feed;
                 Task::none()
             }
         }
@@ -1245,7 +1342,7 @@ fn notes_mut(f: &mut Feed) -> impl Iterator<Item = &mut NoteView> {
     let open = match &mut f.view {
         View::Thread(th) => th.notes.iter_mut().map(|(_, n)| n).collect::<Vec<_>>(),
         View::Profile(p) => p.notes.iter_mut().collect(),
-        View::Feed => Vec::new(),
+        View::Feed | View::Following(_) => Vec::new(),
     };
     list.chain(open)
 }
@@ -1274,6 +1371,7 @@ pub fn view<'a>(home: &'a Home, pane: Pane, accent: Color) -> Element<'a, Messag
         (View::Feed, Pane::Discover) => discover_view(home, f, accent),
         (View::Thread(th), _) => thread_view(f, th, me, accent),
         (View::Profile(p), _) => profile_view(f, p, accent),
+        (View::Following(fl), _) => following_view(f, fl, accent),
     };
     let list = scrollable(
         container(container(content).max_width(t::COLUMN))
@@ -1368,6 +1466,7 @@ fn composer<'a>(
         })
         .min_height(72.0)
         .max_height(240.0)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .padding(t::S2)
         .size(t::BODY)
         .style(t::editor(accent));
@@ -1423,6 +1522,10 @@ fn feed_view<'a>(f: &'a Feed, me: &'a Ident, accent: Color) -> Element<'a, Messa
                 .padding([t::S1, t::S3])
                 .style(t::rail_item(false, accent))
                 .on_press_maybe(find.map(|c| msg(pane, FeedMsg::OpenProfile(c)))),
+            button(label("Following").size(t::META))
+                .padding([t::S1, t::S3])
+                .style(t::rail_item(false, accent))
+                .on_press_maybe((!f.posting()).then_some(msg(pane, FeedMsg::OpenFollowing))),
         ]
         .spacing(t::S2)
         .align_y(Alignment::Center),
@@ -1762,6 +1865,83 @@ fn discover_view<'a>(home: &'a Home, f: &'a Feed, accent: Color) -> Element<'a, 
         .into()
 }
 
+// shortcut: every follow and mute in one column, unpaged (the daemon sends the whole list);
+// page it like the feed if lists grow to thousands.
+fn following_view<'a>(f: &'a Feed, fl: &'a Following, accent: Color) -> Element<'a, Message> {
+    let pane = f.pane;
+    let mut col = Column::new()
+        .spacing(t::S3)
+        .push(back(f))
+        .push(
+            label("Following and muted")
+                .size(t::TITLE)
+                .font(t::SANS_BOLD),
+        )
+        .push(
+            label(
+                "Who you follow and mute stays on this device. ungov never publishes it, so \
+                 there is no followers list either.",
+            )
+            .size(t::META)
+            .color(t::QUIET)
+            .line_height(t::LEADING),
+        );
+    if let Some(e) = &fl.error {
+        return col
+            .push(label(e.clone()).size(t::META).color(t::FAILED))
+            .into();
+    }
+    if fl.loading {
+        return col.push(label("Loading…").color(t::QUIET)).into();
+    }
+    let sections = [
+        (
+            "Following",
+            &fl.follows,
+            "Nobody yet. Paste someone's npub or nprofile into Find to follow them.",
+        ),
+        ("Muted", &fl.mutes, "Nobody is muted."),
+    ];
+    for (title, list, empty) in sections {
+        let mut part = Column::new()
+            .spacing(t::S1)
+            .push(label(format!("{title} ({})", list.len())).font(t::SANS_BOLD));
+        if list.is_empty() {
+            part = part.push(label(empty).size(t::META).color(t::QUIET));
+        }
+        for w in list {
+            part = part.push(person(pane, w, accent));
+        }
+        col = col.push(part);
+    }
+    col.into()
+}
+
+/// One person: identicon, name and fingerprint; opens their profile (Follow and Mute live there).
+fn person<'a>(pane: Pane, w: &'a dm::Who, accent: Color) -> Element<'a, Message> {
+    button(
+        row![
+            identicon(&w.npub, 28.0, None),
+            column![
+                name(label(w.name.as_deref().unwrap_or("No name")).font(t::SANS_BOLD)),
+                label(&w.fingerprint)
+                    .font(t::MONO)
+                    .size(t::META)
+                    .color(t::QUIET)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(2),
+        ]
+        .spacing(t::S2)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(t::S2)
+    .style(t::rail_item(false, accent))
+    .on_press(msg(pane, FeedMsg::OpenProfile(w.npub.clone())))
+    .into()
+}
+
 fn back<'a>(f: &Feed) -> Element<'a, Message> {
     let pane = f.pane;
     button(label("← Back").size(t::META))
@@ -1784,15 +1964,22 @@ fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Elemen
             label(&n.fingerprint)
                 .font(t::MONO)
                 .size(t::META)
-                .color(t::QUIET),
+                .color(t::QUIET)
+                .wrapping(iced::widget::text::Wrapping::None),
         )
     })
     .padding(0)
-    .style(|_, _| button::Style::default())
+    .style(|_, _| button::Style {
+        text_color: t::TEXT,
+        ..button::Style::default()
+    })
     .on_press(msg(pane, FeedMsg::OpenProfile(n.npub.clone())));
     let head = row![
         author,
-        label(ago(n.created_at)).size(t::META).color(t::QUIET)
+        label(ago(n.created_at))
+            .size(t::META)
+            .color(t::QUIET)
+            .wrapping(iced::widget::text::Wrapping::None)
     ]
     .spacing(t::S2)
     .align_y(Alignment::Center);
@@ -1830,10 +2017,12 @@ fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Elemen
     let mut col = column![
         head,
         user(
+            // Fill: the default alignment follows the text's direction (right-to-left on the right).
             label(&n.content)
                 .size(t::BODY)
                 .line_height(t::LEADING)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
         ),
     ]
     .spacing(t::S1);

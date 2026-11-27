@@ -55,6 +55,8 @@ pub struct Row {
     pub failed: u32,
     pub last_error: Option<String>,
     pub fail_streak: u32,
+    /// Why the inbox login failed (an inbox relay only); part of it can be the relay's words.
+    pub inbox_error: Option<String>,
 }
 
 pub fn rows(list: Vec<RelayInfo>) -> Vec<Row> {
@@ -74,6 +76,10 @@ pub fn rows(list: Vec<RelayInfo>) -> Vec<Row> {
                 .map(|e| text::line(&e, REASON_CHARS))
                 .filter(|e| !e.is_empty()),
             fail_streak: r.fail_streak,
+            inbox_error: r
+                .inbox_error
+                .map(|e| text::line(&e, REASON_CHARS))
+                .filter(|e| !e.is_empty()),
         })
         .collect()
 }
@@ -275,6 +281,24 @@ fn relay_row<'a>(
             // The relay's own words, quoted and clipped: it cannot pass for the app's.
             health = health.push(user(
                 label(format!("\u{201c}{e}\u{201d}"))
+                    .size(t::META)
+                    .color(t::QUIET)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ));
+        }
+    }
+
+    if let Some(e) = &row_.inbox_error {
+        // App words in the failure colour; the relay's reason only quoted and quiet, as above.
+        let (words, reason) = match e.strip_prefix("login refused: ") {
+            _ if e == "unreachable" => ("Inbox unreachable", None),
+            Some(why) => ("Inbox login refused", Some(why)),
+            None => ("Inbox login failed", Some(e.as_str())),
+        };
+        health = health.push(label(words).size(t::META).color(t::FAILED));
+        if let Some(why) = reason.filter(|w| !w.is_empty()) {
+            health = health.push(user(
+                label(format!("\u{201c}{why}\u{201d}"))
                     .size(t::META)
                     .color(t::QUIET)
                     .wrapping(iced::widget::text::Wrapping::None),
