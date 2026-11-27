@@ -178,11 +178,7 @@ pub fn view<'a>(
                 ]
                 .spacing(t::S3)
                 .align_y(Alignment::Center),
-                small(
-                    "Others see this name. Each identity is a separate key; relays can't link \
-                     them to each other.",
-                    t::QUIET,
-                ),
+                small(crate::NAME_HINT, t::QUIET,),
             ]
             .spacing(t::S2);
             if let Some(e) = &m.error {

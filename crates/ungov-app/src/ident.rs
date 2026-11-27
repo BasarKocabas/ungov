@@ -199,9 +199,10 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
             .align_y(Alignment::Center),
         )
         .push(
-            label("Each identity is a separate key; relays can't link them to each other.")
+            label(crate::NAME_HINT)
                 .size(t::META)
-                .color(t::QUIET),
+                .color(t::QUIET)
+                .line_height(t::LEADING),
         );
     if let Some(e) = &m.error {
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));

@@ -1729,6 +1729,7 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
                     } else {
                         act("Mute", FeedMsg::Mute(true), false)
                     },
+                    write(&p.contact, accent),
                 ]
                 .spacing(t::S2),
             );
@@ -1910,7 +1911,7 @@ fn following_view<'a>(f: &'a Feed, fl: &'a Following, accent: Color) -> Element<
             part = part.push(label(empty).size(t::META).color(t::QUIET));
         }
         for w in list {
-            part = part.push(person(pane, w, accent));
+            part = part.push(person(pane, w, title == "Following", accent));
         }
         col = col.push(part);
     }
@@ -1918,8 +1919,9 @@ fn following_view<'a>(f: &'a Feed, fl: &'a Following, accent: Color) -> Element<
 }
 
 /// One person: identicon, name and fingerprint; opens their profile (Follow and Mute live there).
-fn person<'a>(pane: Pane, w: &'a dm::Who, accent: Color) -> Element<'a, Message> {
-    button(
+/// `write_to`: with a Message button (Following; not offered for someone muted).
+fn person<'a>(pane: Pane, w: &'a dm::Who, write_to: bool, accent: Color) -> Element<'a, Message> {
+    let open = button(
         row![
             identicon(&w.npub, 28.0, None),
             column![
@@ -1938,8 +1940,21 @@ fn person<'a>(pane: Pane, w: &'a dm::Who, accent: Color) -> Element<'a, Message>
     .width(Length::Fill)
     .padding(t::S2)
     .style(t::rail_item(false, accent))
-    .on_press(msg(pane, FeedMsg::OpenProfile(w.npub.clone())))
-    .into()
+    .on_press(msg(pane, FeedMsg::OpenProfile(w.npub.clone())));
+    let mut r = row![open].spacing(t::S2);
+    if write_to {
+        r = r.push(write(&w.npub, accent));
+    }
+    r.spacing(t::S2).align_y(Alignment::Center).into()
+}
+
+/// "Message": the Messages tab, on a conversation with `contact`, as the active identity.
+fn write<'a>(contact: &str, accent: Color) -> Element<'a, Message> {
+    button(label("Message").size(t::META))
+        .padding([t::S1, t::S3])
+        .style(t::rail_item(false, accent))
+        .on_press(Message::Write(contact.to_owned()))
+        .into()
 }
 
 fn back<'a>(f: &Feed) -> Element<'a, Message> {

@@ -34,7 +34,7 @@ daemon and app tests). Write down the date, the commit and anything that does no
 | Passphrases that differ, then one under 12 characters | Create stays off; the hint says why. |
 | A valid passphrase, Create vault | "Creating…", then Getting started. |
 | Tor step | Percentages move by themselves to "Connected." |
-| Name the identity (A: "Alice", B: "Bob"), Create | Identicon, name and fingerprint; "Done." |
+| Name the identity (A: "Alice", B: "Bob"), Create | Identicon, name and fingerprint; "Done."; the hint warns that the name is public. Once they follow each other, each sees the other's name, not "No name". |
 | Paste RELAY, Add | "Done."; Go to Home is enabled. |
 | Go to Home | Rail, tabs and "Acting as" with the identity's colour. |
 
@@ -71,6 +71,7 @@ daemon and app tests). Write down the date, the commit and anything that does no
 | In B, Delete own note | Asks first, says relays may keep copies; it goes from both feeds. |
 | In A, Mute Bob, then unmute | Bob's notes go from Home, then come back. |
 | In A, Home → Following | Bob under Following with identicon and fingerprint; "no followers list" note. |
+| Message beside Bob (and on Bob's profile) | Messages opens on the conversation with Bob, acting as Alice; nothing to paste. |
 | Open Bob from there, Mute, Back | Back to the list, Bob now under Muted too. Unmute him again. |
 | A in an older window (scroll past 300 notes, if any) posts | The confirmation card says where the note went. |
 

@@ -226,6 +226,8 @@ enum Message {
     Locked(Result<(), Fail>),
     Conversations(i64, Result<Conversations, Fail>),
     PeerInput(String),
+    /// Message someone (from a profile or Following): the Messages tab, on that conversation.
+    Write(String),
     /// Open a conversation by npub or nprofile.
     Open(String),
     ChatLoaded(i64, String, Result<Conversation, Fail>),
@@ -245,7 +247,8 @@ enum Message {
     RelaySaved(i64, Option<String>, Result<(), Fail>),
     IdentityName(String),
     CreateIdentity,
-    Created(u64, Result<IdentityInfo, Fail>),
+    /// The new identity, and whether its name was published (`profile.set`).
+    Created(u64, Result<(IdentityInfo, bool), Fail>),
     /// Open an export or delete panel for an identity (`None`: close it).
     IdentityPanel(Option<(i64, ident::Kind)>),
     IdentityPass(Typed),
@@ -369,6 +372,17 @@ fn off_ui<T: Send + 'static>(
         });
     async move { rx.await.ok() }
 }
+
+pub const UNSENT: &str = "The open conversation has a message that isn't sent yet. Send or \
+     clear it, then choose Message again.";
+
+pub const NAME_NOT_PUBLIC: &str =
+    "Created, but its name isn't public yet. You can publish it later under Identities, Profile.";
+
+/// Name hint at creation (owner: say plainly that a public name can be misused).
+pub const NAME_HINT: &str = "Others see this name, and anyone can take the same one. Don't use \
+     your real name or one you use elsewhere: it could be used to find or impersonate you. Each \
+     identity is a separate key; relays can't link them to each other.";
 
 /// A slow call (proof of work, fetching over Tor) on a connection of its own, so polling and
 /// other calls on the shared one never wait behind it.
@@ -972,7 +986,8 @@ impl App {
                 // A wipe, passphrase change or import in flight runs on regardless; locking
                 // would only hide its answer (a changed passphrase never confirmed).
                 let busy = matches!(&self.screen, Screen::Home(h)
-                    if h.settings.vault.busy || h.manage.import.as_ref().is_some_and(|i| i.busy));
+                    if h.settings.vault.busy || h.manage.creating
+                        || h.manage.import.as_ref().is_some_and(|i| i.busy));
                 if self.wiping || busy {
                     return Task::none();
                 }
@@ -1011,6 +1026,21 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            Message::Write(contact) => {
+                let tab = self.update(Message::Tab(Tab::Messages));
+                // Never drop or misdirect what was typed to someone else: their conversation
+                // stays open, on screen, until it is sent or cleared.
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(c) = &home.messages.chat
+                    && c.contact != contact
+                    && c.peer.npub != contact
+                    && (c.sending.is_some() || !c.draft.0.trim().is_empty())
+                {
+                    home.messages.error = Some(UNSENT.into());
+                    return tab;
+                }
+                Task::batch([tab, self.update(Message::Open(contact))])
             }
             Message::Open(contact) => {
                 let Screen::Home(home) = &mut self.screen else {
@@ -1534,9 +1564,29 @@ impl App {
                     label: (!name.is_empty()).then(|| name.to_owned()),
                 };
                 let epoch = self.epoch;
-                Task::perform(call(conn, "identity.create", params), move |r| {
-                    Message::Created(epoch, r)
-                })
+                let (socket, name) = (self.socket.clone(), params.label.clone());
+                let create = call::<_, IdentityInfo>(conn, "identity.create", params);
+                // The name is public (the hint says so): saved as the profile at once. It
+                // reaches the identity's write relays once there are any (core relay_add).
+                let publish = async move {
+                    let info = create.await?;
+                    let published = match name {
+                        None => true,
+                        Some(name) => {
+                            let p = ungov_ipc::ProfileSet {
+                                identity: info.id,
+                                name: Some(name),
+                                about: None,
+                            };
+                            // Mines its proof of work: a connection of its own.
+                            alone::<_, serde::de::IgnoredAny>(socket, "profile.set", p)
+                                .await
+                                .is_ok()
+                        }
+                    };
+                    Ok((info, published))
+                };
+                Task::perform(publish, move |r| Message::Created(epoch, r))
             }
             Message::Created(epoch, _) if epoch != self.epoch => Task::none(),
             Message::Created(_, r) => {
@@ -1546,9 +1596,12 @@ impl App {
                 let m = &mut home.manage;
                 m.creating = false;
                 match r {
-                    Ok(info) => {
+                    Ok((info, published)) => {
                         m.created = Some(info.id);
                         m.name.clear();
+                        if !published {
+                            m.error = Some(NAME_NOT_PUBLIC.into());
+                        }
                         self.load_identities()
                     }
                     Err(Fail::Gone(e)) => self.lost(e),
@@ -3001,12 +3054,18 @@ mod tests {
         assert!(home(&app).manage.error.is_some());
         let _ = app.update(Message::IdentityName("carol".into()));
         assert!(home(&app).manage.error.is_none());
-        let _ = app.update(Message::Created(0, Ok(info(3))));
+        let _ = app.update(Message::Created(0, Ok((info(3), true))));
         let m = &home(&app).manage;
         assert_eq!(
             (m.created, m.name.as_str(), m.creating),
             (Some(3), "", false)
         );
+        assert!(m.error.is_none(), "name published");
+        // The identity exists even when its name could not be published: say so.
+        let _ = app.update(Message::Created(0, Ok((info(4), false))));
+        let m = &home(&app).manage;
+        assert_eq!(m.created, Some(4));
+        assert_eq!(m.error.as_deref(), Some(NAME_NOT_PUBLIC));
         assert!(ident::delete_warning("carol").contains("carol"));
     }
 
@@ -3249,6 +3308,34 @@ mod tests {
     }
 
     #[test]
+    fn message_opens_that_conversation() {
+        let mut app = app_on_home();
+        let _ = app.update(Message::Feed(feed::FeedMsg::OpenProfile("npub1bob".into())));
+        let _ = app.update(Message::Write("npub1bob".into()));
+        let h = home(&app);
+        assert_eq!(h.tab, Tab::Messages);
+        assert_eq!(h.messages.opening.as_deref(), Some("npub1bob"));
+    }
+
+    #[test]
+    fn message_never_drops_an_unsent_draft() {
+        let mut app = with_chat("npub1bob", "half typed");
+        let _ = app.update(Message::Write("npub1carol".into()));
+        let h = home(&app);
+        assert_eq!(h.tab, Tab::Messages);
+        assert!(
+            h.messages.opening.is_none(),
+            "Bob's conversation stays open"
+        );
+        assert_eq!(h.messages.error.as_deref(), Some(UNSENT));
+        assert_eq!(chat(&app).unwrap().draft.0, "half typed");
+        // The same person: just the conversation, draft kept.
+        let mut app = with_chat("npub1bob", "half typed");
+        let _ = app.update(Message::Write("npub1bob".into()));
+        assert!(home(&app).messages.error.is_none());
+    }
+
+    #[test]
     fn an_inbox_login_failure_shows_sanitised() {
         let mut r = relay("ws://a.onion", true, true, true);
         r.inbox_error = Some("login refused: \u{202e}evil".into());
@@ -3362,7 +3449,7 @@ mod tests {
         let _ = app.update(Message::CloseSwitcher);
         assert_eq!(home(&app).tab, Tab::Home);
 
-        let _ = app.update(Message::Created(1, Ok(info(1))));
+        let _ = app.update(Message::Created(1, Ok((info(1), true))));
         let _ = app.update(Message::Identities(1, Ok(vec![info(1)])));
         let h = home(&app);
         assert!(h.setup && h.identities[h.active].id == 1);

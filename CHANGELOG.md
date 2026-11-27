@@ -81,6 +81,7 @@
 - Manual script findings, daemon side: `relay.list` reports an inbox whose login is refused or unreachable (`inbox_error`); `deploy/check-local.sh` sets the relay's onion address for NIP-42; OPERATOR.md: re-run it after every update.
 - Manual script findings, app side: a Following and Muted list on Home (each opens the profile); author names in the text colour; long words wrap in the compose, About and bridge boxes; right-to-left notes sit on the right; fingerprints, times and the Tor label no longer wrap in a narrow window; the Relays tab shows an inbox login failure. `docs/TESTING.md`, the manual script.
 - A profile saved before an identity has relays (the first run's name) is queued for each write relay added later.
+- Re-check findings, app side: a Message button on profiles and on each Following row opens that conversation; the name given when creating an identity is published as its profile, with a warning that anyone sees it and can take the same one.
 
 ### Phase 3 — Client daemon and social basics
 
