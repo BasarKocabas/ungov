@@ -26,6 +26,8 @@ the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, ta
 ## Workflow
 - `./ci.sh` must pass before every commit (fmt, clippy -D warnings plain and `--features dev`,
   deny, audit, nextest `--locked`, dependency boundary INV-2, INV-11 release guard).
+  `.githooks/pre-push` runs it before every push and refuses a dirty tree; enable it once per
+  clone with `git config core.hooksPath .githooks`. Never bypass it with `--no-verify`.
 - After adding a dependency: exact `=` pin in the root `Cargo.toml`, a justification row in
   DECISIONS.md (R-5), then `cargo update -w`.
 - Small commits (R-9); keep CHANGELOG.md and DECISIONS.md current.
