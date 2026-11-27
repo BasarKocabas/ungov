@@ -50,9 +50,12 @@ Phase 6 refresh (2026-11-27): `hyper` 1.12.0 → 1.13.0, `sha2` 0.11.1 → 0.11.
 |---|---|---|
 | NIP-01, 09, 10, 11, 13, 17, 19, 25, 40, 42, 44, 49, 51, 59, 65, 77 (`docs/specs/nips/<n>.md`) | `nostr-protocol/nips` @ `bec0fc89e75645e77a06d145598246efca844457` | 2026-11-17 (commit dated 2026-11-16) |
 | `nip44.vectors.json` (`docs/specs/nips/`) | `paulmillr/nip44` @ `1f8dba1707d065b39329b75012a13a6d1d8124f5` (the only commit touching the file); sha256 `269ed0f6…5040`, the checksum `44.md` publishes | 2026-11-21 |
+| Marmot spec (`docs/specs/marmot/`): `foundation/`, `protocol-core/`, `app-components/`, `transports/nostr.md`, `mip-coverage.md`, `LICENSE` (MIT); upstream paths kept, the upstream `AGENTS.md`/`CLAUDE.md` files and `features/` (media, push, multi-device) left out | `marmot-protocol/marmot` @ `677a4b5c2f56a44b12b590ff0ecd9506b9abebbf`; all 41 files match upstream's git blob hashes | 2026-11-28 (phase 6) |
+| NIP-78 (`docs/specs/nips/78.md`) | `nostr-protocol/nips` @ `bec0fc89e75645e77a06d145598246efca844457` (blob `f678ebbf`) | 2026-11-28 (phase 6) |
 
-The NIPs are public domain (upstream README, "License"). Marmot MIPs, NIP-22/56/72/78 and the
-media specs are vendored at the start of the phase that needs them.
+The NIPs are public domain (upstream README, "License"). The Marmot spec replaced MIP-00…03 with the
+files above (`mip-coverage.md` maps them). NIP-22/56/72 and the media specs are vendored at the
+start of the phase that needs them.
 
 ## VERIFY results
 
