@@ -8,6 +8,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cgka_engine::account_identity_proof::{
@@ -16,14 +17,28 @@ use cgka_engine::account_identity_proof::{
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::key_package::key_package_metadata;
 use cgka_engine::{Engine, EngineBuilder};
-use cgka_traits::engine::KeyPackage;
+use cgka_traits::GroupRecoveryMessage;
+use cgka_traits::app_components::{
+    AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
+    encode_nostr_routing_v1,
+};
+use cgka_traits::engine::{KeyPackage, WelcomeMetadata};
+use cgka_traits::error::PeelerError;
+use cgka_traits::group_context::GroupContextSnapshot;
+use cgka_traits::ingest::PeeledMessage;
+use cgka_traits::peeler::{GroupMessageMetadata, PreparedGroupMessage, TransportPeeler};
+use cgka_traits::transport::{EncryptedPayload, TransportMessage};
+use cgka_traits::types::MemberId;
 use hkdf::Hkdf;
-use nostr::event::{Event, FinalizeEvent, Kind, Tag};
-use nostr::key::Keys;
+use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
+use nostr::key::{Keys, PublicKey};
+use nostr::types::Timestamp;
 use secrecy::{ExposeSecret, SecretBox};
 use sha2::Sha256;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
-use transport_nostr_peeler::NostrMlsPeeler;
+use transport_nostr_peeler::{KIND_MARMOT_WELCOME_RUMOR, NostrMlsPeeler, NostrTransportEvent};
+
+use ungov_proto::OnionUrl;
 
 use crate::Error;
 use crate::sync::outbox::Draft;
@@ -40,14 +55,17 @@ pub struct Mls {
     dir: PathBuf,
     /// The vault's `mls.db` sub-key; each identity's database key is derived from it.
     root: SecretBox<[u8; 32]>,
+    /// PoW on welcome gift wraps (`Policy::wrap_pow_bits`).
+    pow_bits: u8,
     engines: HashMap<i64, MlsEngine>,
 }
 
 impl Mls {
-    pub fn new(dir: PathBuf, root: SecretBox<[u8; 32]>) -> Self {
+    pub fn new(dir: PathBuf, root: SecretBox<[u8; 32]>, pow_bits: u8) -> Self {
         Self {
             dir,
             root,
+            pow_bits,
             engines: HashMap::new(),
         }
     }
@@ -79,7 +97,13 @@ impl Mls {
                 .identity(keys.public_key().to_bytes().to_vec())
                 .account_identity_proof_signer(Arc::new(ProofSigner(keys.clone())))
                 .feature_registry(FeatureRegistry::new())
-                .peeler(Box::new(NostrMlsPeeler::default()))
+                // MDK's defaults (profile, admin policy, lifecycle) plus Nostr routing.
+                .supported_app_components(
+                    default_group_components()
+                        .into_iter()
+                        .chain([NOSTR_ROUTING_COMPONENT_ID]),
+                )
+                .peeler(Box::new(Peeler::new(keys.clone(), self.pow_bits)))
                 .build()
                 .map_err(|e| Error::Mls(e.to_string()))?;
             self.engines.insert(identity, engine);
@@ -120,6 +144,139 @@ impl AccountIdentityProofSigner for ProofSigner {
             .finalize(&self.0)
             .map_err(|e| e.to_string())?;
         Ok(event.sig.to_bytes())
+    }
+}
+
+/// Most relays a group we create routes through: every member keeps a circuit to each.
+pub const MAX_GROUP_RELAYS: usize = 5;
+
+/// The `marmot.transport.nostr.routing.v1` component of a new group: a fresh random
+/// `nostr_group_id` (never derived from anything, spec "Required group state") and `relays`.
+pub fn routing_component(relays: &[OnionUrl]) -> Result<AppComponentData, Error> {
+    let mut id = [0u8; 32];
+    getrandom::fill(&mut id).map_err(|_| Error::Random)?;
+    let relays = relays.iter().take(MAX_GROUP_RELAYS).map(|u| u.to_string());
+    let routing = NostrRoutingV1::new(id, relays.collect()).map_err(Error::Mls)?;
+    Ok(AppComponentData {
+        component_id: NOSTR_ROUTING_COMPONENT_ID,
+        data: encode_nostr_routing_v1(&routing).map_err(Error::Mls)?,
+    })
+}
+
+/// MDK's Nostr peeler, except that welcome gift wraps go through [`crate::dm::wrap`]: MDK's
+/// wrap is signed by a one-time key it hides, so it cannot carry the PoW our relays require on
+/// kind 1059. The kind 444 rumor is the spec's ("Welcome delivery"), as MDK builds it.
+pub struct Peeler {
+    inner: NostrMlsPeeler,
+    keys: Keys,
+    pow_bits: u8,
+}
+
+impl Peeler {
+    pub fn new(keys: Keys, pow_bits: u8) -> Self {
+        Self {
+            inner: NostrMlsPeeler::default().with_welcome_signer(keys.clone()),
+            keys,
+            pow_bits,
+        }
+    }
+}
+
+fn wrap_failed(e: impl std::fmt::Display) -> PeelerError {
+    PeelerError::WrapFailed(e.to_string())
+}
+
+#[async_trait]
+impl TransportPeeler for Peeler {
+    fn prepare_group_message<'a>(
+        &self,
+        msg: &'a TransportMessage,
+    ) -> Result<PreparedGroupMessage<'a>, PeelerError> {
+        self.inner.prepare_group_message(msg)
+    }
+
+    async fn peel_group_message(
+        &self,
+        msg: &PreparedGroupMessage<'_>,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        self.inner.peel_group_message(msg, ctx).await
+    }
+
+    async fn peel_welcome(&self, msg: &TransportMessage) -> Result<PeeledMessage, PeelerError> {
+        self.inner.peel_welcome(msg).await
+    }
+
+    // shortcut: recovery wraps carry no PoW, so our relays refuse them; MDK group recovery is
+    // not used yet. Route it through `dm::wrap` like welcomes if it ever is.
+    async fn wrap_group_recovery(
+        &self,
+        message: &GroupRecoveryMessage,
+        recipient: &MemberId,
+    ) -> Result<TransportMessage, PeelerError> {
+        self.inner.wrap_group_recovery(message, recipient).await
+    }
+
+    async fn wrap_group_message(
+        &self,
+        payload: &EncryptedPayload,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        self.inner.wrap_group_message(payload, ctx).await
+    }
+
+    async fn wrap_group_message_with_metadata(
+        &self,
+        payload: &EncryptedPayload,
+        ctx: &GroupContextSnapshot,
+        metadata: &GroupMessageMetadata,
+    ) -> Result<TransportMessage, PeelerError> {
+        self.inner
+            .wrap_group_message_with_metadata(payload, ctx, metadata)
+            .await
+    }
+
+    async fn wrap_welcome(
+        &self,
+        payload: &EncryptedPayload,
+        recipient: &MemberId,
+    ) -> Result<TransportMessage, PeelerError> {
+        self.inner.wrap_welcome(payload, recipient).await
+    }
+
+    async fn wrap_welcome_with_metadata(
+        &self,
+        payload: &EncryptedPayload,
+        recipient: &MemberId,
+        metadata: &WelcomeMetadata,
+    ) -> Result<TransportMessage, PeelerError> {
+        if !payload.aad.is_empty() || payload.ciphertext.is_empty() || metadata.relays.is_empty() {
+            return Err(wrap_failed("welcome without bytes or relays, or with AAD"));
+        }
+        let to = PublicKey::from_slice(recipient.as_slice()).map_err(wrap_failed)?;
+        let now = crate::sync::engine::now_ms() / 1000;
+        let e = crate::vault::hex(metadata.key_package_event_id.as_slice());
+        let relays = metadata.relays.iter().map(|r| r.as_str());
+        let mut rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+            BASE64.encode(&payload.ciphertext),
+        )
+        .tags([Tag::custom("e", [e]), Tag::custom("relays", relays)])
+        .custom_created_at(Timestamp::from_secs(now))
+        .finalize_unsigned(self.keys.public_key());
+        rumor.ensure_id();
+        let wrap = crate::dm::wrap(
+            &self.keys,
+            &rumor,
+            &to,
+            self.pow_bits,
+            now,
+            &mut crate::sync::outbox::os_rng,
+        )
+        .map_err(wrap_failed)?;
+        NostrTransportEvent::from_nostr_event(&wrap)
+            .and_then(|ev| ev.to_transport_message())
+            .map_err(wrap_failed)
     }
 }
 
@@ -175,4 +332,66 @@ pub fn key_package_draft(kp: &KeyPackage, d: &str) -> Result<Draft, Error> {
             ids("app_components", &meta.app_components)?,
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::types::MessageId;
+
+    const POW: u8 = 8;
+
+    fn mls(dir: &Path) -> Mls {
+        Mls::new(dir.to_path_buf(), SecretBox::new(Box::new([3; 32])), POW)
+    }
+
+    #[tokio::test]
+    async fn welcomes_are_gift_wrapped_with_pow_and_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = (mls(&dir.path().join("a")), mls(&dir.path().join("b")));
+        let (ka, kb) = (Keys::generate(), Keys::generate());
+        let kp_event = MessageId::new(vec![9; 32]);
+        let kp = b.engine(2, &kb).unwrap().fresh_key_package().await.unwrap();
+        let kp = KeyPackage::with_source_event_id(kp.bytes().to_vec(), kp_event.clone())
+            .with_protocol_profile(ProtocolProfile::Current);
+        let relay: OnionUrl = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([5; 32])
+        )
+        .parse()
+        .unwrap();
+        let (group, created) = a
+            .engine(1, &ka)
+            .unwrap()
+            .create_group(CreateGroupRequest {
+                name: "g".into(),
+                description: String::new(),
+                members: vec![kp],
+                required_features: vec![],
+                app_components: vec![routing_component(&[relay]).unwrap()],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        let SendResult::FoundingGroupCreated { mut welcomes } = created else {
+            panic!("expected a founding group, got {created:?}");
+        };
+        let welcome = welcomes.remove(0);
+        let wrap = Event::from_json(&welcome.payload).unwrap();
+        assert_eq!(wrap.kind, Kind::GiftWrap);
+        assert!(ungov_proto::pow::meets(&wrap, POW));
+        assert_eq!(
+            wrap.tags.public_keys().collect::<Vec<_>>(),
+            [kb.public_key()]
+        );
+        let joined = b
+            .engine(2, &kb)
+            .unwrap()
+            .join_welcome(welcome)
+            .await
+            .unwrap();
+        assert_eq!(joined, group);
+    }
 }

@@ -199,7 +199,11 @@ impl Core {
             store: Arc::new(Mutex::new(store)),
             engine: None,
             profile_fetches: Default::default(),
-            mls: groups::Mls::new(self.dir.join("mls"), key.subkey(vault::MLS_DB_LABEL)),
+            mls: groups::Mls::new(
+                self.dir.join("mls"),
+                key.subkey(vault::MLS_DB_LABEL),
+                self.policy.wrap_pow_bits,
+            ),
         });
         Ok(())
     }

@@ -33,9 +33,9 @@ cgka-traits.workspace = true
 cgka-engine.workspace = true
 storage-sqlite.workspace = true
 transport-nostr-peeler.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 ungov-relay.workspace = true
