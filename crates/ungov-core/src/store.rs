@@ -125,6 +125,13 @@ CREATE TABLE IF NOT EXISTS mls_group (
   group_id BLOB NOT NULL, nostr_group_id BLOB NOT NULL, relays TEXT NOT NULL,
   created_at INTEGER NOT NULL, PRIMARY KEY (identity_id, group_id)
 );
+-- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
+-- joined and no relay of the inviter's is contacted before that (owner, 2026-11-28).
+CREATE TABLE IF NOT EXISTS mls_invite (
+  wrap_id BLOB PRIMARY KEY REFERENCES dm_wrap(id) ON DELETE CASCADE,
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  inviter BLOB NOT NULL, raw TEXT NOT NULL, received_at INTEGER NOT NULL
+);
 
 -- Derived data, rebuilt from `event` if lost. Rows go with their event (cascade).
 CREATE TABLE IF NOT EXISTS profile (
@@ -151,6 +158,14 @@ CREATE TABLE IF NOT EXISTS note_stat (
 
 pub struct Store {
     pub(crate) conn: Connection,
+}
+
+/// A pending invitation: the gift wrap's ID and who sealed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invite {
+    pub wrap_id: EventId,
+    pub inviter: PublicKey,
+    pub received_at: u64,
 }
 
 /// A group of one identity: MDK's group id, the `h` tag of its kind 445 events, its relays.
@@ -667,6 +682,54 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// The identity's pending invitations, oldest first.
+    pub fn mls_invites(&self, identity: i64) -> Result<Vec<Invite>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT wrap_id, inviter, received_at FROM mls_invite WHERE identity_id = ?
+             ORDER BY received_at, wrap_id",
+        )?;
+        let rows = stmt.query_map([identity], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, inviter, at) = row?;
+            Ok(Invite {
+                wrap_id: EventId::from_slice(&id).map_err(|_| Error::BadDatabase)?,
+                inviter: PublicKey::from_slice(&inviter).map_err(|_| Error::BadDatabase)?,
+                received_at: at as u64,
+            })
+        })
+        .collect()
+    }
+
+    /// The gift wrap of one pending invitation.
+    pub fn mls_invite_raw(
+        &self,
+        identity: i64,
+        wrap_id: &EventId,
+    ) -> Result<Option<String>, Error> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT raw FROM mls_invite WHERE identity_id = ? AND wrap_id = ?")?
+            .query_row(params![identity, wrap_id.as_bytes().as_slice()], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Forget an invitation (accepted or declined). Its wrap ID stays in `dm_wrap`, so inbox
+    /// sync does not bring it back.
+    pub fn mls_invite_remove(&mut self, identity: i64, wrap_id: &EventId) -> Result<bool, Error> {
+        Ok(self.conn.execute(
+            "DELETE FROM mls_invite WHERE identity_id = ? AND wrap_id = ?",
+            params![identity, wrap_id.as_bytes().as_slice()],
+        )? > 0)
     }
 
     /// The identity's groups, oldest first.

@@ -823,6 +823,16 @@ impl Core {
     /// published is still usable (guide 11.3): run after unlock, after joining a group, and
     /// when the identity gains a write relay. Yields the new event's ID.
     pub async fn key_package_refresh(&mut self, identity: i64) -> Result<Option<EventId>, Error> {
+        self.key_package_publish(identity, false).await
+    }
+
+    /// [`Core::key_package_refresh`]; `replace`: publish a new one even if the stored one is
+    /// still usable (after a join consumed it: MDK keeps last-resort packages).
+    async fn key_package_publish(
+        &mut self,
+        identity: i64,
+        replace: bool,
+    ) -> Result<Option<EventId>, Error> {
         let (keys, published, has_write) = {
             let store = self.store()?;
             let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
@@ -835,10 +845,12 @@ impl Core {
         }
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
-        if let Some(ev) = &published
-            && groups::still_good(engine, ev, now_ms() / 1000)?
-        {
-            return Ok(None);
+        let now = now_ms() / 1000;
+        if let Some(ev) = &published {
+            groups::retire(engine, ev, now).await?;
+            if !replace && groups::still_good(engine, ev, now)? {
+                return Ok(None);
+            }
         }
         let kp = cgka_traits::engine::CgkaEngine::fresh_key_package(engine)
             .await
@@ -973,6 +985,68 @@ impl Core {
             &mut sync::outbox::os_rng,
         )?;
         Ok(row.group_id)
+    }
+
+    /// Invitations waiting for an answer (owner, 2026-11-28: never joined on arrival).
+    pub fn group_invites(&self, identity: i64) -> Result<Vec<store::Invite>, Error> {
+        self.store()?.mls_invites(identity)
+    }
+
+    /// Join through an invitation (Marmot `protocol-core/joining.md`): MDK validates and
+    /// applies the welcome, the group's relays come from its routing component (onion URLs
+    /// only, P-7), and the consumed key package is replaced. A welcome MDK refuses is dropped.
+    /// Yields MDK's group id.
+    pub async fn group_accept(
+        &mut self,
+        identity: i64,
+        wrap_id: &EventId,
+    ) -> Result<Vec<u8>, Error> {
+        use cgka_traits::app_components::{NOSTR_ROUTING_COMPONENT_ID, decode_nostr_routing_v1};
+        use cgka_traits::engine::CgkaEngine;
+        let (keys, raw) = {
+            let store = self.store()?;
+            let raw = store
+                .mls_invite_raw(identity, wrap_id)?
+                .ok_or(Error::Invalid("no such invitation"))?;
+            (nostr::key::Keys::new(store.identity_secret(identity)?), raw)
+        };
+        let msg = nostr::event::Event::from_json(&raw)
+            .ok()
+            .and_then(|e| transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok())
+            .and_then(|e| e.to_transport_message().ok())
+            .ok_or(Error::BadDatabase)?;
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let joined = engine.join_welcome(msg).await;
+        let row = joined.and_then(|gid| {
+            let routing = engine.app_component(&gid, NOSTR_ROUTING_COMPONENT_ID)?;
+            Ok((gid, routing))
+        });
+        sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
+        let (gid, routing) = row.map_err(|e| Error::Mls(e.to_string()))?;
+        let routing = routing
+            .ok_or_else(|| Error::Mls("the group has no Nostr routing".into()))
+            .and_then(|b| decode_nostr_routing_v1(&b).map_err(Error::Mls))?;
+        let group = store::GroupRow {
+            group_id: gid.as_slice().to_vec(),
+            nostr_group_id: routing.nostr_group_id,
+            relays: routing
+                .relays
+                .iter()
+                .filter_map(|u| u.trim_end_matches('/').parse().ok())
+                .collect(),
+        };
+        sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
+        self.key_package_publish(identity, true).await?;
+        Ok(group.group_id)
+    }
+
+    /// Forget an invitation. The inviter is not told.
+    pub fn group_decline(&self, identity: i64, wrap_id: &EventId) -> Result<(), Error> {
+        if !self.store()?.mls_invite_remove(identity, wrap_id)? {
+            return Err(Error::Invalid("no such invitation"));
+        }
+        Ok(())
     }
 
     pub fn change_passphrase(&self, old: &SecretString, new: &SecretString) -> Result<(), Error> {
@@ -1169,19 +1243,77 @@ mod tests {
         }
 
         let group = a.group_create(alice.id, "g", &[contact]).await.unwrap();
-        let s = a.store().unwrap();
-        let rows = s.mls_groups(alice.id).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            (&rows[0].group_id, &rows[0].relays),
-            (&group, &vec![url(1)])
+        let (wrap, h) = {
+            let s = a.store().unwrap();
+            let rows = s.mls_groups(alice.id).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (&rows[0].group_id, &rows[0].relays),
+                (&group, &vec![url(1)])
+            );
+            let due = s.outbox_due_oneshot(i64::MAX as u64, 10).unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].1, url(2));
+            let wrap = nostr::event::Event::from_json(&due[0].0.event_raw).unwrap();
+            assert_eq!(wrap.kind, Kind::GiftWrap);
+            assert_eq!(wrap.tags.public_keys().collect::<Vec<_>>(), [bob.pubkey]);
+            (wrap, rows[0].nostr_group_id)
+        };
+
+        let kp_before = b
+            .store()
+            .unwrap()
+            .latest_event(&bob.pubkey, groups::KIND_KEY_PACKAGE)
+            .unwrap();
+        let got = ingest::ingest(
+            &mut b.store().unwrap(),
+            &wrap.as_json(),
+            None,
+            now_ms() / 1000,
         );
-        let due = s.outbox_due_oneshot(i64::MAX as u64, 10).unwrap();
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].1, url(2));
-        let wrap = nostr::event::Event::from_json(&due[0].0.event_raw).unwrap();
-        assert_eq!(wrap.kind, Kind::GiftWrap);
-        assert_eq!(wrap.tags.public_keys().collect::<Vec<_>>(), [bob.pubkey]);
+        assert!(matches!(got, Ok(ingest::Ingested::Invite { identity }) if identity == bob.id));
+        let invites = b.group_invites(bob.id).unwrap();
+        assert_eq!(
+            invites
+                .iter()
+                .map(|i| (i.wrap_id, i.inviter))
+                .collect::<Vec<_>>(),
+            [(wrap.id, alice.pubkey)]
+        );
+        assert!(
+            b.store().unwrap().mls_groups(bob.id).unwrap().is_empty(),
+            "not joined yet"
+        );
+        assert_eq!(b.group_accept(bob.id, &wrap.id).await.unwrap(), group);
+        let rows = b.store().unwrap().mls_groups(bob.id).unwrap();
+        assert_eq!(
+            (rows[0].nostr_group_id, &rows[0].relays),
+            (h, &vec![url(1)])
+        );
+        assert!(b.group_invites(bob.id).unwrap().is_empty());
+        let kp_after = b
+            .store()
+            .unwrap()
+            .latest_event(&bob.pubkey, groups::KIND_KEY_PACKAGE)
+            .unwrap();
+        assert_ne!(
+            kp_before.map(|e| e.id),
+            kp_after.map(|e| e.id),
+            "the used package is replaced"
+        );
+        // Inbox sync brings the same wrap again: it stays answered.
+        let again = ingest::ingest(
+            &mut b.store().unwrap(),
+            &wrap.as_json(),
+            None,
+            now_ms() / 1000,
+        );
+        assert!(matches!(again, Ok(ingest::Ingested::Duplicate)));
+        assert!(b.group_invites(bob.id).unwrap().is_empty());
+        assert!(matches!(
+            b.group_decline(bob.id, &wrap.id),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[tokio::test]

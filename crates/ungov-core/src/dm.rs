@@ -283,6 +283,7 @@ pub(crate) fn ingest_wrap(
     let me = Keys::new(SecretKey::from_slice(&secret).map_err(|_| Error::BadDatabase)?);
     let m = match open(&me, wrap, now) {
         Ok(m) => m,
+        Err(Dropped::NotChat) => return invite(tx, identity, &me, wrap, now),
         Err(_) => return Ok(Ingested::Dropped),
     };
     let state = if m.sender == me.public_key() {
@@ -313,6 +314,39 @@ pub(crate) fn ingest_wrap(
             peer: m.peer,
         }
     })
+}
+
+/// A wrap that opened into something other than a chat message: keep it as an invitation if
+/// its rumor is a Marmot welcome (kind 444), sealed by someone not in this vault (INV-6).
+/// MDK checks the welcome itself when the user accepts.
+fn invite(
+    tx: &Transaction,
+    identity: i64,
+    me: &Keys,
+    wrap: &Event,
+    now: u64,
+) -> Result<Ingested, Error> {
+    let Ok(gift) = UnwrappedGift::from_gift_wrap(me, wrap) else {
+        return Ok(Ingested::Dropped);
+    };
+    let ours: bool = tx
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM identity WHERE pubkey = ?)")?
+        .query_row([gift.sender.as_bytes().as_slice()], |r| r.get(0))?;
+    if gift.rumor.kind != Kind::Custom(transport_nostr_peeler::KIND_MARMOT_WELCOME_RUMOR) || ours {
+        return Ok(Ingested::Dropped);
+    }
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO mls_invite (wrap_id, identity_id, inviter, raw, received_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )?
+    .execute(params![
+        wrap.id.as_bytes().as_slice(),
+        identity,
+        gift.sender.as_bytes().as_slice(),
+        wrap.as_json(),
+        now as i64
+    ])?;
+    Ok(Ingested::Invite { identity })
 }
 
 /// A message ready to wrap: everything that needs the store is done (guide 11.2 steps 1-2).

@@ -705,7 +705,7 @@ Initial method set (extend per phase):
 | Follows | `follow.list`, `follow.add`, `follow.remove`, `mute.add`, `mute.remove` |
 | Feed | `feed.page`, `thread.get`, `note.publish`, `reaction.set`, `event.delete` |
 | DMs (phase 4) | `dm.conversations`, `dm.messages`, `dm.send` |
-| Groups (phase 6) | `group.list`, `group.create`, `group.invite`, `group.leave`, `group.messages`, `group.send`, `channel.*` |
+| Groups (phase 6) | `group.list`, `group.create`, `group.invite`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.*` |
 | Communities (phase 7) | `community.list`, `community.create`, `community.posts`, `community.post`, `community.moderate`, `community.view.set` |
 | Notifications | `status.changed`, `data.changed` (phase 5: one coalesced "the database changed"; per-topic ones such as `feed.updated`, `dm.message`, `group.message` when a client needs them) |
 
@@ -755,7 +755,7 @@ Requirements:
 Follow the Marmot specs through MDK. Do not reimplement any of it.
 
 - **Key packages.** Each identity publishes MLS key packages (kind 30443) to the write relays in its kind 10002 relay list, and replaces them as they are consumed or expire.
-- **Create and invite.** The creator makes the MLS group, adds members using their key packages (fetched on Oneshot), publishes the commit as a group event, then sends each new member a welcome inside a gift wrap on Oneshot. Publish the commit before the welcome, as the spec requires.
+- **Create and invite.** The creator makes the MLS group, adds members using their key packages (fetched on Oneshot), publishes the commit as a group event, then sends each new member a welcome inside a gift wrap on Oneshot. Publish the commit before the welcome, as the spec requires. A received welcome is kept as an invitation until the user accepts it (the group is joined, its relays contacted, the used key package replaced) or declines it (owner, 2026-11-28).
 - **Messages.** Application messages are unsigned inner events, MLS-encrypted, then published as kind 445 under a fresh one-time key with the group's `h` tag, on the Groups class.
 - **Membership changes and key rotation.** Through MDK. Feed incoming group events to MDK in order; when an epoch is missing, fetch the gap before processing further. Follow the spec's rule for resolving competing commits.
 - **Storage.** MDK's encrypted SQLite storage, one database per identity under `mls/` (MDK keeps one account per database), each keyed from the vault.

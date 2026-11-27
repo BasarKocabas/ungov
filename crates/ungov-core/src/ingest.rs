@@ -47,6 +47,10 @@ pub enum Ingested {
         identity: i64,
         peer: PublicKey,
     },
+    /// A gift wrap opened into a group invitation (`mls_invite`), waiting for an answer.
+    Invite {
+        identity: i64,
+    },
     /// A gift wrap to one of our identities that could not be opened or is not a 1:1 chat
     /// message; remembered as seen and otherwise ignored.
     Dropped,

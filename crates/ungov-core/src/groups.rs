@@ -419,6 +419,37 @@ pub fn still_good(engine: &MlsEngine, published: &Event, now: u64) -> Result<boo
             .map_err(|e| Error::Mls(e.to_string()))?)
 }
 
+/// A replaced key package's private key material is kept this long after its replacement is
+/// published, for welcomes already on the way. The spec's bound is 24 hours
+/// (`foundation/key-packages.md`, "Selection"); the daemon checks every 6 to 7 hours, so 16
+/// keeps every deletion inside it while the vault is unlocked.
+pub const RETIRE_GRACE_SECS: u64 = 16 * 3600;
+
+/// Delete the private material of every owned key package but the one `published` carries,
+/// once that one is a day old, and of any past its `not_after` (same section: a replaced
+/// last-resort package's `init_key` must go within 24 hours of the replacement).
+// shortcut: the day counts from the replacement's `created_at`, not from a relay's OK; a
+// replacement no relay took for a day leaves the old package published but unusable. Count
+// from the outbox's first `sent` row if that ever matters.
+pub async fn retire(engine: &mut MlsEngine, published: &Event, now: u64) -> Result<(), Error> {
+    use cgka_traits::engine::CgkaEngine;
+    let current = BASE64.decode(&published.content).unwrap_or_default();
+    let grace_over = published.created_at.as_secs() + RETIRE_GRACE_SECS <= now;
+    let owned = engine
+        .durably_owned_key_packages()
+        .map_err(|e| Error::Mls(e.to_string()))?;
+    for kp in owned {
+        let expired = key_package_metadata(&kp).is_ok_and(|m| m.not_after < now);
+        if expired || (grace_over && kp.bytes() != current) {
+            engine
+                .delete_key_package(&kp)
+                .await
+                .map_err(|e| Error::Mls(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The kind 30443 draft for `kp` in slot `d`. No `client` tag (P-3; the spec makes it optional).
 pub fn key_package_draft(kp: &KeyPackage, d: &str) -> Result<Draft, Error> {
     let meta = key_package_metadata(kp).map_err(|e| Error::Mls(e.to_string()))?;
@@ -556,5 +587,32 @@ mod tests {
             [b2.bytes().to_vec()]
         );
         assert!(select(&events, &kc.public_key(), &req, now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_package_is_retired_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = mls(dir.path());
+        let k = Keys::generate();
+        let e = m.engine(1, &k).unwrap();
+        let (_old, new) = (
+            e.fresh_key_package().await.unwrap(),
+            e.fresh_key_package().await.unwrap(),
+        );
+        let now = crate::sync::engine::now_ms() / 1000;
+        let published = |at: u64| {
+            let d = key_package_draft(&new, &slot_of(None).unwrap()).unwrap();
+            EventBuilder::new(d.kind, d.content)
+                .custom_created_at(Timestamp::from_secs(at))
+                .finalize(&k)
+                .unwrap()
+        };
+        let owned = |e: &MlsEngine| e.durably_owned_key_packages().unwrap().len();
+        retire(e, &published(now - 60), now).await.unwrap();
+        assert_eq!(owned(e), 2, "kept for welcomes on the way");
+        retire(e, &published(now - RETIRE_GRACE_SECS), now)
+            .await
+            .unwrap();
+        assert_eq!(e.durably_owned_key_packages().unwrap(), [new]);
     }
 }
