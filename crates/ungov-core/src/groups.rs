@@ -178,6 +178,8 @@ impl AccountIdentityProofSigner for ProofSigner {
 pub const MAX_GROUP_RELAYS: usize = 5;
 /// Marmot's default chat message kind (inner app event, `foundation/application-messages.md`).
 pub const KIND_CHAT: u16 = 9;
+/// Inner application data (NIP-78), used for the channel directory (guide 11.3).
+pub const KIND_APP_DATA: u16 = 30078;
 
 /// The `marmot.transport.nostr.routing.v1` component of a new group, and the group as sync
 /// will see it: a fresh random `nostr_group_id` (never derived from anything, spec "Required
@@ -447,7 +449,7 @@ pub fn message(
     }
     // Tags are kept while they fit: at most MAX_TAGS, MAX_TAG_BYTES in all.
     let mut left = MAX_TAG_BYTES;
-    let tags = event
+    let tags: Vec<Vec<String>> = event
         .tags
         .into_iter()
         .take(MAX_TAGS)
@@ -458,16 +460,30 @@ pub fn message(
             fits
         })
         .collect();
+    let kind = u16::try_from(event.kind).ok()?;
+    let channel = match kind {
+        KIND_APP_DATA => tag_value(&tags, "d")?.to_owned(),
+        _ => tag_value(&tags, "channel").unwrap_or_default().to_owned(),
+    };
     Some(GroupMessage {
         group_id: group_id.as_slice().to_vec(),
         message_id: message_id.as_slice().to_vec(),
         sender: sender.as_slice().to_vec(),
         epoch,
-        kind: u16::try_from(event.kind).ok()?,
+        kind,
         tags,
         content,
         created_at: event.created_at,
+        channel,
     })
+}
+
+/// The value of the first tag named `name`.
+pub fn tag_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
+    tags.iter()
+        .find(|t| t.first().is_some_and(|n| n == name))
+        .and_then(|t| t.get(1))
+        .map(String::as_str)
 }
 
 /// Each welcome gift wrap (as JSON) with its recipient's inbox relays: what

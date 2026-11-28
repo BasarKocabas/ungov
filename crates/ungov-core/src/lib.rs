@@ -1122,6 +1122,7 @@ impl Core {
                 tags: Vec::new(),
                 content: text.to_owned(),
                 created_at,
+                channel: String::new(),
             },
         )?;
         Ok(())
@@ -1188,7 +1189,7 @@ impl Core {
         limit: usize,
     ) -> Result<Vec<store::GroupMessage>, Error> {
         self.store()?
-            .group_messages(identity, group_id, limit.min(500))
+            .group_messages(identity, group_id, "", limit.min(500))
     }
 
     /// Finish staged group changes whose commit a relay has now accepted: MDK applies it and

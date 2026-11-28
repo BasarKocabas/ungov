@@ -147,14 +147,18 @@ CREATE TABLE IF NOT EXISTS mls_backfill (
   nostr_group_id BLOB NOT NULL, PRIMARY KEY (identity_id, nostr_group_id)
 );
 -- Decrypted application messages (MDK's inner app events). `message_id` is the transport
--- event's; `invalid` is set when MDK withdraws one (it was on a losing branch).
+-- event's; `invalid` is set when MDK withdraws one (it was on a losing branch). `channel` is
+-- the channel id of a chat message ('' for the default channel), the `d` tag of a kind 30078.
 CREATE TABLE IF NOT EXISTS group_message (
   identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
   group_id BLOB NOT NULL, message_id BLOB NOT NULL, sender BLOB NOT NULL, epoch INTEGER NOT NULL,
   kind INTEGER NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL,
-  invalid INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (identity_id, message_id)
+  invalid INTEGER NOT NULL DEFAULT 0, channel TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (identity_id, message_id)
 );
-CREATE INDEX IF NOT EXISTS group_message_at ON group_message (identity_id, group_id, created_at);
+DROP INDEX IF EXISTS group_message_at;
+CREATE INDEX IF NOT EXISTS group_message_channel
+  ON group_message (identity_id, group_id, kind, channel, created_at);
 -- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
 -- joined and no relay of the inviter's is contacted before that (owner, 2026-11-28).
 CREATE TABLE IF NOT EXISTS mls_invite (
@@ -220,6 +224,8 @@ pub struct GroupMessage {
     pub tags: Vec<Vec<String>>,
     pub content: String,
     pub created_at: u64,
+    /// A chat message's channel id (`""`: the default channel); a kind 30078's `d` tag.
+    pub channel: String,
 }
 
 /// A group of one identity: MDK's group id, the `h` tag of its kind 445 events, its relays.
@@ -290,6 +296,7 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;",
         )?;
+        migrate(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
     }
@@ -1007,7 +1014,7 @@ impl Store {
         let tags = serde_json::to_string(&m.tags).map_err(|_| Error::BadDatabase)?;
         Ok(self.conn.execute(
             "INSERT OR IGNORE INTO group_message (identity_id, group_id, message_id, sender, epoch,
-             kind, tags, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             kind, tags, content, created_at, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 identity,
                 m.group_id,
@@ -1017,7 +1024,8 @@ impl Store {
                 i64::from(m.kind),
                 tags,
                 m.content,
-                m.created_at as i64
+                m.created_at as i64,
+                m.channel
             ],
         )? > 0)
     }
@@ -1034,46 +1042,57 @@ impl Store {
         Ok(())
     }
 
-    /// A group's newest `limit` messages that MDK has not withdrawn, oldest first.
+    /// A channel's newest `limit` chat messages (kind 9) that MDK has not withdrawn, oldest
+    /// first. `channel` `""` is the default channel.
     pub fn group_messages(
         &self,
         identity: i64,
         group_id: &[u8],
+        channel: &str,
         limit: usize,
     ) -> Result<Vec<GroupMessage>, Error> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT message_id, sender, epoch, kind, tags, content, created_at FROM group_message
-             WHERE identity_id = ? AND group_id = ? AND invalid = 0
+             WHERE identity_id = ? AND group_id = ? AND kind = 9 AND channel = ? AND invalid = 0
              ORDER BY created_at DESC, message_id DESC LIMIT ?",
         )?;
-        let rows = stmt.query_map(params![identity, group_id, limit as i64], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![identity, group_id, channel, limit as i64],
+            row_message,
+        )?;
         let mut out = rows
-            .map(|row| {
-                let (id, sender, epoch, kind, tags, content, at) = row?;
-                Ok(GroupMessage {
-                    group_id: group_id.to_vec(),
-                    message_id: id,
-                    sender,
-                    epoch: epoch as u64,
-                    kind: u16::try_from(kind).map_err(|_| Error::BadDatabase)?,
-                    tags: serde_json::from_str(&tags).map_err(|_| Error::BadDatabase)?,
-                    content,
-                    created_at: at as u64,
-                })
-            })
+            .map(|row| message_from(row?, group_id, channel))
             .collect::<Result<Vec<_>, Error>>()?;
         out.reverse();
         Ok(out)
+    }
+
+    /// The newest kind 30078 with `d` tag `d` from one of `senders` that MDK has not
+    /// withdrawn (the channel directory: the newest from a current admin wins).
+    pub fn group_app_data(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        d: &str,
+        senders: &[[u8; 32]],
+    ) -> Result<Option<GroupMessage>, Error> {
+        if senders.is_empty() {
+            return Ok(None);
+        }
+        let marks = vec!["?"; senders.len()].join(", ");
+        let sql = format!(
+            "SELECT message_id, sender, epoch, kind, tags, content, created_at FROM group_message
+             WHERE identity_id = ? AND group_id = ? AND kind = 30078 AND channel = ? AND invalid = 0
+             AND sender IN ({marks}) ORDER BY created_at DESC, message_id DESC LIMIT 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&identity, &group_id, &d];
+        let keys: Vec<&[u8]> = senders.iter().map(|k| k.as_slice()).collect();
+        for k in &keys {
+            args.push(k);
+        }
+        let row = stmt.query_row(args.as_slice(), row_message).optional()?;
+        row.map(|r| message_from(r, group_id, d)).transpose()
     }
 
     /// The identity's groups, oldest first.
@@ -1782,6 +1801,54 @@ pub(crate) fn finish_deletion(tx: &Transaction, event: &Event) -> Result<(), Err
     Ok(())
 }
 
+type MessageRow = (Vec<u8>, Vec<u8>, i64, i64, String, String, i64);
+
+fn row_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn message_from(row: MessageRow, group_id: &[u8], channel: &str) -> Result<GroupMessage, Error> {
+    let (id, sender, epoch, kind, tags, content, at) = row;
+    Ok(GroupMessage {
+        group_id: group_id.to_vec(),
+        message_id: id,
+        sender,
+        epoch: epoch as u64,
+        kind: u16::try_from(kind).map_err(|_| Error::BadDatabase)?,
+        tags: serde_json::from_str(&tags).map_err(|_| Error::BadDatabase)?,
+        content,
+        created_at: at as u64,
+        channel: channel.to_owned(),
+    })
+}
+
+/// Bring a database made by an earlier build up to [`SCHEMA`] where `CREATE … IF NOT EXISTS`
+/// cannot: columns added to existing tables. Runs before the schema (its indexes name them).
+fn migrate(conn: &Connection) -> Result<(), Error> {
+    let has = |table: &str, column: &str| -> Result<Option<bool>, Error> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((!names.is_empty()).then(|| names.iter().any(|n| n == column)))
+    };
+    // Phase 6 task 4: channels.
+    if has("group_message", "channel")? == Some(false) {
+        conn.execute_batch(
+            "ALTER TABLE group_message ADD COLUMN channel TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1909,30 +1976,106 @@ mod tests {
             tags: vec![vec!["channel".into(), "c".into()]],
             content: "hi".into(),
             created_at: at,
+            channel: "c".into(),
         };
         assert!(s.group_message_add(a.id, &m(2, 20)).unwrap());
         assert!(s.group_message_add(a.id, &m(1, 10)).unwrap());
         assert!(!s.group_message_add(a.id, &m(1, 10)).unwrap());
+        let general = GroupMessage {
+            message_id: vec![3],
+            tags: Vec::new(),
+            channel: String::new(),
+            ..m(3, 30)
+        };
+        assert!(s.group_message_add(a.id, &general).unwrap());
         assert_eq!(
-            s.group_messages(a.id, &g.group_id, 10).unwrap(),
+            s.group_messages(a.id, &g.group_id, "c", 10).unwrap(),
             vec![m(1, 10), m(2, 20)]
         );
         assert_eq!(
-            s.group_messages(a.id, &g.group_id, 1).unwrap(),
+            s.group_messages(a.id, &g.group_id, "", 10).unwrap(),
+            vec![general],
+            "filtered by channel"
+        );
+        assert_eq!(
+            s.group_messages(a.id, &g.group_id, "c", 1).unwrap(),
             vec![m(2, 20)],
             "newest"
         );
         s.group_message_invalidate(a.id, &[2]).unwrap();
         assert_eq!(
-            s.group_messages(a.id, &g.group_id, 10).unwrap(),
+            s.group_messages(a.id, &g.group_id, "c", 10).unwrap(),
             vec![m(1, 10)]
         );
+
+        // App data (the channel directory): the newest from one of the given senders wins.
+        let dir = |id: u8, sender: u8, at| GroupMessage {
+            message_id: vec![id],
+            sender: vec![sender; 32],
+            kind: 30078,
+            tags: vec![vec!["d".into(), "x".into()]],
+            content: format!("dir {id}"),
+            channel: "x".into(),
+            ..m(id, at)
+        };
+        for d in [dir(10, 1, 100), dir(11, 2, 200), dir(12, 1, 150)] {
+            s.group_message_add(a.id, &d).unwrap();
+        }
+        let newest = |s: &Store, senders: &[[u8; 32]]| {
+            s.group_app_data(a.id, &g.group_id, "x", senders)
+                .unwrap()
+                .map(|d| d.message_id)
+        };
+        assert_eq!(
+            newest(&s, &[[1; 32]]),
+            Some(vec![12]),
+            "sender 2 is not trusted"
+        );
+        assert_eq!(newest(&s, &[[1; 32], [2; 32]]), Some(vec![11]));
+        assert_eq!(newest(&s, &[]), None);
+        assert_eq!(
+            s.group_app_data(a.id, &g.group_id, "y", &[[1; 32]])
+                .unwrap(),
+            None,
+            "another d tag"
+        );
+        assert!(
+            s.group_messages(a.id, &g.group_id, "x", 10)
+                .unwrap()
+                .is_empty(),
+            "app data is not chat"
+        );
+        s.group_message_invalidate(a.id, &[12]).unwrap();
+        assert_eq!(newest(&s, &[[1; 32]]), Some(vec![10]), "withdrawn");
+
         assert!(s.mls_group_remove(a.id, &g.group_id).unwrap());
         assert_eq!(
-            s.group_messages(a.id, &g.group_id, 10).unwrap().len(),
+            s.group_messages(a.id, &g.group_id, "c", 10).unwrap().len(),
             1,
             "messages stay"
         );
+    }
+
+    #[test]
+    fn migrate_adds_the_channel_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        // group_message as task 3 made it.
+        conn.execute_batch(
+            "CREATE TABLE group_message (identity_id INTEGER, group_id BLOB, message_id BLOB,
+             sender BLOB, epoch INTEGER, kind INTEGER, tags TEXT, content TEXT,
+             created_at INTEGER, invalid INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO group_message VALUES (1, x'01', x'02', x'03', 1, 9, '[]', 'hi', 5, 0);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let channel: String = conn
+            .query_row("SELECT channel FROM group_message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(channel, "");
+        // A fresh database: nothing to migrate.
+        let fresh = Connection::open_in_memory().unwrap();
+        migrate(&fresh).unwrap();
     }
 
     #[test]
