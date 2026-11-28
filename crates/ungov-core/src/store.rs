@@ -159,6 +159,8 @@ CREATE TABLE IF NOT EXISTS group_message (
 DROP INDEX IF EXISTS group_message_at;
 CREATE INDEX IF NOT EXISTS group_message_channel
   ON group_message (identity_id, group_id, kind, channel, created_at);
+CREATE INDEX IF NOT EXISTS group_message_sender
+  ON group_message (identity_id, group_id, kind, channel, sender, created_at);
 -- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
 -- joined and no relay of the inviter's is contacted before that (owner, 2026-11-28).
 CREATE TABLE IF NOT EXISTS mls_invite (
@@ -1067,32 +1069,39 @@ impl Store {
         Ok(out)
     }
 
-    /// The newest kind 30078 with `d` tag `d` from one of `senders` that MDK has not
-    /// withdrawn (the channel directory: the newest from a current admin wins).
+    /// The newest kind 30078 with `d` tag `d` from one of `senders`, dated at most `latest`,
+    /// that MDK has not withdrawn (the channel directory: the newest from a current admin
+    /// wins). One index lookup per sender, so others' events cost nothing here.
     pub fn group_app_data(
         &self,
         identity: i64,
         group_id: &[u8],
         d: &str,
         senders: &[[u8; 32]],
+        latest: u64,
     ) -> Result<Option<GroupMessage>, Error> {
-        if senders.is_empty() {
-            return Ok(None);
-        }
-        let marks = vec!["?"; senders.len()].join(", ");
-        let sql = format!(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT message_id, sender, epoch, kind, tags, content, created_at FROM group_message
-             WHERE identity_id = ? AND group_id = ? AND kind = 30078 AND channel = ? AND invalid = 0
-             AND sender IN ({marks}) ORDER BY created_at DESC, message_id DESC LIMIT 1"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&identity, &group_id, &d];
-        let keys: Vec<&[u8]> = senders.iter().map(|k| k.as_slice()).collect();
-        for k in &keys {
-            args.push(k);
+             WHERE identity_id = ? AND group_id = ? AND kind = 30078 AND channel = ?
+             AND sender = ? AND created_at <= ? AND invalid = 0
+             ORDER BY created_at DESC, message_id DESC LIMIT 1",
+        )?;
+        let latest = i64::try_from(latest).unwrap_or(i64::MAX);
+        let mut best: Option<MessageRow> = None;
+        for sender in senders {
+            let row = stmt
+                .query_row(
+                    params![identity, group_id, d, sender.as_slice(), latest],
+                    row_message,
+                )
+                .optional()?;
+            if let Some(row) = row
+                && best.as_ref().is_none_or(|b| (row.6, &row.0) > (b.6, &b.0))
+            {
+                best = Some(row);
+            }
         }
-        let row = stmt.query_row(args.as_slice(), row_message).optional()?;
-        row.map(|r| message_from(r, group_id, d)).transpose()
+        best.map(|r| message_from(r, group_id, d)).transpose()
     }
 
     /// The identity's groups, oldest first.
@@ -2022,7 +2031,7 @@ mod tests {
             s.group_message_add(a.id, &d).unwrap();
         }
         let newest = |s: &Store, senders: &[[u8; 32]]| {
-            s.group_app_data(a.id, &g.group_id, "x", senders)
+            s.group_app_data(a.id, &g.group_id, "x", senders, u64::MAX)
                 .unwrap()
                 .map(|d| d.message_id)
         };
@@ -2034,7 +2043,7 @@ mod tests {
         assert_eq!(newest(&s, &[[1; 32], [2; 32]]), Some(vec![11]));
         assert_eq!(newest(&s, &[]), None);
         assert_eq!(
-            s.group_app_data(a.id, &g.group_id, "y", &[[1; 32]])
+            s.group_app_data(a.id, &g.group_id, "y", &[[1; 32]], u64::MAX)
                 .unwrap(),
             None,
             "another d tag"
@@ -2044,6 +2053,13 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "app data is not chat"
+        );
+        assert_eq!(
+            s.group_app_data(a.id, &g.group_id, "x", &[[1; 32], [2; 32]], 160)
+                .unwrap()
+                .map(|d| d.message_id),
+            Some(vec![12]),
+            "dated too far ahead"
         );
         s.group_message_invalidate(a.id, &[12]).unwrap();
         assert_eq!(newest(&s, &[[1; 32]]), Some(vec![10]), "withdrawn");

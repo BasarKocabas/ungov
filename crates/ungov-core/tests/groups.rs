@@ -454,7 +454,7 @@ fn in_channel(core: &Core, id: &Identity, group: &[u8], channel: Option<&str>) -
 /// workspace by name only.
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_propagate_and_filter_messages() {
-    use ungov_core::channels::{DIRECTORY_D, Directory};
+    use ungov_core::channels::Directory;
     let net = Net::with(1, |cfg| {
         cfg.pow.kind.insert(1059, 8);
     })
@@ -543,40 +543,50 @@ async fn channels_propagate_and_filter_messages() {
     };
     assert!(b.group_channels_set(bob.id, &group, &forged).await.is_err());
     assert!(b.channel_add(bob.id, &group, "mine").await.is_err());
-    let later = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 600; // MDK dates the kind 445 with it: relays refuse more than 15 min ahead.
-    b.group_app_event(
-        bob.id,
-        &group,
-        30078,
-        vec![vec!["d".into(), DIRECTORY_D.into()]],
-        &forged.encode().unwrap(),
-        later,
-    )
-    .await
-    .unwrap();
-    let bob_key = [bob.pubkey.to_bytes()];
-    settle(
-        &mut [&mut a, &mut b, &mut c],
-        "bob's directory arrives",
-        |cs| {
-            [(&cs[0], &alice), (&cs[2], &carol)]
-                .iter()
-                .all(|(core, id)| {
-                    core.store()
-                        .unwrap()
-                        .group_app_data(id.id, &group, DIRECTORY_D, &bob_key)
-                        .unwrap()
-                        .is_some()
-                })
-        },
-    )
-    .await;
-    assert_eq!(names(&mut a, &alice, &group), renamed);
-    assert_eq!(names(&mut c, &carol, &group), renamed);
+    // `dev` (ci.sh runs the tests with it): play a member who skips those checks.
+    #[cfg(feature = "dev")]
+    {
+        let later = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600; // MDK dates the kind 445 with it: relays refuse more than 15 min ahead.
+        b.group_app_event(
+            bob.id,
+            &group,
+            30078,
+            vec![vec!["d".into(), ungov_core::channels::DIRECTORY_D.into()]],
+            &forged.encode().unwrap(),
+            later,
+        )
+        .await
+        .unwrap();
+        let bob_key = [bob.pubkey.to_bytes()];
+        settle(
+            &mut [&mut a, &mut b, &mut c],
+            "bob's directory arrives",
+            |cs| {
+                [(&cs[0], &alice), (&cs[2], &carol)]
+                    .iter()
+                    .all(|(core, id)| {
+                        core.store()
+                            .unwrap()
+                            .group_app_data(
+                                id.id,
+                                &group,
+                                ungov_core::channels::DIRECTORY_D,
+                                &bob_key,
+                                u64::MAX,
+                            )
+                            .unwrap()
+                            .is_some()
+                    })
+            },
+        )
+        .await;
+        assert_eq!(names(&mut a, &alice, &group), renamed);
+        assert_eq!(names(&mut c, &carol, &group), renamed);
+    }
 
     // A private channel with Bob: its own group, listed in the workspace by name and MLS
     // group id; Carol sees it locked.

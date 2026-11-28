@@ -3,6 +3,9 @@
 //! [`Core`] starts locked: no database is open and no key is in memory. Unlocking opens
 //! `main.db` with a key derived from the vault; locking drops both (guide 10.2).
 
+#[cfg(all(feature = "dev", not(debug_assertions)))]
+compile_error!("INV-11: the `dev` feature must never be enabled in a release build");
+
 pub mod channels;
 pub mod dm;
 pub mod groups;
@@ -1098,15 +1101,29 @@ impl Core {
             vec![vec!["channel".to_owned(), channel.to_owned()]]
         };
         let at = now_ms() / 1000;
-        self.group_app_event(identity, group_id, groups::KIND_CHAT, tags, text, at)
+        self.app_event(identity, group_id, groups::KIND_CHAT, tags, text, at)
+            .await
+    }
+
+    /// Send one inner app event without our own checks, as a member who skips them would
+    /// (receivers never rely on them). Tests only (`dev`, INV-11).
+    #[cfg(feature = "dev")]
+    pub async fn group_app_event(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: &str,
+        created_at: u64,
+    ) -> Result<(), Error> {
+        self.app_event(identity, group_id, kind, tags, content, created_at)
             .await
     }
 
     /// Send one inner app event to a group and keep our own copy; no checks beyond MDK's.
-    /// [`Core::group_send`] and [`Core::group_channels_set`] are the checked ways in; this is
-    /// public so tests can play a member that skips them (receivers never rely on them).
-    #[doc(hidden)]
-    pub async fn group_app_event(
+    /// [`Core::group_send`] and [`Core::group_channels_set`] are the checked ways in.
+    async fn app_event(
         &mut self,
         identity: i64,
         group_id: &[u8],
@@ -1204,9 +1221,16 @@ impl Core {
         group_id: &[u8],
     ) -> Result<Option<(channels::Directory, u64)>, Error> {
         let (admins, _) = self.group_admins(identity, group_id)?;
-        let found =
-            self.store()?
-                .group_app_data(identity, group_id, channels::DIRECTORY_D, &admins)?;
+        // A directory dated further ahead than a relay accepts is ignored until then, so no
+        // admin can freeze the directory by dating one far ahead.
+        let latest = now_ms() / 1000 + MAX_FUTURE_SECS;
+        let found = self.store()?.group_app_data(
+            identity,
+            group_id,
+            channels::DIRECTORY_D,
+            &admins,
+            latest,
+        )?;
         Ok(found.and_then(|m| Some((channels::Directory::decode(&m.content)?, m.created_at))))
     }
 
@@ -1231,8 +1255,13 @@ impl Core {
         let at = now
             .max(previous.map_or(0, |at| at.saturating_add(1)))
             .min(now + MAX_AHEAD_SECS);
+        if previous.is_some_and(|p| at <= p) {
+            return Err(Error::Invalid(
+                "the current channel directory is dated ahead of this clock; try again later",
+            ));
+        }
         let tags = vec![vec!["d".to_owned(), channels::DIRECTORY_D.to_owned()]];
-        self.group_app_event(
+        self.app_event(
             identity,
             group_id,
             groups::KIND_APP_DATA,
@@ -1347,6 +1376,13 @@ impl Core {
         }
         if !self.group_admins(identity, workspace)?.1 {
             return Err(Error::Invalid("only a group admin can change its channels"));
+        }
+        // Before the group exists: a full directory would leave its members invited to a
+        // group nothing links to.
+        if self.group_channels(identity, workspace)?.channels.len() >= channels::MAX_CHANNELS {
+            return Err(Error::Invalid(
+                "the group has the most channels it can list",
+            ));
         }
         let (keys, group) = self.group_row(identity, workspace)?;
         let gid = cgka_traits::types::GroupId::new(group.group_id);
@@ -1889,6 +1925,9 @@ async fn converge(
 
 /// Most seconds ahead of our clock we date an event (relays refuse 15 minutes ahead).
 const MAX_AHEAD_SECS: u64 = 600;
+/// Received data dated further ahead than this is not yet trusted to win (what our relay
+/// accepts: `created_at_future_secs`).
+const MAX_FUTURE_SECS: u64 = 900;
 
 #[cfg(test)]
 mod tests {
