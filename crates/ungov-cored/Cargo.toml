@@ -28,4 +28,5 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+ungov-relay.workspace = true
 ungov-transport = { workspace = true, features = ["dev"] }

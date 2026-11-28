@@ -29,9 +29,12 @@ use ungov_core::sync::outbox::Pending;
 use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error, ProfileFetch};
 use ungov_ipc::{
-    Author, AuthorPage, ChangePassphrase, Contact, Conversation, ConversationInfo, Conversations,
-    Delivery, DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, IdentityCreate, IdentityDelete,
-    IdentityExport, IdentityImport, IdentityInfo, IdentityRef, KeyRef, MAX_LINE, Network, Note,
+    Author, AuthorPage, ChangePassphrase, ChannelAdd, ChannelInfo, ChannelPrivate, ChannelRef,
+    ChannelRename, Channels, Contact, Conversation, ConversationInfo, Conversations, Delivery,
+    DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, GroupCreate, GroupCreated, GroupInfo,
+    GroupMember, GroupMembers, GroupMessageInfo, GroupMessages, GroupPage, GroupRef, GroupSend,
+    Groups, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityInfo,
+    IdentityRef, InviteInfo, InviteRef, Invites, KeyRef, MAX_LINE, Members, Network, Note,
     NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, RETENTION_DAYS, ReactionSet,
     RelayAdd, RelayInfo, RelayRef, Request, RpcError, Settings, Shared, Status, ThreadView,
     VaultState, code,
@@ -88,6 +91,8 @@ pub struct Daemon {
     /// Goes up after every request that took the state lock, and when Tor's status moves:
     /// subscribers then recompute the status and send it if it changed.
     bump: watch::Sender<u64>,
+    /// Goes up when welcomes may have been released for mining (`Daemon::mine_welcomes`).
+    welcomes: watch::Sender<u64>,
 }
 
 /// What the connection does once a reply is written.
@@ -317,6 +322,7 @@ impl Daemon {
             wiped: AtomicBool::new(false),
             exit: Notify::new(),
             bump: watch::Sender::new(0),
+            welcomes: watch::Sender::new(0),
         }))
     }
 
@@ -682,8 +688,14 @@ impl Daemon {
                     .relay_add(p.identity, &url, p.read, p.write, p.inbox)
                     .map_err(rpc)?;
                 if p.write {
-                    // The user's own step: publishing right after it links nothing new.
-                    s.core.key_package_refresh(p.identity).await.map_err(rpc)?;
+                    // The user's own step: publishing right after it links nothing new. Mined
+                    // without the lock, after this answer.
+                    let (me, identity, round) = (self.clone(), p.identity, s.round);
+                    tokio::spawn(async move {
+                        if let Err(e) = me.key_package(identity, false, round).await {
+                            tracing::debug!(error = %e, "key package not published");
+                        }
+                    });
                 }
                 json(())
             }
@@ -787,6 +799,173 @@ impl Daemon {
                     more,
                 })
             }
+            "group.list" => {
+                let p: IdentityRef = params(p)?;
+                let me = s.core.store().map_err(rpc)?.identity_pubkey(p.identity);
+                let me = me.map_err(rpc)?;
+                let groups = s.core.group_list(p.identity).map_err(rpc)?;
+                json(Groups {
+                    groups: groups
+                        .into_iter()
+                        .map(|g| GroupInfo {
+                            id: hex(&g.group_id),
+                            admin: g.admins.contains(&me),
+                            members: g.members.len() as u32,
+                            name: g.name,
+                            epoch: g.epoch,
+                        })
+                        .collect(),
+                })
+            }
+            "group.members" => {
+                let p: GroupRef = params(p)?;
+                let gid = group_id(&p.group)?;
+                let g = s.core.group_summary(p.identity, &gid).map_err(rpc)?;
+                let members = g
+                    .members
+                    .iter()
+                    .map(|pk| {
+                        Ok(GroupMember {
+                            author: author(&s.core.profile(pk).map_err(rpc)?.author),
+                            admin: g.admins.contains(pk),
+                        })
+                    })
+                    .collect::<Result<_, RpcError>>()?;
+                json(Members { members })
+            }
+            "group.invites" => {
+                let p: IdentityRef = params(p)?;
+                let invites = s
+                    .core
+                    .group_invites(p.identity)
+                    .map_err(rpc)?
+                    .into_iter()
+                    .map(|i| {
+                        Ok(InviteInfo {
+                            id: i.wrap_id.to_hex(),
+                            inviter: author(&s.core.profile(&i.inviter).map_err(rpc)?.author),
+                            received_at: i.received_at,
+                        })
+                    })
+                    .collect::<Result<_, RpcError>>()?;
+                json(Invites { invites })
+            }
+            "group.decline" => {
+                let p: InviteRef = params(p)?;
+                let wrap = event_id(&p.invite)?;
+                s.core.group_decline(p.identity, &wrap).map_err(rpc)?;
+                json(())
+            }
+            "group.messages" => {
+                let p: GroupPage = params(p)?;
+                let gid = group_id(&p.group)?;
+                let me = s.core.store().map_err(rpc)?.identity_pubkey(p.identity);
+                let me = me.map_err(rpc)?;
+                let limit = p.limit.unwrap_or(100) as usize;
+                let (list, more) = s
+                    .core
+                    .group_messages(p.identity, &gid, p.channel.as_deref(), limit)
+                    .map_err(rpc)?;
+                let messages = list
+                    .into_iter()
+                    .map(|m| {
+                        let sender = PublicKey::from_slice(&m.sender)
+                            .map_err(|_| err(code::INTERNAL, "internal error"))?;
+                        Ok(GroupMessageInfo {
+                            id: hex(&m.message_id),
+                            sender: author(&s.core.profile(&sender).map_err(rpc)?.author),
+                            from_me: sender == me,
+                            created_at: m.created_at,
+                            text: m.content,
+                        })
+                    })
+                    .collect::<Result<_, RpcError>>()?;
+                json(GroupMessages { messages, more })
+            }
+            "group.send" => {
+                let p: GroupSend = params(p)?;
+                let gid = group_id(&p.group)?;
+                s.core
+                    .group_send(p.identity, &gid, p.channel.as_deref(), &p.text)
+                    .await
+                    .map_err(rpc)?;
+                json(())
+            }
+            "group.leave" => {
+                let p: GroupRef = params(p)?;
+                let gid = group_id(&p.group)?;
+                s.core.group_leave(p.identity, &gid).await.map_err(rpc)?;
+                json(())
+            }
+            "group.remove" => {
+                let p: GroupMembers = params(p)?;
+                let gid = group_id(&p.group)?;
+                let members = p
+                    .members
+                    .iter()
+                    .map(|m| social::parse_contact(m).map(|(pk, _)| pk))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(rpc)?;
+                s.core
+                    .group_remove(p.identity, &gid, &members)
+                    .await
+                    .map_err(rpc)?;
+                json(())
+            }
+            "channel.list" => {
+                let p: GroupRef = params(p)?;
+                let gid = group_id(&p.group)?;
+                let dir = s.core.group_channels(p.identity, &gid).map_err(rpc)?;
+                let channels = dir
+                    .channels
+                    .into_iter()
+                    .map(|c| {
+                        let joined = match &c.private_group {
+                            Some(g) => s.core.group_joined(p.identity, g).map_err(rpc)?,
+                            None => false,
+                        };
+                        Ok(ChannelInfo {
+                            id: c.id,
+                            name: c.name,
+                            private: c.private_group.is_some(),
+                            joined,
+                            group: c.private_group.as_deref().map(hex),
+                        })
+                    })
+                    .collect::<Result<_, RpcError>>()?;
+                json(Channels { channels })
+            }
+            "channel.add" => {
+                let p: ChannelAdd = params(p)?;
+                let gid = group_id(&p.group)?;
+                let id = s
+                    .core
+                    .channel_add(p.identity, &gid, &p.name)
+                    .await
+                    .map_err(rpc)?;
+                json(GroupCreated {
+                    group: p.group,
+                    channel: Some(id),
+                })
+            }
+            "channel.rename" => {
+                let p: ChannelRename = params(p)?;
+                let gid = group_id(&p.group)?;
+                s.core
+                    .channel_rename(p.identity, &gid, &p.channel, &p.name)
+                    .await
+                    .map_err(rpc)?;
+                json(())
+            }
+            "channel.remove" => {
+                let p: ChannelRef = params(p)?;
+                let gid = group_id(&p.group)?;
+                s.core
+                    .channel_remove(p.identity, &gid, &p.channel)
+                    .await
+                    .map_err(rpc)?;
+                json(())
+            }
             "feed.page" => {
                 let p: FeedPage = params(p)?;
                 if p.url.is_some() {
@@ -858,6 +1037,10 @@ impl Daemon {
                 .await
             }
             "dm.send" => self.dm_send(p).await,
+            "group.create" => self.group_create(p).await,
+            "group.invite" => self.group_invite(p).await,
+            "group.accept" => self.group_accept(p).await,
+            "channel.create_private" => self.channel_private(p).await,
             "feed.relay" => self.relay_view(p).await,
             "thread.get" => self.thread(p).await,
             "profile.fetch" => self.profile_fetch(p).await,
@@ -1129,6 +1312,7 @@ impl Daemon {
         s.round += 1;
         self.refresh_key_packages(s);
         self.settle_group_commits(s);
+        self.mine_welcomes(s);
         Ok(())
     }
 
@@ -1151,6 +1335,8 @@ impl Daemon {
                     match st.core.group_publish_check().await {
                         Err(ungov_core::Error::Locked) => return,
                         Err(e) => tracing::warn!(error = %e, "group commit not settled"),
+                        // Settled invites released their welcomes.
+                        Ok(n) if n > 0 => me.wake_welcomes(),
                         Ok(_) => {}
                     }
                     due = match st.core.group_process().await {
@@ -1197,17 +1383,15 @@ impl Daemon {
                 let mut wait = rng() % KEY_PACKAGE_SPREAD_MS;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-                    let mut st = me.state.lock().await;
-                    if st.round != round {
+                    if me.state.lock().await.round != round {
                         return;
                     }
-                    match st.core.key_package_refresh(id).await {
+                    match me.key_package(id, false, round).await {
                         Err(ungov_core::Error::Locked) => return,
                         // A deleted identity says so here until the next round.
                         Err(e) => tracing::debug!(error = %e, "key package not refreshed"),
                         Ok(_) => {}
                     }
-                    drop(st);
                     wait = KEY_PACKAGE_EVERY_MS + rng() % KEY_PACKAGE_SPREAD_MS;
                 }
             });
@@ -1215,6 +1399,194 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// Prepare the identity's key package under the lock, mine it without it, store and queue
+    /// it under it again (guide 11.3). Nothing if none is due, or if the vault was locked or
+    /// unlocked again (`round`) meanwhile: the next check publishes one.
+    async fn key_package(&self, identity: i64, replace: bool, round: u64) -> Result<(), Error> {
+        let pending = {
+            let mut st = self.state.lock().await;
+            if st.round != round {
+                return Ok(());
+            }
+            st.core.key_package_prepare(identity, replace).await?
+        };
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let mined = tokio::task::spawn_blocking(move || pending.mine())
+            .await
+            .map_err(|_| Error::Invalid("mining stopped"))??;
+        let st = self.state.lock().await;
+        if st.round != round {
+            return Ok(());
+        }
+        st.core.finish(mined).map(drop)
+    }
+
+    fn wake_welcomes(&self) {
+        self.welcomes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Released welcomes (`Core::welcome_next`) are mined here, one at a time and without the
+    /// state lock, then queued on Oneshot. Runs now, when woken (a group was created, an
+    /// invite's commit was accepted) and every minute in case a wake was missed.
+    fn mine_welcomes(self: &Arc<Self>, s: &State) {
+        let (me, round) = (self.clone(), s.round);
+        let mut woken = self.welcomes.subscribe();
+        tokio::spawn(async move {
+            loop {
+                woken.mark_unchanged();
+                let next = {
+                    let st = me.state.lock().await;
+                    if st.round != round {
+                        return;
+                    }
+                    st.core.welcome_next()
+                };
+                let failed = match next {
+                    Err(Error::Locked) => return,
+                    Err(e) => Some(e),
+                    Ok(None) => None,
+                    Ok(Some(pending)) => {
+                        match tokio::task::spawn_blocking(move || pending.mine()).await {
+                            Ok(Ok(mined)) => {
+                                let st = me.state.lock().await;
+                                if st.round != round {
+                                    return;
+                                }
+                                match st.core.welcome_finish(mined) {
+                                    Err(Error::Locked) => return,
+                                    Err(e) => Some(e),
+                                    // The next one, if any, at once.
+                                    Ok(()) => continue,
+                                }
+                            }
+                            Ok(Err(e)) => Some(e),
+                            Err(_) => Some(Error::Invalid("mining stopped")),
+                        }
+                    }
+                };
+                if let Some(e) = failed {
+                    tracing::warn!(error = %e, "welcome not sent");
+                }
+                tokio::select! {
+                    changed = woken.changed() => if changed.is_err() {
+                        return;
+                    },
+                    _ = tokio::time::sleep(WELCOME_RECHECK) => {}
+                }
+            }
+        });
+    }
+
+    /// Start the contacts' key package and inbox reads under the lock and wait for them
+    /// without it (`Core::group_fetch`).
+    async fn group_peers(
+        &self,
+        identity: i64,
+        members: &[String],
+    ) -> Result<Vec<PublicKey>, RpcError> {
+        let (peers, waits) = self
+            .state
+            .lock()
+            .await
+            .core
+            .group_fetch(identity, members)
+            .map_err(rpc)?;
+        for rx in waits {
+            let _ = rx.await;
+        }
+        Ok(peers)
+    }
+
+    async fn group_create(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: GroupCreate = params(p)?;
+        check_name(&p.name)?;
+        let peers = self.group_peers(p.identity, &p.members).await?;
+        let gid = self
+            .state
+            .lock()
+            .await
+            .core
+            .group_create_for(p.identity, &p.name, &peers)
+            .await
+            .map_err(rpc)?;
+        self.wake_welcomes();
+        json(GroupCreated {
+            group: hex(&gid),
+            channel: None,
+        })
+    }
+
+    async fn group_invite(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: GroupMembers = params(p)?;
+        let gid = group_id(&p.group)?;
+        // Before any relay read: a group that is not ours, or not ours to change.
+        self.state
+            .lock()
+            .await
+            .core
+            .group_summary(p.identity, &gid)
+            .map_err(rpc)?;
+        let peers = self.group_peers(p.identity, &p.members).await?;
+        self.state
+            .lock()
+            .await
+            .core
+            .group_invite_for(p.identity, &gid, &peers)
+            .await
+            .map_err(rpc)?;
+        json(())
+    }
+
+    async fn channel_private(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: ChannelPrivate = params(p)?;
+        let gid = group_id(&p.group)?;
+        check_name(&p.name)?;
+        self.state
+            .lock()
+            .await
+            .core
+            .group_summary(p.identity, &gid)
+            .map_err(rpc)?;
+        let peers = self.group_peers(p.identity, &p.members).await?;
+        let (channel, private) = self
+            .state
+            .lock()
+            .await
+            .core
+            .channel_create_private_for(p.identity, &gid, &p.name, &peers)
+            .await
+            .map_err(rpc)?;
+        self.wake_welcomes();
+        json(GroupCreated {
+            group: hex(&private),
+            channel: Some(channel),
+        })
+    }
+
+    /// Join under the lock; the consumed key package is replaced, mined without it.
+    async fn group_accept(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: InviteRef = params(p)?;
+        let wrap = event_id(&p.invite)?;
+        let (joined, consumed, round) = {
+            let mut st = self.state.lock().await;
+            let (joined, consumed) = st.core.group_join(p.identity, &wrap).await;
+            (joined, consumed, st.round)
+        };
+        if consumed && let Err(e) = self.key_package(p.identity, true, round).await {
+            tracing::warn!(error = %e, "key package not replaced");
+        }
+        json(GroupCreated {
+            group: hex(&joined.map_err(rpc)?),
+            channel: None,
+        })
+    }
+}
+
+/// When the welcome miner looks again without being woken.
+const WELCOME_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 const KEY_PACKAGE_SPREAD_MS: u64 = 3_600_000;
 /// After a store change, wait this long for more before checking staged group commits.
 const GROUP_CHECK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1242,6 +1614,46 @@ fn onion(url: &str) -> Result<OnionUrl, RpcError> {
 
 fn event_id(s: &str) -> Result<EventId, RpcError> {
     EventId::parse(s.trim()).map_err(|_| err(code::INVALID, "bad event id"))
+}
+
+/// Most hex characters of a group id (MLS group ids of up to 64 bytes).
+const MAX_GROUP_HEX: usize = 128;
+
+/// A group named by the lowercase hex of its MLS group id.
+fn group_id(s: &str) -> Result<Vec<u8>, RpcError> {
+    let bad = || err(code::INVALID, "bad group id");
+    if s.is_empty() || s.len() > MAX_GROUP_HEX || !s.len().is_multiple_of(2) {
+        return Err(bad());
+    }
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
+        .collect::<Option<_>>()
+        .ok_or_else(bad)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// A group or channel name: 1 to 64 bytes, no control characters, not blank.
+fn check_name(name: &str) -> Result<(), RpcError> {
+    if ungov_core::channels::name_ok(name) {
+        Ok(())
+    } else {
+        Err(err(code::INVALID, "a name is 1 to 64 bytes"))
+    }
 }
 
 fn npub(pk: &PublicKey) -> String {
