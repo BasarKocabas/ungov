@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nostr::event::{Event, EventId, Kind};
-use nostr::filter::Filter;
+use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::{Keys, PublicKey};
 use std::collections::{HashMap, HashSet};
 
@@ -99,8 +99,9 @@ pub struct Engine {
     /// Running tasks per (identity, relay, read, write, inbox), so [`Engine::sync`] touches
     /// only what changed.
     running: HashMap<(i64, i64, bool, bool, bool), Vec<AbortHandle>>,
-    /// Groups sessions per (identity, relay): one for each relay of the identity's groups.
-    groups: HashMap<(i64, i64), AbortHandle>,
+    /// Groups sessions per (identity, relay, `h` tags followed there): one for each relay of
+    /// the identity's groups, restarted when its groups there change.
+    groups: HashMap<(i64, i64, Vec<[u8; 32]>), AbortHandle>,
     ctx: Arc<Ctx>,
 }
 
@@ -198,11 +199,20 @@ impl Engine {
                 let key = (identity.id, relay.id, relay.read, relay.write, relay.inbox);
                 want.insert(key, (identity.pubkey, relay));
             }
+            let mut on: HashMap<i64, (RelayRow, Vec<[u8; 32]>)> = HashMap::new();
             for group in store.mls_groups(identity.id)? {
                 for url in &group.relays {
                     let relay = store.relay_row(url)?;
-                    want_groups.insert((identity.id, relay.id), (identity.pubkey, relay));
+                    let entry = on.entry(relay.id).or_insert_with(|| (relay, Vec::new()));
+                    entry.1.push(group.nostr_group_id);
                 }
+            }
+            for (relay_id, (relay, mut hs)) in on {
+                hs.sort_unstable();
+                want_groups.insert(
+                    (identity.id, relay_id, hs.clone()),
+                    (identity.pubkey, relay, hs),
+                );
             }
         }
         drop(store);
@@ -213,9 +223,9 @@ impl Engine {
             }
             keep
         });
-        for (key, (pubkey, relay)) in want_groups {
+        for (key, (pubkey, relay, hs)) in want_groups {
             if !self.groups.contains_key(&key) {
-                let task = send_task(self.ctx.clone(), Class::Groups, key.0, pubkey, relay);
+                let task = groups_task(self.ctx.clone(), key.0, pubkey, relay, hs);
                 self.groups.insert(key, self.tasks.spawn(task));
             }
         }
@@ -236,13 +246,10 @@ impl Engine {
             let (ctx, id) = (&self.ctx, key.0);
             let mut handles = Vec::new();
             if relay.write {
-                handles.push(self.tasks.spawn(send_task(
-                    ctx.clone(),
-                    Class::Identity,
-                    id,
-                    pubkey,
-                    relay.clone(),
-                )));
+                handles.push(
+                    self.tasks
+                        .spawn(send_task(ctx.clone(), id, pubkey, relay.clone())),
+                );
             }
             if relay.inbox {
                 handles.push(
@@ -296,81 +303,263 @@ impl Engine {
     }
 }
 
-/// Publish due Identity-class outbox rows to one relay on one long-lived connection.
-/// Send this identity's queued rows of `class` to `relay` in order, on one long-lived
-/// connection: Identity (its own events, guide 10.5 "Outbox") or Groups (kind 445 events,
-/// each signed by a one-time key, guide 11.3). Neither ever answers `AUTH` (section 7 rule 2).
-// shortcut: Groups sessions only publish; their `kinds:[445]`, `#h` subscription is task 3.
-async fn send_task(ctx: Arc<Ctx>, class: Class, identity: i64, pubkey: PublicKey, relay: RelayRow) {
+/// Send this identity's own events (Identity class, guide 10.5 "Outbox") to `relay` in order,
+/// on one long-lived connection that never answers `AUTH` (section 7 rule 2).
+async fn send_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: RelayRow) {
+    let class = Class::Identity;
     let key = ctx.iso.key(identity, class, &relay.url.to_string());
     let mut conn: Option<RelayConn> = None;
     let mut failures = 0;
     loop {
-        let row = lock(&ctx.store)
-            .outbox_pending(identity, class.as_str(), relay.id)
-            .ok()
-            .and_then(|rows| rows.into_iter().next());
-        let Some(row) = row.filter(|r| r.not_before <= now_ms()) else {
+        let Some(row) = due_row(&ctx, class, identity, relay.id) else {
             sleep(ctx.cfg.poll).await;
             continue;
         };
-        let Ok(event) = Event::from_json(&row.event_raw) else {
-            let _ = lock(&ctx.store).outbox_update(row.id, "failed", None, None, Some("bad event"));
-            continue;
-        };
-        // INV-7 / section 7: the Identity class only ever carries this identity's own events,
-        // and never a gift wrap (signed by a one-time key, so the first check already holds).
-        // The Groups class carries only group events, never one signed by the identity key.
-        let fits = match class {
-            Class::Groups => event.kind == KIND_GROUP_EVENT && event.pubkey != pubkey,
-            _ => event.pubkey == pubkey && event.kind != Kind::GiftWrap,
-        };
-        if !fits {
-            let _ = lock(&ctx.store).outbox_update(
-                row.id,
-                "failed",
-                None,
-                None,
-                Some("not an event of this class"),
-            );
-            continue;
-        }
         if conn.is_none() {
             conn = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key)
                 .await
                 .ok();
         }
         let sent = match conn.as_mut() {
-            Some(c) => c.publish(&row.event_raw, &event.id).await,
+            Some(c) => publish_row(&ctx, c, class, identity, pubkey, &relay, row).await,
             None => Err(ConnError::Closed),
         };
-        let now = now_ms();
         match sent {
-            Ok(Ok(())) => {
-                failures = 0;
-                let mut s = lock(&ctx.store);
-                let _ = s.outbox_update(row.id, "sent", None, None, None);
-                let _ = s.relay_health(relay.id, true, now / 1000);
-                drop(s);
-                // A new own note: subscribe to its replies on this relay, now that it holds the
-                // note. Other relays wait for their own copy (see `standing_filters`).
-                if event.kind == Kind::TextNote {
-                    ctx.wake(identity, Some(relay.id));
-                }
-            }
-            Ok(Err(reason)) => {
-                if let Some(bits) = refused(&ctx, &row, &event, &reason, now) {
-                    remine_row(&ctx, identity, &row, event, bits, &reason).await;
-                }
-            }
+            Ok(()) => failures = 0,
             Err(_) => {
                 conn = None;
-                let _ = lock(&ctx.store).relay_health(relay.id, false, now / 1000);
+                let _ = lock(&ctx.store).relay_health(relay.id, false, now_ms() / 1000);
                 sleep(backoff(failures)).await;
                 failures += 1;
             }
         }
     }
+}
+
+/// The identity's next queued row of `class` for `relay`, if it is due.
+fn due_row(ctx: &Ctx, class: Class, identity: i64, relay: i64) -> Option<OutboxRow> {
+    lock(&ctx.store)
+        .outbox_pending(identity, class.as_str(), relay)
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .filter(|r| r.not_before <= now_ms())
+}
+
+/// Publish one outbox row on `conn` and record the outcome. `Err` only when the connection
+/// broke (the row stays queued).
+async fn publish_row(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    class: Class,
+    identity: i64,
+    pubkey: PublicKey,
+    relay: &RelayRow,
+    row: OutboxRow,
+) -> Result<(), ConnError> {
+    let Ok(event) = Event::from_json(&row.event_raw) else {
+        let _ = lock(&ctx.store).outbox_update(row.id, "failed", None, None, Some("bad event"));
+        return Ok(());
+    };
+    // INV-7 / section 7: the Identity class only ever carries this identity's own events,
+    // and never a gift wrap (signed by a one-time key, so the first check already holds).
+    // The Groups class carries only group events, never one signed by the identity key.
+    let fits = match class {
+        Class::Groups => event.kind == KIND_GROUP_EVENT && event.pubkey != pubkey,
+        _ => event.pubkey == pubkey && event.kind != Kind::GiftWrap,
+    };
+    if !fits {
+        let _ = lock(&ctx.store).outbox_update(
+            row.id,
+            "failed",
+            None,
+            None,
+            Some("not an event of this class"),
+        );
+        return Ok(());
+    }
+    let sent = conn.publish(&row.event_raw, &event.id).await?;
+    let now = now_ms();
+    match sent {
+        Ok(()) => {
+            let mut s = lock(&ctx.store);
+            let _ = s.outbox_update(row.id, "sent", None, None, None);
+            let _ = s.relay_health(relay.id, true, now / 1000);
+            drop(s);
+            // A new own note: subscribe to its replies on this relay, now that it holds the
+            // note. Other relays wait for their own copy (see `standing_filters`).
+            if event.kind == Kind::TextNote {
+                ctx.wake(identity, Some(relay.id));
+            }
+        }
+        Err(reason) => {
+            if let Some(bits) = refused(ctx, &row, &event, &reason, now) {
+                remine_row(ctx, identity, &row, event, bits, &reason).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Seconds a Groups catch-up reaches back before the last one started (clock skew between
+/// group members; kind 445 carries the sender's own time).
+const GROUP_OVERLAP: u64 = 3_600;
+/// Largest kind 445 queued for MDK (Marmot asks group relays to take 2 MiB events).
+const MAX_GROUP_EVENT: usize = 2_200_000;
+
+/// One identity's Groups session on one relay (guide 11.3, section 7): publishes its queued
+/// kind 445 events and follows `kinds:[445] #h:[its groups on this relay]`, handing what
+/// arrives to MDK through `mls_inbox`. Never answers `AUTH`. Restarted by [`Engine::sync`]
+/// when the set of groups changes.
+async fn groups_task(
+    ctx: Arc<Ctx>,
+    identity: i64,
+    pubkey: PublicKey,
+    relay: RelayRow,
+    hs: Vec<[u8; 32]>,
+) {
+    let key = ctx.iso.key(identity, Class::Groups, &relay.url.to_string());
+    let mut failures = 0;
+    loop {
+        if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
+            let _ = groups_session(
+                &ctx,
+                &mut conn,
+                identity,
+                pubkey,
+                &relay,
+                &hs,
+                &mut failures,
+            )
+            .await;
+        }
+        let _ = lock(&ctx.store).relay_health(relay.id, false, now_ms() / 1000);
+        sleep(backoff(failures)).await;
+        failures += 1;
+    }
+}
+
+async fn groups_session(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    identity: i64,
+    pubkey: PublicKey,
+    relay: &RelayRow,
+    hs: &[[u8; 32]],
+    failures: &mut u32,
+) -> Result<(), ConnError> {
+    let h = SingleLetterTag::from_char('h').expect("a letter");
+    let filter = Filter::new()
+        .kind(KIND_GROUP_EVENT)
+        .custom_tags(h, hs.iter().map(|x| crate::vault::hex(x)));
+    let hash = filter_hash(&filter);
+    let take = |raw: &str| {
+        if let Some(event) = group_event(raw, pubkey, hs) {
+            let _ = lock(&ctx.store).mls_inbox_add(identity, &event);
+        }
+    };
+    loop {
+        // Publish only while no subscription is open: `RelayConn::publish` skips anything
+        // but its `OK`, and the catch-up below fetches what arrived meanwhile.
+        while let Some(row) = due_row(ctx, Class::Groups, identity, relay.id) {
+            publish_row(ctx, conn, Class::Groups, identity, pubkey, relay, row).await?;
+        }
+        let started = now_ms() / 1000;
+        let wanted = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
+        let backfill: Vec<_> = wanted.into_iter().filter(|w| hs.contains(w)).collect();
+        if !backfill.is_empty() {
+            let all = Filter::new()
+                .kind(KIND_GROUP_EVENT)
+                .custom_tags(h, backfill.iter().map(|x| crate::vault::hex(x)));
+            fetch_pages(conn, &all, &take).await?;
+            let mut s = lock(&ctx.store);
+            for w in &backfill {
+                let _ = s.mls_backfill_set(identity, w, false);
+            }
+        }
+        let last = lock(&ctx.store)
+            .sync_state(identity, relay.id, Class::Groups.as_str(), &hash)
+            .ok()
+            .flatten();
+        // A group new on this relay: its whole history (commits before we joined included).
+        let since = last.map(|t| t.saturating_sub(GROUP_OVERLAP));
+        let page = match since {
+            Some(t) => filter.clone().since(nostr::types::Timestamp::from_secs(t)),
+            None => filter.clone(),
+        };
+        fetch_pages(conn, &page, &take).await?;
+        let _ = lock(&ctx.store).set_sync_state(
+            identity,
+            relay.id,
+            Class::Groups.as_str(),
+            &hash,
+            started,
+        );
+        *failures = 0;
+        let _ = lock(&ctx.store).relay_health(relay.id, true, now_ms() / 1000);
+        let sub = conn.subscribe(&[filter.clone().limit(0)]).await?;
+        let resync = sleep(ctx.cfg.resync);
+        tokio::pin!(resync);
+        loop {
+            tokio::select! {
+                raw = conn.next_event() => take(&raw?),
+                _ = &mut resync => break,
+                _ = sleep(ctx.cfg.poll) => {
+                    let backfill = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
+                    if due_row(ctx, Class::Groups, identity, relay.id).is_some()
+                        || backfill.iter().any(|w| hs.contains(w))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        conn.unsubscribe(&sub).await?;
+    }
+}
+
+/// Every stored event matching `filter`, newest first in pages of [`FETCH_BATCH`], each
+/// handed to `take`.
+async fn fetch_pages(
+    conn: &mut RelayConn,
+    filter: &Filter,
+    take: &impl Fn(&str),
+) -> Result<(), ConnError> {
+    let mut until: Option<u64> = None;
+    loop {
+        let mut page = filter.clone().limit(FETCH_BATCH);
+        if let Some(u) = until {
+            page = page.until(nostr::types::Timestamp::from_secs(u));
+        }
+        let raws = conn.fetch(&[page]).await?;
+        raws.iter().for_each(|raw| take(raw));
+        let oldest = raws
+            .iter()
+            .filter_map(|raw| Event::from_json(raw).ok())
+            .map(|e| e.created_at.as_secs())
+            .min();
+        match oldest {
+            // `until` is inclusive: a page of one second only would repeat forever.
+            Some(t) if raws.len() >= FETCH_BATCH && Some(t) != until => until = Some(t),
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// A kind 445 for one of `hs`, as Marmot shapes it (one `h` tag), not signed by the identity
+/// key and not oversized. The signature is checked when MDK takes it (`group_process`).
+fn group_event(raw: &str, pubkey: PublicKey, hs: &[[u8; 32]]) -> Option<Event> {
+    if raw.len() > MAX_GROUP_EVENT {
+        return None;
+    }
+    let event = Event::from_json(raw).ok()?;
+    let mut h = event
+        .tags
+        .iter()
+        .filter(|t| t.as_slice().first().map(String::as_str) == Some("h"));
+    let one = h.next()?.content()?.to_owned();
+    let ours = hs.iter().any(|x| crate::vault::hex(x) == one);
+    (event.kind == KIND_GROUP_EVENT && event.pubkey != pubkey && ours && h.next().is_none())
+        .then_some(event)
 }
 
 /// Send due Oneshot rows (repair of others' events, DM wraps) of every identity: each on its
@@ -868,6 +1057,35 @@ fn filter_hash(filter: &Filter) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_sessions_take_only_well_formed_events_of_their_groups() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        let (me, other) = (Keys::generate(), Keys::generate());
+        let (ours, theirs) = ([1u8; 32], [2u8; 32]);
+        let ev = |keys: &Keys, kind: u16, hs: &[[u8; 32]], content: &str| {
+            let tags = hs
+                .iter()
+                .map(|h| Tag::parse(["h", &crate::vault::hex(h)]).unwrap());
+            EventBuilder::new(Kind::Custom(kind), content)
+                .tags(tags)
+                .finalize(keys)
+                .unwrap()
+                .as_json()
+        };
+        let take = |raw: &str| group_event(raw, me.public_key(), &[ours]).is_some();
+        assert!(take(&ev(&other, 445, &[ours], "x")));
+        assert!(!take(&ev(&other, 445, &[theirs], "x")), "another group");
+        assert!(!take(&ev(&other, 445, &[ours, ours], "x")), "two h tags");
+        assert!(!take(&ev(&other, 445, &[], "x")), "no h tag");
+        assert!(!take(&ev(&other, 1, &[ours], "x")), "not kind 445");
+        assert!(
+            !take(&ev(&me, 445, &[ours], "x")),
+            "signed by the identity key"
+        );
+        let big = "x".repeat(MAX_GROUP_EVENT);
+        assert!(!take(&ev(&other, 445, &[ours], &big)), "oversized");
+    }
 
     #[test]
     fn backoff_grows_to_five_minutes() {

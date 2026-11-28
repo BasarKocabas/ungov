@@ -99,6 +99,11 @@ async fn create_invite_and_join_through_the_relay() {
     }
     assert_eq!(settled, 1);
     assert_eq!(accept_one(&mut c, &carol).await, group);
+    // Bob's Groups session follows the group: Alice's commit reaches his queue for MDK.
+    wait_until("bob receives the commit", || {
+        !b.store().unwrap().mls_inbox_take(10).unwrap().is_empty()
+    })
+    .await;
 
     // The commit travelled on a Groups connection: never authenticated, only kind 445 from
     // keys that are none of ours.
