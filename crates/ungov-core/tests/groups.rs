@@ -170,3 +170,115 @@ async fn a_second_identity_of_the_vault_cannot_join_the_same_group() {
     assert!(b.store().unwrap().mls_groups(other.id).unwrap().is_empty());
     assert_eq!(b.store().unwrap().mls_groups(bob.id).unwrap().len(), 1);
 }
+
+/// What the daemon does after store changes: settle staged commits, hand received events to
+/// MDK. Runs on every member until `cond` holds.
+async fn settle(cores: &mut [&mut Core], what: &str, cond: impl Fn(&[&mut Core]) -> bool) {
+    for _ in 0..1200 {
+        for c in cores.iter_mut() {
+            c.group_publish_check().await.unwrap();
+            c.group_process().await.unwrap();
+        }
+        if cond(cores) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn texts(core: &Core, id: &Identity, group: &[u8]) -> Vec<String> {
+    core.group_messages(id.id, group, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect()
+}
+
+fn has(core: &Core, id: &Identity, group: &[u8], text: &str) -> bool {
+    texts(core, id, group).iter().any(|t| t == text)
+}
+
+/// Phase 6 acceptance: a group of three exchanges messages, a fourth member is added, one is
+/// removed, and the removed member reads nothing sent after.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_members_talk_a_fourth_joins_one_is_removed() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 4].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
+    let (mut d, dave) = member(&net, dirs[3].path(), "dave").await;
+
+    let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
+    let group = a.group_create(alice.id, "g", &invited).await.unwrap();
+    assert_eq!(accept_one(&mut b, &bob).await, group);
+    assert_eq!(accept_one(&mut c, &carol).await, group);
+
+    a.group_send(alice.id, &group, "hello from alice")
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "alice's message", |cs| {
+        has(cs[1], &bob, &group, "hello from alice")
+            && has(cs[2], &carol, &group, "hello from alice")
+    })
+    .await;
+    b.group_send(bob.id, &group, "hi, bob here").await.unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "bob's message", |cs| {
+        has(cs[0], &alice, &group, "hi, bob here") && has(cs[2], &carol, &group, "hi, bob here")
+    })
+    .await;
+
+    a.group_invite(alice.id, &group, &[d.share(dave.id).unwrap()])
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "dave's welcome sent", |cs| {
+        cs[0].store().unwrap().mls_pending_all().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(accept_one(&mut d, &dave).await, group);
+    a.group_send(alice.id, &group, "welcome dave")
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c, &mut d], "dave reads", |cs| {
+        has(cs[3], &dave, &group, "welcome dave") && has(cs[2], &carol, &group, "welcome dave")
+    })
+    .await;
+    assert!(
+        !has(&d, &dave, &group, "hello from alice"),
+        "no history before joining"
+    );
+
+    a.group_remove(alice.id, &group, &[carol.pubkey])
+        .await
+        .unwrap();
+    settle(
+        &mut [&mut a, &mut b, &mut c, &mut d],
+        "carol removed",
+        |cs| {
+            cs[2]
+                .store()
+                .unwrap()
+                .mls_groups(carol.id)
+                .unwrap()
+                .is_empty()
+                && cs[0].store().unwrap().mls_pending_all().unwrap().is_empty()
+        },
+    )
+    .await;
+    a.group_send(alice.id, &group, "after carol").await.unwrap();
+    settle(
+        &mut [&mut a, &mut b, &mut c, &mut d],
+        "the rest read",
+        |cs| has(cs[1], &bob, &group, "after carol") && has(cs[3], &dave, &group, "after carol"),
+    )
+    .await;
+    assert!(
+        !has(&c, &carol, &group, "after carol"),
+        "{:?}",
+        texts(&c, &carol, &group)
+    );
+}

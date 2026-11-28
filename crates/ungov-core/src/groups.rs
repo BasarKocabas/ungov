@@ -176,6 +176,8 @@ impl AccountIdentityProofSigner for ProofSigner {
 
 /// Most relays a group we create routes through: every member keeps a circuit to each.
 pub const MAX_GROUP_RELAYS: usize = 5;
+/// Marmot's default chat message kind (inner app event, `foundation/application-messages.md`).
+pub const KIND_CHAT: u16 = 9;
 
 /// The `marmot.transport.nostr.routing.v1` component of a new group, and the group as sync
 /// will see it: a fresh random `nostr_group_id` (never derived from anything, spec "Required

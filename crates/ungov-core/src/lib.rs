@@ -992,15 +992,7 @@ impl Core {
     ) -> Result<(), Error> {
         use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
         let peers = self.group_lookup(identity, contacts).await?;
-        let (keys, group) = {
-            let store = self.store()?;
-            let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
-            let group = store
-                .mls_groups(identity)?
-                .into_iter()
-                .find(|g| g.group_id == group_id);
-            (keys, group.ok_or(Error::Invalid("no such group"))?)
-        };
+        let (keys, group) = self.group_row(identity, group_id)?;
         let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
@@ -1038,6 +1030,143 @@ impl Core {
             Some((pending, &welcomes)),
             self.policy.preset,
         )
+    }
+
+    /// The identity's keys and one of its groups.
+    fn group_row(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<(nostr::key::Keys, store::GroupRow), Error> {
+        let store = self.store()?;
+        let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
+        let group = store
+            .mls_groups(identity)?
+            .into_iter()
+            .find(|g| g.group_id == group_id);
+        Ok((keys, group.ok_or(Error::Invalid("no such group"))?))
+    }
+
+    /// Run one group intent through MDK and queue what it yields (see
+    /// [`groups::publish_result`]).
+    async fn group_intent(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        intent: impl FnOnce(cgka_traits::types::GroupId) -> cgka_traits::engine::SendIntent,
+    ) -> Result<(cgka_traits::engine::SendResult, Option<Vec<u8>>, u64), Error> {
+        use cgka_traits::engine::CgkaEngine;
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let preset = self.policy.preset;
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let sent = engine
+            .send(intent(gid.clone()))
+            .await
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let epoch = engine.epoch(&gid).map_err(|e| Error::Mls(e.to_string()))?.0;
+        let mut store = sync::engine::lock(&session.store);
+        let id = groups::publish_result(&mut store, identity, &group, &sent, preset)?;
+        Ok((sent, id.map(|id| id.into_bytes()), epoch))
+    }
+
+    /// Send a chat message (inner kind 9, Marmot `foundation/application-messages.md`) to a
+    /// group, kept as our own copy. MDK holds it back while the group settles a change and
+    /// sends it at the epoch the group lands on.
+    pub async fn group_send(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        text: &str,
+    ) -> Result<(), Error> {
+        use cgka_traits::engine::{SendIntent, SendResult};
+        if text.is_empty() || text.len() > dm::MAX_TEXT {
+            return Err(Error::Invalid("a message is 1 to 16384 bytes"));
+        }
+        let me = self.store()?.identity_pubkey(identity)?;
+        let created_at = now_ms() / 1000;
+        let event = cgka_traits::app_event::MarmotAppEvent::new(
+            me.to_hex(),
+            created_at,
+            u64::from(groups::KIND_CHAT),
+            Vec::new(),
+            text,
+        );
+        let payload = event
+            .encode()
+            .map_err(|_| Error::Mls("the message does not encode".into()))?;
+        let (sent, id, epoch) = self
+            .group_intent(identity, group_id, |group_id| SendIntent::AppMessage {
+                group_id,
+                payload,
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await?;
+        // A held-back message has no transport id yet; its intent id names our copy.
+        let message_id = match (id, &sent) {
+            (Some(id), _) => id,
+            (None, SendResult::Queued { intent_id, .. }) => intent_id.as_slice().to_vec(),
+            _ => return Err(Error::Mls("unexpected send result".into())),
+        };
+        self.store()?.group_message_add(
+            identity,
+            &store::GroupMessage {
+                group_id: group_id.to_vec(),
+                message_id,
+                sender: me.to_bytes().to_vec(),
+                epoch,
+                kind: groups::KIND_CHAT,
+                tags: Vec::new(),
+                content: text.to_owned(),
+                created_at,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Remove members (MDK `RemoveMembers`, admins only), published before it applies.
+    pub async fn group_remove(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        members: &[PublicKey],
+    ) -> Result<(), Error> {
+        use cgka_traits::engine::SendIntent;
+        let members = members
+            .iter()
+            .map(|m| cgka_traits::types::MemberId::new(m.to_bytes().to_vec()))
+            .collect();
+        self.group_intent(identity, group_id, |group_id| SendIntent::RemoveMembers {
+            group_id,
+            members,
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Leave a group (Marmot `protocol-core/member-departure.md`): a SelfRemove proposal, after
+    /// stepping down first if we are an admin. Another member commits it; MDK then reports our
+    /// copy ended and `group_process` forgets the group.
+    pub async fn group_leave(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        use cgka_traits::engine::SendIntent;
+        self.group_intent(identity, group_id, |group_id| {
+            SendIntent::StepDownAndLeave { group_id }
+        })
+        .await
+        .map(drop)
+    }
+
+    /// A group's newest messages, oldest first (at most `limit`, up to 500).
+    pub fn group_messages(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        limit: usize,
+    ) -> Result<Vec<store::GroupMessage>, Error> {
+        self.store()?
+            .group_messages(identity, group_id, limit.min(500))
     }
 
     /// Finish staged group changes whose commit a relay has now accepted: MDK applies it and
@@ -1282,6 +1411,13 @@ impl Core {
         sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
         self.refresh_sync()?;
         self.key_package_publish(identity, true).await?;
+        // Post-join self-update (Marmot `protocol-core/joining.md`): replaces the leaf the
+        // inviter built from our key package. A SHOULD: the join stands if MDK refuses now.
+        let _ = self
+            .group_intent(identity, &group.group_id, |group_id| {
+                cgka_traits::engine::SendIntent::SelfUpdate { group_id }
+            })
+            .await;
         Ok(group.group_id)
     }
 
