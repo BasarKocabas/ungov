@@ -1153,8 +1153,25 @@ impl Core {
                 .take(groups::MAX_GROUP_RELAYS)
                 .collect(),
         };
-        if group.relays.is_empty() {
-            return Err(Error::Mls("the group has no onion relay".into()));
+        let refused = if group.relays.is_empty() {
+            Some(Error::Mls("the group has no onion relay".into()))
+        } else if sync::engine::lock(&session.store).mls_group_held_elsewhere(
+            identity,
+            &group.group_id,
+            &group.nostr_group_id,
+        )? {
+            // Two identities following one group would be linked by timing (INV-6).
+            Some(Error::LinksIdentities)
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            engine
+                .forget_group_local(&gid)
+                .map_err(|e| Error::Mls(e.to_string()))?;
+            // The welcome consumed this identity's key package either way.
+            self.key_package_publish(identity, true).await?;
+            return Err(e);
         }
         sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
         self.refresh_sync()?;

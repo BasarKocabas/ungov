@@ -96,6 +96,7 @@
 - Invites (task 2): Groups connection class (publish side); `group_invite` stages MDK's commit, publishes it to the group relays and sends the welcomes only after a relay accepted it; a commit every relay refused is rolled back. The daemon settles staged commits after store changes.
 - Relay: no proof of work required on kind 445 (Marmot forbids a nonce tag on it; owner decision), guide P-10 and 9.6 note the exception.
 - Task 2 review fixes: a deleted identity's MLS database is removed even when the delete errors after its commit, and unlock sweeps MLS files of identities that no longer exist; MDK results are no longer formatted into errors (their payloads are whole events); an accepted group keeps at most 5 onion relays and is refused with none.
+- Two identities of one vault in one group (owner, INV-6): accepting an invitation to a group another identity of the vault is in is refused (`LinksIdentities`); the joined copy is forgotten and the key package replaced.
 
 ### Phase 3 — Client daemon and social basics
 

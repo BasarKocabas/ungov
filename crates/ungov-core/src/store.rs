@@ -828,6 +828,21 @@ impl Store {
         )? > 0)
     }
 
+    /// Whether an identity other than `identity` is in this group (same MLS id or `h` tag).
+    pub fn mls_group_held_elsewhere(
+        &self,
+        identity: i64,
+        group: &[u8],
+        h: &[u8; 32],
+    ) -> Result<bool, Error> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM mls_group WHERE identity_id <> ?
+             AND (group_id = ? OR nostr_group_id = ?))",
+            params![identity, group, h.as_slice()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The identity's groups, oldest first.
     pub fn mls_groups(&self, identity: i64) -> Result<Vec<GroupRow>, Error> {
         let mut stmt = self.conn.prepare_cached(

@@ -119,3 +119,44 @@ async fn create_invite_and_join_through_the_relay() {
         );
     }
 }
+
+/// Owner, 2026-11-28 (INV-6): two identities of one vault never follow the same group, so
+/// the second accept is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_identity_of_the_vault_cannot_join_the_same_group() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let other = b.identity_create(Some("bob2")).unwrap();
+    b.relay_add(other.id, &net.relays[0].url, true, true, true)
+        .unwrap();
+    b.key_package_refresh(other.id).await.unwrap();
+    wait_until("bob2's key package on the relay", || {
+        let s = b.store().unwrap();
+        let relay = s.relays(other.id).unwrap()[0].id;
+        s.outbox_pending(other.id, "identity", relay)
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+
+    let members = [b.share(bob.id).unwrap(), b.share(other.id).unwrap()];
+    let group = a.group_create(alice.id, "g", &members).await.unwrap();
+    assert_eq!(accept_one(&mut b, &bob).await, group);
+    wait_until("bob2's invitation arrives", || {
+        !b.group_invites(other.id).unwrap().is_empty()
+    })
+    .await;
+    let invite = b.group_invites(other.id).unwrap().remove(0);
+    let refused = b.group_accept(other.id, &invite.wrap_id).await;
+    assert!(
+        matches!(refused, Err(ungov_core::Error::LinksIdentities)),
+        "{refused:?}"
+    );
+    assert!(b.store().unwrap().mls_groups(other.id).unwrap().is_empty());
+    assert_eq!(b.store().unwrap().mls_groups(bob.id).unwrap().len(), 1);
+}
