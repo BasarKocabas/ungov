@@ -63,17 +63,14 @@ pub struct Mls {
     dir: PathBuf,
     /// The vault's `mls.db` sub-key; each identity's database key is derived from it.
     root: SecretBox<[u8; 32]>,
-    /// PoW on welcome gift wraps (`Policy::wrap_pow_bits`).
-    pow_bits: u8,
     engines: HashMap<i64, MlsEngine>,
 }
 
 impl Mls {
-    pub fn new(dir: PathBuf, root: SecretBox<[u8; 32]>, pow_bits: u8) -> Self {
+    pub fn new(dir: PathBuf, root: SecretBox<[u8; 32]>) -> Self {
         Self {
             dir,
             root,
-            pow_bits,
             engines: HashMap::new(),
         }
     }
@@ -111,7 +108,7 @@ impl Mls {
                         .into_iter()
                         .chain([NOSTR_ROUTING_COMPONENT_ID]),
                 )
-                .peeler(Box::new(Peeler::new(keys.clone(), self.pow_bits)))
+                .peeler(Box::new(Peeler::new(keys.clone())))
                 .build()
                 .map_err(|e| Error::Mls(e.to_string()))?;
             self.engines.insert(identity, engine);
@@ -493,8 +490,8 @@ pub fn tag_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// Each welcome gift wrap (as JSON) with its recipient's inbox relays: what
-/// [`queue_welcomes`] sends, kept as is while an invite's commit waits for its relay's OK.
+/// Each welcome [`placeholder`] (as JSON) with its recipient's inbox relays: what
+/// [`queue_welcomes`] releases, kept as is while an invite's commit waits for its relay's OK.
 pub fn addressed(
     welcomes: &[TransportMessage],
     inboxes: &Inboxes,
@@ -511,43 +508,143 @@ pub fn addressed(
         .collect()
 }
 
-/// Queue each welcome for its recipient's inbox relays on Oneshot, each copy with its own
-/// delay, as DMs are (guide 11.2 step 6).
+/// Release welcomes for sending: each waits in `group_welcome` until it is mined outside the
+/// daemon's lock ([`WelcomePending`]), then goes to its recipient's inbox relays on Oneshot.
 pub fn queue_welcomes(
     store: &mut Store,
     identity: i64,
     welcomes: &[(String, Vec<String>)],
-    preset: Preset,
-    now_ms: u64,
-    rng: &mut dyn FnMut() -> u64,
 ) -> Result<(), Error> {
-    for (raw, urls) in welcomes {
-        let wrap = Event::from_json(raw).map_err(|_| Error::BadDatabase)?;
-        for url in urls {
-            let url: OnionUrl = url.parse().map_err(|_| Error::BadDatabase)?;
-            let relay = store.relay_row(&url)?;
-            let at = now_ms + uniform_ms(preset.private_delay(), rng);
-            store.outbox_add(identity, Class::Oneshot.as_str(), relay.id, &wrap, at)?;
+    for (placeholder, urls) in welcomes {
+        if !urls.is_empty() {
+            store.group_welcome_add(identity, placeholder, urls)?;
         }
     }
     Ok(())
 }
 
-/// MDK's Nostr peeler, except that welcome gift wraps go through [`crate::dm::wrap`]: MDK's
-/// wrap is signed by a one-time key it hides, so it cannot carry the PoW our relays require on
-/// kind 1059. The kind 444 rumor is the spec's ("Welcome delivery"), as MDK builds it.
-pub struct Peeler {
-    inner: NostrMlsPeeler,
-    keys: Keys,
+/// The unmined wrap [`Peeler`] gives MDK in place of a welcome gift wrap: kind 1059 with the
+/// recipient's `p` tag (MDK's transport DTO needs both), a NIP-70 `-` tag so no relay takes
+/// it, and the seal itself as content, signed by a throwaway key. It only ever waits in our
+/// encrypted store; [`WelcomePending::mine`] wraps the seal properly.
+fn placeholder(seal: &Event, to: &PublicKey) -> Result<Event, Error> {
+    EventBuilder::new(Kind::GiftWrap, seal.as_json())
+        .tags([Tag::public_key(*to), Tag::protected()])
+        .custom_created_at(seal.created_at)
+        .finalize(&Keys::generate())
+        .map_err(|_| Error::Sign)
+}
+
+/// The seal and recipient inside a placeholder; `None` if it is not one of ours.
+fn unplaceholder(raw: &str) -> Option<(Event, PublicKey)> {
+    let p = Event::from_json(raw).ok()?;
+    let to = p.tags.public_keys().next()?;
+    let protected = p.tags.iter().any(|t| t.as_slice() == ["-"]);
+    if p.kind != Kind::GiftWrap || !protected || p.verify().is_err() {
+        return None;
+    }
+    let seal = Event::from_json(&p.content).ok()?;
+    (seal.kind == Kind::Seal && seal.verify().is_ok()).then_some((seal, to))
+}
+
+/// A released welcome, read under the lock ([`crate::Core::welcome_next`]).
+pub struct WelcomePending {
+    pub(crate) row: i64,
+    pub(crate) identity: i64,
+    seal: Event,
+    to: PublicKey,
+    pub(crate) urls: Vec<String>,
     pow_bits: u8,
 }
 
+/// A welcome gift wrap with its PoW, ready for [`crate::Core::welcome_finish`].
+pub struct WelcomeMined {
+    pub(crate) row: i64,
+    pub(crate) identity: i64,
+    pub(crate) wrap: Event,
+    pub(crate) urls: Vec<String>,
+}
+
+impl WelcomePending {
+    /// The released welcome in row `row`; `None` if the row is not a placeholder of ours.
+    pub(crate) fn new(
+        row: i64,
+        identity: i64,
+        raw: &str,
+        urls: Vec<String>,
+        pow_bits: u8,
+    ) -> Option<Self> {
+        let (seal, to) = unplaceholder(raw)?;
+        Some(Self {
+            row,
+            identity,
+            seal,
+            to,
+            urls,
+            pow_bits,
+        })
+    }
+
+    /// Gift-wrap the seal with PoW (guide 11.2 steps 3-4). Blocking and slow; needs no lock.
+    pub fn mine(self) -> Result<WelcomeMined, Error> {
+        let now = crate::sync::engine::now_ms() / 1000;
+        let wrap = crate::dm::gift_wrap(
+            &self.seal,
+            &self.to,
+            self.pow_bits,
+            now,
+            &mut crate::sync::outbox::os_rng,
+        )?;
+        Ok(WelcomeMined {
+            row: self.row,
+            identity: self.identity,
+            wrap,
+            urls: self.urls,
+        })
+    }
+}
+
+/// Queue a mined welcome for its recipient's inbox relays on Oneshot, each copy with its own
+/// delay, as DMs are (guide 11.2 step 6). Nothing if the row is gone (identity deleted).
+pub fn finish_welcome(
+    store: &mut Store,
+    mined: &WelcomeMined,
+    preset: Preset,
+    now_ms: u64,
+    rng: &mut dyn FnMut() -> u64,
+) -> Result<(), Error> {
+    if !store.group_welcome_remove(mined.row)? {
+        return Ok(());
+    }
+    for url in &mined.urls {
+        let url: OnionUrl = url.parse().map_err(|_| Error::BadDatabase)?;
+        let relay = store.relay_row(&url)?;
+        let at = now_ms + uniform_ms(preset.private_delay(), rng);
+        store.outbox_add(
+            mined.identity,
+            Class::Oneshot.as_str(),
+            relay.id,
+            &mined.wrap,
+            at,
+        )?;
+    }
+    Ok(())
+}
+
+/// MDK's Nostr peeler, except for welcomes: MDK's gift wrap is signed by a one-time key it
+/// hides, so it cannot carry the PoW our relays require on kind 1059. We seal the spec's kind
+/// 444 rumor ("Welcome delivery", as MDK builds it) and hand MDK a [`placeholder`]; the gift
+/// wrap is mined later, outside the daemon's lock ([`WelcomePending::mine`]).
+pub struct Peeler {
+    inner: NostrMlsPeeler,
+    keys: Keys,
+}
+
 impl Peeler {
-    pub fn new(keys: Keys, pow_bits: u8) -> Self {
+    pub fn new(keys: Keys) -> Self {
         Self {
             inner: NostrMlsPeeler::default().with_welcome_signer(keys.clone()),
             keys,
-            pow_bits,
         }
     }
 }
@@ -578,7 +675,7 @@ impl TransportPeeler for Peeler {
     }
 
     // shortcut: recovery wraps carry no PoW, so our relays refuse them; MDK group recovery is
-    // not used yet. Route it through `dm::wrap` like welcomes if it ever is.
+    // not used yet. Route it through a placeholder like welcomes if it ever is.
     async fn wrap_group_recovery(
         &self,
         message: &GroupRecoveryMessage,
@@ -635,15 +732,8 @@ impl TransportPeeler for Peeler {
         .custom_created_at(Timestamp::from_secs(now))
         .finalize_unsigned(self.keys.public_key());
         rumor.ensure_id();
-        let wrap = crate::dm::wrap(
-            &self.keys,
-            &rumor,
-            &to,
-            self.pow_bits,
-            now,
-            &mut crate::sync::outbox::os_rng,
-        )
-        .map_err(wrap_failed)?;
+        let seal = crate::dm::seal(&self.keys, &rumor, &to).map_err(wrap_failed)?;
+        let wrap = placeholder(&seal, &to).map_err(wrap_failed)?;
         NostrTransportEvent::from_nostr_event(&wrap)
             .and_then(|ev| ev.to_transport_message())
             .map_err(wrap_failed)
@@ -743,7 +833,7 @@ mod tests {
     const POW: u8 = 8;
 
     fn mls(dir: &Path) -> Mls {
-        Mls::new(dir.to_path_buf(), SecretBox::new(Box::new([3; 32])), POW)
+        Mls::new(dir.to_path_buf(), SecretBox::new(Box::new([3; 32])))
     }
 
     #[test]
@@ -814,13 +904,27 @@ mod tests {
             panic!("expected a founding group, got {created:?}");
         };
         let welcome = welcomes.remove(0);
-        let wrap = Event::from_json(&welcome.payload).unwrap();
+        // MDK holds the placeholder: no relay takes it (NIP-70) and it is never sent as is.
+        let placeholder = Event::from_json(&welcome.payload).unwrap();
+        assert_eq!(placeholder.kind, Kind::GiftWrap);
+        assert!(placeholder.tags.iter().any(|t| t.as_slice() == ["-"]));
+        assert!(unplaceholder(&placeholder.as_json()).is_some());
+        let pending = WelcomePending::new(7, 1, &placeholder.as_json(), vec![], POW).unwrap();
+        let wrap = pending.mine().unwrap().wrap;
         assert_eq!(wrap.kind, Kind::GiftWrap);
         assert!(ungov_proto::pow::meets(&wrap, POW));
+        assert!(!wrap.tags.iter().any(|t| t.as_slice() == ["-"]));
+        assert_ne!(wrap.pubkey, placeholder.pubkey);
         assert_eq!(
             wrap.tags.public_keys().collect::<Vec<_>>(),
             [kb.public_key()]
         );
+        // A mined wrap, or anything else, is not taken for a placeholder.
+        assert!(unplaceholder(&wrap.as_json()).is_none());
+        let welcome = NostrTransportEvent::from_nostr_event(&wrap)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
         let joined = b
             .engine(2, &kb)
             .unwrap()

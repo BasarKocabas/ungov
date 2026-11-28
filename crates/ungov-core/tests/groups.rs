@@ -48,8 +48,16 @@ async fn member(net: &Net, dir: &std::path::Path, label: &str) -> (Core, Identit
     (core, id)
 }
 
-async fn accept_one(core: &mut Core, id: &Identity) -> Vec<u8> {
+/// Mine and queue the welcomes `core` released, as the daemon's welcome miner does.
+fn mine_welcomes(core: &Core) {
+    while let Some(pending) = core.welcome_next().unwrap() {
+        core.welcome_finish(pending.mine().unwrap()).unwrap();
+    }
+}
+
+async fn accept_one(inviter: &Core, core: &mut Core, id: &Identity) -> Vec<u8> {
     wait_until("the invitation arrives", || {
+        mine_welcomes(inviter);
         !core.group_invites(id.id).unwrap().is_empty()
     })
     .await;
@@ -72,7 +80,7 @@ async fn create_invite_and_join_through_the_relay() {
         .group_create(alice.id, "g", &[b.share(bob.id).unwrap()])
         .await
         .unwrap();
-    assert_eq!(accept_one(&mut b, &bob).await, group);
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
 
     a.group_invite(alice.id, &group, &[c.share(carol.id).unwrap()])
         .await
@@ -100,7 +108,7 @@ async fn create_invite_and_join_through_the_relay() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(settled, 1);
-    assert_eq!(accept_one(&mut c, &carol).await, group);
+    assert_eq!(accept_one(&a, &mut c, &carol).await, group);
     // Bob's Groups session follows the group: Alice's commit reaches his queue for MDK.
     wait_until("bob receives the commit", || {
         !b.store()
@@ -166,7 +174,7 @@ async fn a_second_identity_of_the_vault_cannot_join_the_same_group() {
 
     let members = [b.share(bob.id).unwrap(), b.share(other.id).unwrap()];
     let group = a.group_create(alice.id, "g", &members).await.unwrap();
-    assert_eq!(accept_one(&mut b, &bob).await, group);
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
     wait_until("bob2's invitation arrives", || {
         !b.group_invites(other.id).unwrap().is_empty()
     })
@@ -226,8 +234,8 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
 
     let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
     let group = a.group_create(alice.id, "g", &invited).await.unwrap();
-    assert_eq!(accept_one(&mut b, &bob).await, group);
-    assert_eq!(accept_one(&mut c, &carol).await, group);
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    assert_eq!(accept_one(&a, &mut c, &carol).await, group);
 
     a.group_send(alice.id, &group, None, "hello from alice")
         .await
@@ -252,7 +260,7 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
         cs[0].store().unwrap().mls_pending_all().unwrap().is_empty()
     })
     .await;
-    assert_eq!(accept_one(&mut d, &dave).await, group);
+    assert_eq!(accept_one(&a, &mut d, &dave).await, group);
     a.group_send(alice.id, &group, None, "welcome dave")
         .await
         .unwrap();
@@ -332,8 +340,8 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
     let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
     let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
     let group = a.group_create(alice.id, "g", &invited).await.unwrap();
-    assert_eq!(accept_one(&mut b, &bob).await, group);
-    assert_eq!(accept_one(&mut c, &carol).await, group);
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    assert_eq!(accept_one(&a, &mut c, &carol).await, group);
     a.group_send(alice.id, &group, None, "ready").await.unwrap();
     settle(&mut [&mut a, &mut b, &mut c], "everyone ready", |cs| {
         has(cs[1], &bob, &group, "ready")
@@ -465,8 +473,8 @@ async fn channels_propagate_and_filter_messages() {
     let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
     let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
     let group = a.group_create(alice.id, "w", &invited).await.unwrap();
-    assert_eq!(accept_one(&mut b, &bob).await, group);
-    assert_eq!(accept_one(&mut c, &carol).await, group);
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    assert_eq!(accept_one(&a, &mut c, &carol).await, group);
 
     // Alice, the group's admin, adds two channels.
     let design = a.channel_add(alice.id, &group, "design").await.unwrap();
@@ -599,7 +607,7 @@ async fn channels_propagate_and_filter_messages() {
         .channel_create_private(alice.id, &group, "board", &[b.share(bob.id).unwrap()])
         .await
         .unwrap();
-    assert_eq!(accept_one(&mut b, &bob).await, private);
+    assert_eq!(accept_one(&a, &mut b, &bob).await, private);
     settle_mut(
         &mut [&mut a, &mut b, &mut c],
         "the private channel's entry",

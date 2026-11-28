@@ -203,11 +203,7 @@ impl Core {
             },
         ))?;
         let ids: Vec<i64> = store.identity_list()?.iter().map(|i| i.id).collect();
-        let mut mls = groups::Mls::new(
-            self.dir.join("mls"),
-            key.subkey(vault::MLS_DB_LABEL),
-            self.policy.wrap_pow_bits,
-        );
+        let mut mls = groups::Mls::new(self.dir.join("mls"), key.subkey(vault::MLS_DB_LABEL));
         mls.sweep(&ids)?;
         self.session = Some(Session {
             store: Arc::new(Mutex::new(store)),
@@ -832,17 +828,31 @@ impl Core {
     /// Publish a key package (kind 30443) to the identity's write relays unless the one it
     /// published is still usable (guide 11.3): run after unlock, after joining a group, and
     /// when the identity gains a write relay. Yields the new event's ID.
+    /// Mines in place: the daemon uses [`Core::key_package_prepare`] and mines without its lock.
     pub async fn key_package_refresh(&mut self, identity: i64) -> Result<Option<EventId>, Error> {
         self.key_package_publish(identity, false).await
     }
 
-    /// [`Core::key_package_refresh`]; `replace`: publish a new one even if the stored one is
-    /// still usable (after a join consumed it: MDK keeps last-resort packages).
+    /// [`Core::key_package_prepare`], mined and stored in place.
     async fn key_package_publish(
         &mut self,
         identity: i64,
         replace: bool,
     ) -> Result<Option<EventId>, Error> {
+        match self.key_package_prepare(identity, replace).await? {
+            Some(pending) => self.publish(pending).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The key package [`Core::key_package_refresh`] would publish, ready to mine (then
+    /// [`Core::finish`]); `None` if none is due. `replace`: a new one even if the stored one is
+    /// still usable (after a join consumed it: MDK keeps last-resort packages).
+    pub async fn key_package_prepare(
+        &mut self,
+        identity: i64,
+        replace: bool,
+    ) -> Result<Option<sync::outbox::Pending>, Error> {
         let (keys, published, has_write) = {
             let store = self.store()?;
             let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
@@ -866,16 +876,21 @@ impl Core {
             .await
             .map_err(|e| Error::Mls(e.to_string()))?;
         let draft = groups::key_package_draft(&kp, &groups::slot_of(published.as_ref())?)?;
-        self.publish(self.prepare(identity, draft)?).map(Some)
+        self.prepare(identity, draft).map(Some)
     }
 
-    /// Groups, step 1 (guide 11.3 "Create and invite"): fetch each contact's key packages and
-    /// inbox list (kinds 30443, 10050) on Oneshot connections, as [`Core::dm_lookup`] does.
-    async fn group_lookup(
+    /// Groups, step 1 (guide 11.3 "Create and invite"): start fetching each contact's key
+    /// packages and inbox list (kinds 30443, 10050) on Oneshot connections, as
+    /// [`Core::dm_lookup`] does. Yields the contacts' keys (sorted, once each) and the reads to
+    /// wait for, without holding any lock, before the `_for` step.
+    pub fn group_fetch(
         &mut self,
         identity: i64,
         contacts: &[String],
-    ) -> Result<Vec<PublicKey>, Error> {
+    ) -> Result<(Vec<PublicKey>, Fetches), Error> {
+        if contacts.len() > MAX_GROUP_CONTACTS {
+            return Err(Error::Invalid("at most 20 members at a time"));
+        }
         let mut peers = Vec::new();
         let mut waits = Vec::new();
         for contact in contacts {
@@ -899,11 +914,22 @@ impl Core {
             waits.extend(self.fetch_start(relays, filters)?);
             peers.push(peer);
         }
+        peers.sort();
+        peers.dedup();
+        Ok((peers, waits))
+    }
+
+    /// [`Core::group_fetch`] and the wait for its reads. Holds `&mut self` across relay reads:
+    /// never call it under a lock others wait on (the daemon uses the parts).
+    pub async fn group_lookup(
+        &mut self,
+        identity: i64,
+        contacts: &[String],
+    ) -> Result<Vec<PublicKey>, Error> {
+        let (peers, waits) = self.group_fetch(identity, contacts)?;
         for rx in waits {
             let _ = rx.await;
         }
-        peers.sort();
-        peers.dedup();
         Ok(peers)
     }
 
@@ -917,8 +943,25 @@ impl Core {
         name: &str,
         contacts: &[String],
     ) -> Result<Vec<u8>, Error> {
-        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
         let peers = self.group_lookup(identity, contacts).await?;
+        self.group_create_for(identity, name, &peers).await
+    }
+
+    /// [`Core::group_create`] for contacts already looked up ([`Core::group_fetch`]): local
+    /// MLS work only.
+    pub async fn group_create_for(
+        &mut self,
+        identity: i64,
+        name: &str,
+        peers: &[PublicKey],
+    ) -> Result<Vec<u8>, Error> {
+        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
+        if !channels::name_ok(name) {
+            return Err(Error::Invalid("a group name is 1 to 64 bytes"));
+        }
+        if peers.len() > MAX_GROUP_CONTACTS {
+            return Err(Error::Invalid("at most 20 members at a time"));
+        }
         let (keys, relays) = {
             let store = self.store()?;
             let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
@@ -953,7 +996,7 @@ impl Core {
         let now = now_ms() / 1000;
         let (kps, inboxes) = groups::members(
             &sync::engine::lock(&session.store),
-            &peers,
+            peers,
             &requirements,
             now,
         )?;
@@ -976,9 +1019,6 @@ impl Core {
                 &mut store,
                 identity,
                 &groups::addressed(&welcomes, &inboxes)?,
-                self.policy.preset,
-                now_ms(),
-                &mut sync::outbox::os_rng,
             )?;
         }
         self.refresh_sync()?;
@@ -995,8 +1035,21 @@ impl Core {
         group_id: &[u8],
         contacts: &[String],
     ) -> Result<(), Error> {
-        use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
         let peers = self.group_lookup(identity, contacts).await?;
+        self.group_invite_for(identity, group_id, &peers).await
+    }
+
+    /// [`Core::group_invite`] for contacts already looked up ([`Core::group_fetch`]).
+    pub async fn group_invite_for(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        peers: &[PublicKey],
+    ) -> Result<(), Error> {
+        use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
+        if peers.is_empty() || peers.len() > MAX_GROUP_CONTACTS {
+            return Err(Error::Invalid("invite 1 to 20 members at a time"));
+        }
         let (keys, group) = self.group_row(identity, group_id)?;
         let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
         let session = self.session.as_mut().ok_or(Error::Locked)?;
@@ -1007,7 +1060,7 @@ impl Core {
         // `members` checks each has an inbox; `publish` addresses the welcomes to them.
         let (kps, _) = groups::members(
             &sync::engine::lock(&session.store),
-            &peers,
+            peers,
             &requirements,
             now_ms() / 1000,
         )?;
@@ -1370,6 +1423,19 @@ impl Core {
         name: &str,
         contacts: &[String],
     ) -> Result<(String, Vec<u8>), Error> {
+        let peers = self.group_lookup(identity, contacts).await?;
+        self.channel_create_private_for(identity, workspace, name, &peers)
+            .await
+    }
+
+    /// [`Core::channel_create_private`] for contacts already looked up ([`Core::group_fetch`]).
+    pub async fn channel_create_private_for(
+        &mut self,
+        identity: i64,
+        workspace: &[u8],
+        name: &str,
+        peers: &[PublicKey],
+    ) -> Result<(String, Vec<u8>), Error> {
         use cgka_traits::engine::CgkaEngine;
         if !channels::name_ok(name) {
             return Err(Error::Invalid("a channel name is 1 to 64 bytes"));
@@ -1392,15 +1458,14 @@ impl Core {
             .engine(identity, &keys)?
             .members(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
-        for contact in contacts {
-            let (peer, _) = social::parse_contact(contact)?;
+        for peer in peers {
             if !members.iter().any(|m| m.id.as_slice() == peer.to_bytes()) {
                 return Err(Error::Invalid(
                     "a private channel's members must be in the workspace",
                 ));
             }
         }
-        let private = self.group_create(identity, name, contacts).await?;
+        let private = self.group_create_for(identity, name, peers).await?;
         let id = self
             .channel_insert(identity, workspace, name, Some(private.clone()))
             .await?;
@@ -1519,14 +1584,7 @@ impl Core {
             store.mls_pending_remove(row.identity, row.pending_ref)?;
             outcome.map_err(|e| Error::Mls(e.to_string()))?;
             if sent > 0 {
-                groups::queue_welcomes(
-                    &mut store,
-                    row.identity,
-                    &row.welcomes,
-                    self.policy.preset,
-                    now_ms(),
-                    &mut sync::outbox::os_rng,
-                )?;
+                groups::queue_welcomes(&mut store, row.identity, &row.welcomes)?;
             }
             settled += 1;
         }
@@ -1723,6 +1781,40 @@ impl Core {
         failed.map_or(Ok(()), Err)
     }
 
+    /// The oldest welcome released for sending, to be mined outside any lock
+    /// ([`groups::WelcomePending::mine`]), then handed to [`Core::welcome_finish`]. A row that
+    /// holds no placeholder of ours is dropped.
+    pub fn welcome_next(&self) -> Result<Option<groups::WelcomePending>, Error> {
+        let mut store = self.store()?;
+        while let Some(w) = store.group_welcome_next()? {
+            let (row, identity) = (w.id, w.identity);
+            match groups::WelcomePending::new(
+                row,
+                identity,
+                &w.placeholder,
+                w.urls,
+                self.policy.wrap_pow_bits,
+            ) {
+                Some(p) => return Ok(Some(p)),
+                None => {
+                    store.group_welcome_remove(row)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Queue a mined welcome on Oneshot (see [`groups::finish_welcome`]).
+    pub fn welcome_finish(&self, mined: groups::WelcomeMined) -> Result<(), Error> {
+        groups::finish_welcome(
+            &mut *self.store()?,
+            &mined,
+            self.policy.preset,
+            now_ms(),
+            &mut sync::outbox::os_rng,
+        )
+    }
+
     /// Invitations waiting for an answer (owner, 2026-11-28: never joined on arrival).
     pub fn group_invites(&self, identity: i64) -> Result<Vec<store::Invite>, Error> {
         self.store()?.mls_invites(identity)
@@ -1731,11 +1823,40 @@ impl Core {
     /// Join through an invitation (Marmot `protocol-core/joining.md`): MDK validates and
     /// applies the welcome, the group's relays come from its routing component (onion URLs
     /// only, P-7), and the consumed key package is replaced. A welcome MDK refuses is dropped.
-    /// Yields MDK's group id.
+    /// Yields MDK's group id. Mines the replacement in place: the daemon uses
+    /// [`Core::group_join`].
     pub async fn group_accept(
         &mut self,
         identity: i64,
         wrap_id: &EventId,
+    ) -> Result<Vec<u8>, Error> {
+        let (joined, consumed) = self.group_join(identity, wrap_id).await;
+        if consumed {
+            self.key_package_publish(identity, true).await?;
+        }
+        joined
+    }
+
+    /// [`Core::group_accept`] without the replacement key package: also yields whether the
+    /// welcome consumed the identity's key package, which must then be replaced
+    /// ([`Core::key_package_prepare`] with `replace`), whether or not the join stood.
+    pub async fn group_join(
+        &mut self,
+        identity: i64,
+        wrap_id: &EventId,
+    ) -> (Result<Vec<u8>, Error>, bool) {
+        let mut consumed = false;
+        let joined = self
+            .group_join_inner(identity, wrap_id, &mut consumed)
+            .await;
+        (joined, consumed)
+    }
+
+    async fn group_join_inner(
+        &mut self,
+        identity: i64,
+        wrap_id: &EventId,
+        consumed: &mut bool,
     ) -> Result<Vec<u8>, Error> {
         use cgka_traits::engine::CgkaEngine;
         let (keys, raw) = {
@@ -1755,6 +1876,8 @@ impl Core {
         let joined = engine.join_welcome(msg).await;
         sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
         let gid = joined.map_err(|e| Error::Mls(e.to_string()))?;
+        // The welcome consumed this identity's key package, whatever happens next.
+        *consumed = true;
         let group = groups::routing(engine, &gid)?;
         let refused = if group.relays.is_empty() {
             Some(Error::Mls("the group has no onion relay".into()))
@@ -1772,13 +1895,10 @@ impl Core {
             engine
                 .forget_group_local(&gid)
                 .map_err(|e| Error::Mls(e.to_string()))?;
-            // The welcome consumed this identity's key package either way.
-            self.key_package_publish(identity, true).await?;
             return Err(e);
         }
         sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
         self.refresh_sync()?;
-        self.key_package_publish(identity, true).await?;
         // Post-join self-update (Marmot `protocol-core/joining.md`): replaces the leaf the
         // inviter built from our key package. A SHOULD: the join stands if MDK refuses now.
         let _ = self
@@ -1923,6 +2043,11 @@ async fn converge(
     Ok(())
 }
 
+/// Relay reads to wait for (each yields how many events came back).
+pub type Fetches = Vec<oneshot::Receiver<usize>>;
+
+/// Most contacts one create or invite call takes.
+const MAX_GROUP_CONTACTS: usize = 20;
 /// Most seconds ahead of our clock we date an event (relays refuse 15 minutes ahead).
 const MAX_AHEAD_SECS: u64 = 600;
 /// Received data dated further ahead than this is not yet trusted to win (what our relay
@@ -2066,6 +2191,17 @@ mod tests {
         }
 
         let group = a.group_create(alice.id, "g", &[contact]).await.unwrap();
+        // The welcome is released, but nothing goes out before it is mined.
+        assert!(
+            a.store()
+                .unwrap()
+                .outbox_due_oneshot(i64::MAX as u64, 10)
+                .unwrap()
+                .is_empty()
+        );
+        let pending = a.welcome_next().unwrap().unwrap();
+        a.welcome_finish(pending.mine().unwrap()).unwrap();
+        assert!(a.welcome_next().unwrap().is_none());
         let (wrap, h) = {
             let s = a.store().unwrap();
             let rows = s.mls_groups(alice.id).unwrap();
@@ -2080,6 +2216,11 @@ mod tests {
             let wrap = nostr::event::Event::from_json(&due[0].0.event_raw).unwrap();
             assert_eq!(wrap.kind, Kind::GiftWrap);
             assert_eq!(wrap.tags.public_keys().collect::<Vec<_>>(), [bob.pubkey]);
+            assert!(ungov_proto::pow::meets(&wrap, a.policy.wrap_pow_bits));
+            assert!(
+                !wrap.tags.iter().any(|t| t.as_slice() == ["-"]),
+                "the mined wrap, not the placeholder"
+            );
             (wrap, rows[0].nostr_group_id)
         };
 
@@ -2160,6 +2301,10 @@ mod tests {
         let to_carol = [b.share(carol.id).unwrap()];
         a.group_invite(alice.id, &group, &to_carol).await.unwrap();
         assert_eq!(a.group_publish_check().await.unwrap(), 0, "still queued");
+        assert!(
+            a.welcome_next().unwrap().is_none(),
+            "the welcome waits for its commit"
+        );
         let oneshot_rows = |a: &Core| {
             a.store()
                 .unwrap()
@@ -2182,9 +2327,22 @@ mod tests {
         assert_eq!(a.group_publish_check().await.unwrap(), 1);
         assert!(a.store().unwrap().mls_pending_all().unwrap().is_empty());
         assert_eq!(oneshot_rows(a), before, "no welcome for a refused commit");
-        // The group takes a new change after the rollback.
+        assert!(a.welcome_next().unwrap().is_none(), "nor one to mine");
+        // The group takes a new change after the rollback; once a relay accepts its commit,
+        // the welcome is released and mined.
         a.group_invite(alice.id, &group, &to_carol).await.unwrap();
         assert_eq!(a.store().unwrap().mls_pending_all().unwrap().len(), 1);
+        {
+            let mut s = a.store().unwrap();
+            let relay = s.relay_row(&url(1)).unwrap().id;
+            let rows = s.outbox_pending(alice.id, "groups", relay).unwrap();
+            s.outbox_update(rows[0].id, "sent", None, None, None)
+                .unwrap();
+        }
+        assert_eq!(a.group_publish_check().await.unwrap(), 1);
+        let pending = a.welcome_next().unwrap().expect("released");
+        a.welcome_finish(pending.mine().unwrap()).unwrap();
+        assert_eq!(oneshot_rows(a), before + 1);
     }
 
     #[tokio::test]

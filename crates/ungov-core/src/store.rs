@@ -126,12 +126,20 @@ CREATE TABLE IF NOT EXISTS mls_group (
   created_at INTEGER NOT NULL, PRIMARY KEY (identity_id, group_id)
 );
 -- Invites whose commit waits for a relay's OK before MDK applies it (publish-before-apply,
--- Marmot `protocol-core/publish-lifecycle.md`). `welcomes`: JSON [[wrap, [inbox url…]]…], queued
--- on Oneshot once the commit is accepted.
+-- Marmot `protocol-core/publish-lifecycle.md`). `welcomes`: JSON [[placeholder, [inbox url…]]…],
+-- handed to `group_welcome` once the commit is accepted.
 CREATE TABLE IF NOT EXISTS mls_pending (
   identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
   pending_ref INTEGER NOT NULL, group_id BLOB NOT NULL, commit_id BLOB NOT NULL,
   welcomes TEXT NOT NULL, PRIMARY KEY (identity_id, pending_ref)
+);
+-- Welcomes released for sending, waiting to be mined outside the daemon's lock
+-- (`Core::welcome_next`): `placeholder` is the unmined wrap MDK was given (`groups::Peeler`),
+-- `urls` JSON [inbox url…]. Never published as it is.
+CREATE TABLE IF NOT EXISTS group_welcome (
+  id INTEGER PRIMARY KEY,
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  placeholder TEXT NOT NULL, urls TEXT NOT NULL
 );
 -- Kind 445 events from Groups connections, waiting for MDK (`Core::group_process`). MDK
 -- sequences and deduplicates them; this queue only hands them over from the sync tasks.
@@ -204,6 +212,16 @@ pub struct PendingCommit {
     pub group_id: Vec<u8>,
     pub commit_id: EventId,
     pub welcomes: Vec<(String, Vec<String>)>,
+}
+
+/// A welcome released for sending (`group_welcome`), not yet mined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedWelcome {
+    pub id: i64,
+    pub identity: i64,
+    /// The unmined wrap MDK was given (`groups::Peeler`).
+    pub placeholder: String,
+    pub urls: Vec<String>,
 }
 
 /// A pending invitation: the gift wrap's ID and who sealed it.
@@ -817,6 +835,58 @@ impl Store {
             params![identity, pending_ref as i64],
         )?;
         Ok(())
+    }
+
+    /// Release a welcome for mining ([`crate::Core::welcome_next`]).
+    pub fn group_welcome_add(
+        &mut self,
+        identity: i64,
+        placeholder: &str,
+        urls: &[String],
+    ) -> Result<(), Error> {
+        let urls = serde_json::to_string(urls).map_err(|_| Error::BadDatabase)?;
+        self.conn.execute(
+            "INSERT INTO group_welcome (identity_id, placeholder, urls) VALUES (?, ?, ?)",
+            params![identity, placeholder, urls],
+        )?;
+        Ok(())
+    }
+
+    /// The oldest released welcome.
+    pub fn group_welcome_next(&self) -> Result<Option<ReleasedWelcome>, Error> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, identity_id, placeholder, urls FROM group_welcome ORDER BY id LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(id, identity, placeholder, urls)| {
+            let urls = serde_json::from_str(&urls).map_err(|_| Error::BadDatabase)?;
+            Ok(ReleasedWelcome {
+                id,
+                identity,
+                placeholder,
+                urls,
+            })
+        })
+        .transpose()
+    }
+
+    /// Forget a released welcome; whether it was still there.
+    pub fn group_welcome_remove(&mut self, id: i64) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM group_welcome WHERE id = ?", [id])?
+            > 0)
     }
 
     /// Of one event's outbox rows of `class`: how many a relay accepted, how many are still

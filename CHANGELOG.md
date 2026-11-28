@@ -108,6 +108,7 @@
 - Channels, core: `group_send` and `group_messages` take a channel; `group_channels` (the newest valid directory from a current admin), `group_channels_set`, `channel_add`, `channel_rename`, `channel_remove` (admins only) and `channel_create_private` (a new group of workspace members, listed by name and MLS group id); received directories are kept only when valid.
 - Channels acceptance test: directory changes reach every member, messages are listed per channel, a non-admin's directory never wins, a private channel is its own group shown locked to the rest of the workspace.
 - Task 4 invariant review fixes: directories dated beyond what relays accept do not win, and an edit that cannot win is refused; the winner is looked up per admin; the private channel limit is checked before its group is made; the unchecked app event send is behind ungov-core's `dev` feature (INV-11 guard).
+- No slow work under the daemon's lock (task 5): welcome gift wraps are no longer mined inside MDK calls. The peeler hands MDK a placeholder (the seal, unmined, NIP-70 protected), released welcomes wait in `group_welcome` and are mined by `welcome_next` / `WelcomePending::mine` / `welcome_finish`. Contact lookups (`group_fetch`) and the MDK steps (`group_create_for`, `group_invite_for`, `channel_create_private_for`) are separate, and so are key package preparation (`key_package_prepare`) and joining (`group_join`); at most 20 contacts per call, group names 1 to 64 bytes.
 
 ### Phase 3 — Client daemon and social basics
 

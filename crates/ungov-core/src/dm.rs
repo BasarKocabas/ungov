@@ -143,13 +143,25 @@ pub fn wrap(
     now: u64,
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<Event, Error> {
-    let seal = GiftWrapSealBuilder::new(rumor.clone(), *receiver)
-        .finalize(sender)
-        .map_err(|_| Error::Sign)?;
-    gift_wrap(&seal, receiver, pow_bits, now, rng)
+    gift_wrap(
+        &seal(sender, rumor, receiver)?,
+        receiver,
+        pow_bits,
+        now,
+        rng,
+    )
 }
 
-fn gift_wrap(
+/// Seal `rumor` by `sender` for `receiver` (NIP-59 kind 13).
+pub fn seal(sender: &Keys, rumor: &UnsignedEvent, receiver: &PublicKey) -> Result<Event, Error> {
+    GiftWrapSealBuilder::new(rumor.clone(), *receiver)
+        .finalize(sender)
+        .map_err(|_| Error::Sign)
+}
+
+/// Gift-wrap a seal with a fresh one-time key, a random `created_at` up to [`BACKDATE`] back
+/// and `pow_bits` of PoW. Blocking and slow at high `pow_bits`; needs no lock.
+pub fn gift_wrap(
     seal: &Event,
     receiver: &PublicKey,
     pow_bits: u8,
