@@ -1223,9 +1223,14 @@ impl Core {
         if !self.group_admins(identity, group_id)?.1 {
             return Err(Error::Invalid("only a group admin can change its channels"));
         }
-        // Later than the directory it replaces, even within one second: the newest wins.
+        // Later than the directory it replaces, even within one second: the newest wins. MDK
+        // dates the kind 445 with this, and relays refuse events 15 minutes ahead, so at most
+        // 10 minutes ahead (an admin's directory dated later still wins until then).
+        let now = now_ms() / 1000;
         let previous = self.group_directory(identity, group_id)?.map(|(_, at)| at);
-        let at = (now_ms() / 1000).max(previous.map_or(0, |at| at + 1));
+        let at = now
+            .max(previous.map_or(0, |at| at.saturating_add(1)))
+            .min(now + MAX_AHEAD_SECS);
         let tags = vec![vec!["d".to_owned(), channels::DIRECTORY_D.to_owned()]];
         self.group_app_event(
             identity,
@@ -1881,6 +1886,9 @@ async fn converge(
     }
     Ok(())
 }
+
+/// Most seconds ahead of our clock we date an event (relays refuse 15 minutes ahead).
+const MAX_AHEAD_SECS: u64 = 600;
 
 #[cfg(test)]
 mod tests {

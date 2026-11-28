@@ -410,3 +410,230 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
     .await;
     assert_classes(&net, &[alice.pubkey, bob.pubkey, carol.pubkey]);
 }
+
+/// [`settle`] with a condition that may read through `&mut Core` (the channel directory
+/// needs MDK's admin set).
+async fn settle_mut(
+    cores: &mut [&mut Core],
+    what: &str,
+    mut cond: impl FnMut(&mut [&mut Core]) -> bool,
+) {
+    for _ in 0..1200 {
+        for c in cores.iter_mut() {
+            c.group_publish_check().await.unwrap();
+            let pass = c.group_process().await.unwrap();
+            assert!(pass.failed.is_none(), "{:?}", pass.failed);
+        }
+        if cond(cores) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn names(core: &mut Core, id: &Identity, group: &[u8]) -> Vec<String> {
+    core.group_channels(id.id, group)
+        .unwrap()
+        .channels
+        .into_iter()
+        .map(|c| c.name)
+        .collect()
+}
+
+fn in_channel(core: &Core, id: &Identity, group: &[u8], channel: Option<&str>) -> Vec<String> {
+    core.group_messages(id.id, group, channel, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect()
+}
+
+/// Phase 6 acceptance: channel directory updates propagate; messages are filtered by channel.
+/// Only a current admin's directory counts; a private channel is its own group, listed in the
+/// workspace by name only.
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_propagate_and_filter_messages() {
+    use ungov_core::channels::{DIRECTORY_D, Directory};
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
+    let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
+    let group = a.group_create(alice.id, "w", &invited).await.unwrap();
+    assert_eq!(accept_one(&mut b, &bob).await, group);
+    assert_eq!(accept_one(&mut c, &carol).await, group);
+
+    // Alice, the group's admin, adds two channels.
+    let design = a.channel_add(alice.id, &group, "design").await.unwrap();
+    let ops = a.channel_add(alice.id, &group, "ops").await.unwrap();
+    assert_eq!(names(&mut a, &alice, &group), ["design", "ops"]);
+    let both = ["design".to_string(), "ops".to_string()];
+    settle_mut(&mut [&mut a, &mut b, &mut c], "the directory", |cs| {
+        names(cs[1], &bob, &group) == both && names(cs[2], &carol, &group) == both
+    })
+    .await;
+
+    a.group_send(alice.id, &group, None, "general hi")
+        .await
+        .unwrap();
+    a.group_send(alice.id, &group, Some(&design), "design hi")
+        .await
+        .unwrap();
+    a.group_send(alice.id, &group, Some(&ops), "ops hi")
+        .await
+        .unwrap();
+    b.group_send(bob.id, &group, Some(&design), "bob in design")
+        .await
+        .unwrap();
+    let unknown = "0".repeat(32);
+    assert!(
+        b.group_send(bob.id, &group, Some(&unknown), "x")
+            .await
+            .is_err(),
+        "not a channel"
+    );
+    settle(
+        &mut [&mut a, &mut b, &mut c],
+        "the channel messages",
+        |cs| {
+            in_channel(cs[2], &carol, &group, Some(&design)).len() == 2
+                && in_channel(cs[2], &carol, &group, Some(&ops)).len() == 1
+                && in_channel(cs[2], &carol, &group, None).len() == 1
+                && in_channel(cs[1], &bob, &group, Some(&ops)).len() == 1
+                && in_channel(cs[0], &alice, &group, Some(&design)).len() == 2
+        },
+    )
+    .await;
+    for (core, id) in [(&a, &alice), (&b, &bob), (&c, &carol)] {
+        assert_eq!(in_channel(core, id, &group, None), ["general hi"]);
+        let mut d = in_channel(core, id, &group, Some(&design));
+        d.sort();
+        assert_eq!(d, ["bob in design", "design hi"]);
+        assert_eq!(in_channel(core, id, &group, Some(&ops)), ["ops hi"]);
+    }
+
+    // Renaming and removing reach everyone.
+    a.channel_rename(alice.id, &group, &design, "design-2")
+        .await
+        .unwrap();
+    a.channel_remove(alice.id, &group, &ops).await.unwrap();
+    let renamed = ["design-2".to_string()];
+    settle_mut(&mut [&mut a, &mut b, &mut c], "the new directory", |cs| {
+        names(cs[1], &bob, &group) == renamed && names(cs[2], &carol, &group) == renamed
+    })
+    .await;
+    assert!(
+        b.group_send(bob.id, &group, Some(&ops), "x").await.is_err(),
+        "removed"
+    );
+
+    // Bob is no admin: his own client refuses, and a directory he sends anyway (dated later)
+    // never wins on the others.
+    let forged = Directory {
+        channels: vec![ungov_core::channels::Channel {
+            id: "1".repeat(32),
+            name: "bob's".into(),
+            private_group: None,
+        }],
+    };
+    assert!(b.group_channels_set(bob.id, &group, &forged).await.is_err());
+    assert!(b.channel_add(bob.id, &group, "mine").await.is_err());
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600; // MDK dates the kind 445 with it: relays refuse more than 15 min ahead.
+    b.group_app_event(
+        bob.id,
+        &group,
+        30078,
+        vec![vec!["d".into(), DIRECTORY_D.into()]],
+        &forged.encode().unwrap(),
+        later,
+    )
+    .await
+    .unwrap();
+    let bob_key = [bob.pubkey.to_bytes()];
+    settle(
+        &mut [&mut a, &mut b, &mut c],
+        "bob's directory arrives",
+        |cs| {
+            [(&cs[0], &alice), (&cs[2], &carol)]
+                .iter()
+                .all(|(core, id)| {
+                    core.store()
+                        .unwrap()
+                        .group_app_data(id.id, &group, DIRECTORY_D, &bob_key)
+                        .unwrap()
+                        .is_some()
+                })
+        },
+    )
+    .await;
+    assert_eq!(names(&mut a, &alice, &group), renamed);
+    assert_eq!(names(&mut c, &carol, &group), renamed);
+
+    // A private channel with Bob: its own group, listed in the workspace by name and MLS
+    // group id; Carol sees it locked.
+    assert!(
+        a.channel_create_private(alice.id, &group, "board", &["npub1notamember".into()])
+            .await
+            .is_err()
+    );
+    let (board, private) = a
+        .channel_create_private(alice.id, &group, "board", &[b.share(bob.id).unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&mut b, &bob).await, private);
+    settle_mut(
+        &mut [&mut a, &mut b, &mut c],
+        "the private channel's entry",
+        |cs| {
+            let dir = cs[2].group_channels(carol.id, &group).unwrap();
+            dir.get(&board)
+                .is_some_and(|e| e.private_group.as_deref() == Some(private.as_slice()))
+                && cs[1]
+                    .group_channels(bob.id, &group)
+                    .unwrap()
+                    .get(&board)
+                    .is_some()
+        },
+    )
+    .await;
+    assert!(!c.group_joined(carol.id, &private).unwrap(), "locked");
+    assert!(b.group_joined(bob.id, &private).unwrap());
+    assert!(
+        a.group_send(alice.id, &group, Some(&board), "x")
+            .await
+            .is_err(),
+        "a private channel's messages go to its own group"
+    );
+    a.group_send(alice.id, &private, None, "board only")
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "the private message", |cs| {
+        in_channel(cs[1], &bob, &private, None) == ["board only"]
+    })
+    .await;
+    for (core, id) in [(&b, &bob), (&c, &carol)] {
+        for ch in [
+            None,
+            Some(design.as_str()),
+            Some(ops.as_str()),
+            Some(&board),
+        ] {
+            assert!(
+                !in_channel(core, id, &group, ch)
+                    .iter()
+                    .any(|t| t == "board only"),
+                "{ch:?}"
+            );
+        }
+    }
+    assert!(c.store().unwrap().mls_groups(carol.id).unwrap().len() == 1);
+}

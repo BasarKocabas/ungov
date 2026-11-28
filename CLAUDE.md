@@ -12,7 +12,7 @@ for the current task before writing code; don't re-read the whole file each sess
 Phases 0–4 are done (relay behind the system tor as an onion service; Arti and SOCKS
 transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
 feature 11.1; `ungov-cli` is an IPC client; NIP-17 DMs: Oneshot sending, NIP-42 inbox sync,
-the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, talking to the daemon over IPC only, with notifications, paging, settings and on-demand profiles). Phase 6 (group chats, MDK) is under way: key packages, group create/invite/accept, the Groups class (publish and `#h` subscription), MDK ingest and convergence (`Core::group_process`), messages, remove/leave and key rotation are done; channels, IPC and UI are next. For any `ungov-app` design or UI code, invoke the
+the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, talking to the daemon over IPC only, with notifications, paging, settings and on-demand profiles). Phase 6 (group chats, MDK) is under way: key packages, group create/invite/accept, the Groups class (publish and `#h` subscription), MDK ingest and convergence (`Core::group_process`), messages, remove/leave, key rotation and channels (`ungov_core::channels`: directory, per-channel messages, private channels) are done; IPC and UI are next. For any `ungov-app` design or UI code, invoke the
 `ungov-ui` skill first; it applies the UI safety rules and then `frontend-design`. Check
 `CHANGELOG.md` and `git log` for where things stand.
 
