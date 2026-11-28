@@ -462,7 +462,11 @@ pub fn message(
         .collect();
     let kind = u16::try_from(event.kind).ok()?;
     let channel = match kind {
-        KIND_APP_DATA => tag_value(&tags, "d")?.to_owned(),
+        // Only the channel directory is app data we read; other `d` tags are dropped.
+        KIND_APP_DATA => {
+            let d = tag_value(&tags, "d")?;
+            (d == crate::channels::DIRECTORY_D).then(|| d.to_owned())?
+        }
         _ => tag_value(&tags, "channel").unwrap_or_default().to_owned(),
     };
     Some(GroupMessage {
@@ -737,6 +741,26 @@ mod tests {
 
     fn mls(dir: &Path) -> Mls {
         Mls::new(dir.to_path_buf(), SecretBox::new(Box::new([3; 32])), POW)
+    }
+
+    #[test]
+    fn message_channel() {
+        let gid = GroupId::new(vec![1; 32]);
+        let mid = MessageId::new(vec![2; 32]);
+        let sender = MemberId::new(vec![3; 32]);
+        let parse = |kind: u64, tags: Vec<Vec<String>>| {
+            let ev = MarmotAppEvent::new("03".repeat(32), 5, kind, tags, "c");
+            message(&gid, &mid, &sender, 1, &ev.encode().unwrap()).map(|m| m.channel)
+        };
+        let tag = |n: &str, v: &str| vec![vec![n.to_string(), v.to_string()]];
+        assert_eq!(parse(9, Vec::new()).as_deref(), Some(""), "default channel");
+        assert_eq!(parse(9, tag("channel", "ab")).as_deref(), Some("ab"));
+        assert_eq!(
+            parse(30078, tag("d", crate::channels::DIRECTORY_D)).as_deref(),
+            Some(crate::channels::DIRECTORY_D)
+        );
+        assert_eq!(parse(30078, tag("d", "other")), None, "other app data");
+        assert_eq!(parse(30078, Vec::new()), None, "no d tag");
     }
 
     #[tokio::test]

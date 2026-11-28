@@ -759,7 +759,7 @@ Follow the Marmot specs through MDK. Do not reimplement any of it.
 - **Messages.** Application messages are unsigned inner events, MLS-encrypted, then published as kind 445 under a fresh one-time key with the group's `h` tag, on the Groups class.
 - **Membership changes and key rotation.** Through MDK. Feed incoming group events to MDK in order; when an epoch is missing, fetch the gap before processing further. Follow the spec's rule for resolving competing commits.
 - **Storage.** MDK's encrypted SQLite storage, one database per identity under `mls/` (MDK keeps one account per database), each keyed from the vault.
-- **Channels.** One MLS group is one workspace. Inner chat messages carry a `channel` tag with a channel ID. The channel directory is an inner kind 30078 event with a fixed `d` tag; the newest one from a group admin wins. All members can read all channels of that workspace. A private channel is a separate MLS group linked from the directory.
+- **Channels.** One MLS group is one workspace. Inner chat messages carry a `channel` tag with a channel ID. The channel directory is an inner kind 30078 event with a fixed `d` tag; the newest one from a group admin wins. All members can read all channels of that workspace. A private channel is a separate MLS group linked from the directory. The directory's `d` tag is `ungov/channels`; a message without a `channel` tag belongs to the workspace's default channel; a private channel's entry carries only its MLS group id (owner, 2026-11-28; format in DECISIONS.md).
 - **What a relay sees.** Ciphertext, a group tag, sizes, and timing. It does not see members or senders. It can tell which messages belong to the same group.
 
 ### 11.4 Communities (phase 7)

@@ -104,6 +104,7 @@
 - Competing commits (task 3): MDK settles them; `group_process` runs its passes when one is due, when parked events may be readable, or when sends are held back, and confirms released sends. `group_rotate` (self-update) and `group_epoch`. Acceptance test: two members commit at once, all reach the same epoch, a member offline meanwhile catches up; group events never on Identity connections, each welcome on its own connection.
 - Task 3 invariant review fixes: received group events verified before they are queued, the queue capped by bytes too; Groups catch-ups page past floods of events in one second and keep what arrived before a timeout; a routing change onto another identity's group is not followed; one identity's or group's failure no longer stops `group_process` for the others; stored message tags capped.
 - Channels, store: `group_message.channel` (channel id of a chat message, `d` tag of app data) with the first schema migration; `group_messages` lists one channel's chat messages; `group_app_data` picks the newest app data event from a set of senders.
+- Channels, model (`ungov_core::channels`): the channel directory format (kind 30078, `d` `ungov/channels`) with strict limits; received messages carry their channel, and other app data is dropped.
 
 ### Phase 3 — Client daemon and social basics
 
