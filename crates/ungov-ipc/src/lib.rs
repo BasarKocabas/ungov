@@ -557,6 +557,217 @@ pub struct Conversation {
     pub more: bool,
 }
 
+// ---- groups (phase 6) ----
+//
+// A group is named by the lowercase hex of its MLS group id; members by `npub`, hex or
+// `nprofile`. A channel is its directory id (32 hex characters); none means the default
+// channel.
+
+/// `group.members`, `group.leave`, `channel.list`: one of the identity's groups.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRef {
+    pub identity: i64,
+    pub group: String,
+}
+
+/// `group.create`: a new group of the identity and `members` (1 to 20).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupCreate {
+    pub identity: i64,
+    /// 1 to 64 bytes, no control characters.
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+/// `group.invite`, `group.remove`: 1 to 20 members.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMembers {
+    pub identity: i64,
+    pub group: String,
+    pub members: Vec<String>,
+}
+
+/// `group.accept`, `group.decline`: an invitation's id (`InviteInfo::id`).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteRef {
+    pub identity: i64,
+    pub invite: String,
+}
+
+/// `group.send`. `Debug` leaves the text out (R-10).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupSend {
+    pub identity: i64,
+    pub group: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+    pub text: String,
+}
+
+impl std::fmt::Debug for GroupSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupSend")
+            .field("identity", &self.identity)
+            .field("group", &self.group)
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `group.messages`: a channel's newest messages (default 100, at most 500).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupPage {
+    pub identity: i64,
+    pub group: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `channel.add` (admins only).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelAdd {
+    pub identity: i64,
+    pub group: String,
+    /// 1 to 64 bytes, no control characters.
+    pub name: String,
+}
+
+/// `channel.remove` (admins only).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelRef {
+    pub identity: i64,
+    pub group: String,
+    pub channel: String,
+}
+
+/// `channel.rename` (admins only).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelRename {
+    pub identity: i64,
+    pub group: String,
+    pub channel: String,
+    pub name: String,
+}
+
+/// `channel.create_private` (admins only): a separate group of the identity and `members`
+/// (all in the workspace), listed in the workspace by name and a lock.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelPrivate {
+    pub identity: i64,
+    pub group: String,
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+/// One of the identity's groups. `name` is chosen by the group's admins: display it as text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub id: String,
+    pub name: String,
+    pub epoch: u64,
+    pub members: u32,
+    /// The identity is an admin of the group.
+    pub admin: bool,
+}
+
+/// `group.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Groups {
+    pub groups: Vec<GroupInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub author: Author,
+    pub admin: bool,
+}
+
+/// `group.members`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Members {
+    pub members: Vec<GroupMember>,
+}
+
+/// An invitation waiting for an answer. The group's name is only known after joining.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub id: String,
+    pub inviter: Author,
+    pub received_at: u64,
+}
+
+/// `group.invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invites {
+    pub invites: Vec<InviteInfo>,
+}
+
+/// `group.create`, `group.accept`; `channel` for `channel.add` and `channel.create_private`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCreated {
+    pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+/// One chat message of a group. `Debug` leaves the text out (R-10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMessageInfo {
+    pub id: String,
+    pub sender: Author,
+    pub from_me: bool,
+    pub created_at: u64,
+    pub text: String,
+}
+
+impl std::fmt::Debug for GroupMessageInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupMessageInfo")
+            .field("id", &self.id)
+            .field("from_me", &self.from_me)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `group.messages`: oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMessages {
+    pub messages: Vec<GroupMessageInfo>,
+    /// Older messages were left out.
+    pub more: bool,
+}
+
+/// A channel of a workspace. A private one is a separate group: `group` names it, and
+/// `joined` says whether the identity holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub id: String,
+    pub name: String,
+    pub private: bool,
+    pub joined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// `channel.list`: the default channel is implicit and not listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channels {
+    pub channels: Vec<ChannelInfo>,
+}
+
 // ---- client ----
 
 /// `$XDG_RUNTIME_DIR/ungov/core.sock`; `None` without `XDG_RUNTIME_DIR` (no `/tmp` fallback,
@@ -975,6 +1186,55 @@ mod tests {
             })
         ));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn group_types_refuse_extra_fields_and_hide_text() {
+        let send: GroupSend = serde_json::from_str(
+            r#"{"identity":1,"group":"ab","channel":"cd","text":"secret words"}"#,
+        )
+        .unwrap();
+        assert_eq!(send.channel.as_deref(), Some("cd"));
+        assert!(!format!("{send:?}").contains("secret"));
+        let page: GroupPage = serde_json::from_str(r#"{"identity":1,"group":"ab"}"#).unwrap();
+        assert_eq!((page.channel, page.limit), (None, None));
+        for bad in [
+            r#"{"identity":1,"group":"ab","text":"x","extra":1}"#,
+            r#"{"identity":1,"text":"x"}"#,
+        ] {
+            assert!(serde_json::from_str::<GroupSend>(bad).is_err(), "{bad}");
+        }
+        assert!(
+            serde_json::from_str::<GroupCreate>(r#"{"identity":1,"name":"g","members":[],"x":0}"#)
+                .is_err()
+        );
+        let m = GroupMessageInfo {
+            id: "00".into(),
+            sender: Author {
+                npub: "npub1x".into(),
+                name: None,
+                fingerprint: "f".into(),
+            },
+            from_me: true,
+            created_at: 5,
+            text: "secret words".into(),
+        };
+        assert!(!format!("{m:?}").contains("secret"));
+        let page = GroupMessages {
+            messages: vec![m],
+            more: false,
+        };
+        let back: GroupMessages =
+            serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+        assert_eq!(back, page);
+        let c = ChannelInfo {
+            id: "a".repeat(32),
+            name: "design".into(),
+            private: false,
+            joined: false,
+            group: None,
+        };
+        assert!(!serde_json::to_string(&c).unwrap().contains("group"));
     }
 
     #[test]
