@@ -209,6 +209,7 @@ async fn settle(cores: &mut [&mut Core], what: &str, cond: impl Fn(&[&mut Core])
 fn texts(core: &Core, id: &Identity, group: &[u8]) -> Vec<String> {
     core.group_messages(id.id, group, None, 100)
         .unwrap()
+        .0
         .into_iter()
         .map(|m| m.content)
         .collect()
@@ -299,11 +300,32 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
         |cs| has(cs[1], &bob, &group, "after carol") && has(cs[3], &dave, &group, "after carol"),
     )
     .await;
-    assert!(
-        !has(&c, &carol, &group, "after carol"),
-        "{:?}",
-        texts(&c, &carol, &group)
-    );
+    // Carol's copy is gone; nothing she stored reads "after carol".
+    let kept = c
+        .store()
+        .unwrap()
+        .group_messages(carol.id, &group, "", 100)
+        .unwrap();
+    assert!(kept.iter().all(|m| m.content != "after carol"));
+
+    // Dave leaves: his SelfRemove proposal is committed by another member (MDK's
+    // auto-commit), his copy ends, and the others go on without him.
+    d.group_leave(dave.id, &group).await.unwrap();
+    settle_mut(&mut [&mut a, &mut b, &mut d], "dave left", |cs| {
+        cs[2]
+            .store()
+            .unwrap()
+            .mls_groups(dave.id)
+            .unwrap()
+            .is_empty()
+            && cs[0]
+                .group_summary(alice.id, &group)
+                .is_ok_and(|g| g.members.len() == 2)
+            && cs[1]
+                .group_summary(bob.id, &group)
+                .is_ok_and(|g| g.members.len() == 2)
+    })
+    .await;
 }
 
 /// Guide 7 / phase 6 harness item: kind 445 travels only on unauthenticated connections
@@ -452,6 +474,7 @@ fn names(core: &mut Core, id: &Identity, group: &[u8]) -> Vec<String> {
 fn in_channel(core: &Core, id: &Identity, group: &[u8], channel: Option<&str>) -> Vec<String> {
     core.group_messages(id.id, group, channel, 100)
         .unwrap()
+        .0
         .into_iter()
         .map(|m| m.content)
         .collect()
@@ -654,4 +677,13 @@ async fn channels_propagate_and_filter_messages() {
         }
     }
     assert!(c.store().unwrap().mls_groups(carol.id).unwrap().len() == 1);
+
+    // Bob leaves the workspace; his private channel stays.
+    b.group_leave(bob.id, &group).await.unwrap();
+    settle_mut(&mut [&mut a, &mut b, &mut c], "bob left", |cs| {
+        cs[0]
+            .group_summary(alice.id, &group)
+            .is_ok_and(|g| g.members.len() == 2)
+    })
+    .await;
 }

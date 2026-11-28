@@ -1050,6 +1050,9 @@ impl Core {
         if peers.is_empty() || peers.len() > MAX_GROUP_CONTACTS {
             return Err(Error::Invalid("invite 1 to 20 members at a time"));
         }
+        if !self.group_admins(identity, group_id)?.1 {
+            return Err(Error::Invalid("only a group admin can invite"));
+        }
         let (keys, group) = self.group_row(identity, group_id)?;
         let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
         let session = self.session.as_mut().ok_or(Error::Locked)?;
@@ -1480,6 +1483,12 @@ impl Core {
         members: &[PublicKey],
     ) -> Result<(), Error> {
         use cgka_traits::engine::SendIntent;
+        if members.is_empty() || members.len() > MAX_GROUP_CONTACTS {
+            return Err(Error::Invalid("remove 1 to 20 members at a time"));
+        }
+        if !self.group_admins(identity, group_id)?.1 {
+            return Err(Error::Invalid("only a group admin can remove members"));
+        }
         let members = members
             .iter()
             .map(|m| cgka_traits::types::MemberId::new(m.to_bytes().to_vec()))
@@ -1525,21 +1534,76 @@ impl Core {
         Ok(engine.epoch(&gid).map_err(|e| Error::Mls(e.to_string()))?.0)
     }
 
+    /// The identity's groups, as its copies hold them (MDK's signed group state). A group MDK
+    /// no longer serves (being left) is not listed.
+    pub fn group_list(&mut self, identity: i64) -> Result<Vec<GroupSummary>, Error> {
+        let ids: Vec<Vec<u8>> = self
+            .store()?
+            .mls_groups(identity)?
+            .into_iter()
+            .map(|g| g.group_id)
+            .collect();
+        let mut list = Vec::new();
+        for id in ids {
+            match self.group_summary(identity, &id) {
+                Ok(g) => list.push(g),
+                Err(Error::Mls(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(list)
+    }
+
+    /// One of the identity's groups: name, epoch, members and admins.
+    pub fn group_summary(&mut self, identity: i64, group_id: &[u8]) -> Result<GroupSummary, Error> {
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let record = engine
+            .group_record(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let admins = engine
+            .admin_pubkeys(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let key = |b: &[u8]| PublicKey::from_slice(b).ok();
+        Ok(GroupSummary {
+            group_id: group.group_id,
+            name: record.name,
+            epoch: record.epoch.0,
+            members: record
+                .members
+                .iter()
+                .filter_map(|m| key(m.id.as_slice()))
+                .collect(),
+            admins: admins.iter().filter_map(|a| key(a)).collect(),
+        })
+    }
+
     /// A channel's newest chat messages (`None`: the default channel), oldest first (at most
-    /// `limit`, up to 500).
+    /// `limit`, up to 500), and whether older ones were left out.
     pub fn group_messages(
         &self,
         identity: i64,
         group_id: &[u8],
         channel: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<store::GroupMessage>, Error> {
-        self.store()?.group_messages(
+    ) -> Result<(Vec<store::GroupMessage>, bool), Error> {
+        // A group this identity does not hold is refused, not shown empty.
+        self.group_row(identity, group_id)?;
+        let limit = limit.min(500);
+        let mut list = self.store()?.group_messages(
             identity,
             group_id,
             channel.unwrap_or_default(),
-            limit.min(500),
-        )
+            limit + 1,
+        )?;
+        // Oldest first: the one past the limit is the oldest.
+        let more = list.len() > limit;
+        if more {
+            list.remove(0);
+        }
+        Ok((list, more))
     }
 
     /// Whether this identity holds a copy of the group with this MLS group id (a private
@@ -1699,9 +1763,13 @@ impl Core {
             // may be readable now, or sends MDK held back may go out. Each pass retries
             // the parked events; nothing else does.
             let mut ready = false;
+            // A peer's SelfRemove is committed on a schedule MDK keeps in memory, not as a
+            // convergence input: without this wakeup a group whose only pending work is a
+            // leave reads as idle and the leave waits for an unrelated commit (mdk#1736).
             for delay in [
                 engine.prepare_convergence_cutoff_delay_ms(&gid).ok(),
                 engine.deferred_peel_cutoff_delay_ms(&gid).ok(),
+                engine.scheduled_self_remove_auto_commit_delay_ms(&gid).ok(),
             ] {
                 match delay.flatten() {
                     Some(0) => ready = true,
@@ -1998,6 +2066,17 @@ impl Core {
         self.refresh_sync()?;
         Ok(id)
     }
+}
+
+/// One group as an identity's copy holds it ([`Core::group_summary`]). `name` is chosen by
+/// the group's admins: untrusted text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub group_id: Vec<u8>,
+    pub name: String,
+    pub epoch: u64,
+    pub members: Vec<PublicKey>,
+    pub admins: Vec<PublicKey>,
 }
 
 /// What one [`Core::group_process`] run left: when to run again, and the first error an

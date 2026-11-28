@@ -58,6 +58,23 @@ pub const KEY_PACKAGE_RENEW_SECS: u64 = 7 * 24 * 3600;
 
 pub type MlsEngine = Engine<SqliteAccountStorage>;
 
+/// The features our engines advertise and every group we create requires: SelfRemove
+/// (proposal type `0x000a`, Marmot `foundation/registries.md`), without which a member cannot
+/// leave (`protocol-core/member-departure.md`), as MDK's own app registers it.
+fn feature_registry() -> FeatureRegistry {
+    use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+    let mut registry = FeatureRegistry::new();
+    registry.register(
+        Feature("self-remove"),
+        CapabilityRequirement {
+            requires: Capability::Proposal(0x000a),
+            level: RequirementLevel::Required,
+            description: "Marmot SelfRemove group departure",
+        },
+    );
+    registry
+}
+
 /// The open MLS engines of an unlocked vault, opened on first use.
 pub struct Mls {
     dir: PathBuf,
@@ -101,7 +118,7 @@ impl Mls {
             let engine = EngineBuilder::new(storage)
                 .identity(keys.public_key().to_bytes().to_vec())
                 .account_identity_proof_signer(Arc::new(ProofSigner(keys.clone())))
-                .feature_registry(FeatureRegistry::new())
+                .feature_registry(feature_registry())
                 // MDK's defaults (profile, admin policy, lifecycle) plus Nostr routing.
                 .supported_app_components(
                     default_group_components()
