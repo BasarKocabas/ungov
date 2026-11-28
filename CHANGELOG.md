@@ -97,6 +97,7 @@
 - Relay: no proof of work required on kind 445 (Marmot forbids a nonce tag on it; owner decision), guide P-10 and 9.6 note the exception.
 - Task 2 review fixes: a deleted identity's MLS database is removed even when the delete errors after its commit, and unlock sweeps MLS files of identities that no longer exist; MDK results are no longer formatted into errors (their payloads are whole events); an accepted group keeps at most 5 onion relays and is refused with none.
 - Two identities of one vault in one group (owner, INV-6): accepting an invitation to a group another identity of the vault is in is refused (`LinksIdentities`); the joined copy is forgotten and the key package replaced.
+- Group store (task 3): `mls_inbox` (kind 445s from Groups connections waiting for MDK, at most 10,000 per identity), `mls_backfill` (groups whose relay history is wanted), `group_message` (decrypted messages; withdrawn ones are marked, not shown); a group's `h` and relays can be updated when routing rotates.
 
 ### Phase 3 — Client daemon and social basics
 

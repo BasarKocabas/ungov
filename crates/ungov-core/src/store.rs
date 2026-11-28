@@ -133,6 +133,28 @@ CREATE TABLE IF NOT EXISTS mls_pending (
   pending_ref INTEGER NOT NULL, group_id BLOB NOT NULL, commit_id BLOB NOT NULL,
   welcomes TEXT NOT NULL, PRIMARY KEY (identity_id, pending_ref)
 );
+-- Kind 445 events from Groups connections, waiting for MDK (`Core::group_process`). MDK
+-- sequences and deduplicates them; this queue only hands them over from the sync tasks.
+CREATE TABLE IF NOT EXISTS mls_inbox (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  event_id BLOB NOT NULL, raw TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, event_id)
+);
+-- Groups whose whole relay history is wanted: MDK could not read an event because an epoch is
+-- missing (`TransportDeferred`, uncontested). The Groups sessions fetch it, then clear the row.
+CREATE TABLE IF NOT EXISTS mls_backfill (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  nostr_group_id BLOB NOT NULL, PRIMARY KEY (identity_id, nostr_group_id)
+);
+-- Decrypted application messages (MDK's inner app events). `message_id` is the transport
+-- event's; `invalid` is set when MDK withdraws one (it was on a losing branch).
+CREATE TABLE IF NOT EXISTS group_message (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  group_id BLOB NOT NULL, message_id BLOB NOT NULL, sender BLOB NOT NULL, epoch INTEGER NOT NULL,
+  kind INTEGER NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL,
+  invalid INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (identity_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS group_message_at ON group_message (identity_id, group_id, created_at);
 -- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
 -- joined and no relay of the inviter's is contacted before that (owner, 2026-11-28).
 CREATE TABLE IF NOT EXISTS mls_invite (
@@ -184,6 +206,20 @@ pub struct Invite {
     pub wrap_id: EventId,
     pub inviter: PublicKey,
     pub received_at: u64,
+}
+
+/// A decrypted group message: MDK's inner app event, with the transport message it came in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMessage {
+    pub group_id: Vec<u8>,
+    pub message_id: Vec<u8>,
+    /// MDK's member id: the sender's x-only identity key.
+    pub sender: Vec<u8>,
+    pub epoch: u64,
+    pub kind: u16,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    pub created_at: u64,
 }
 
 /// A group of one identity: MDK's group id, the `h` tag of its kind 445 events, its relays.
@@ -382,6 +418,8 @@ pub struct RelayRow {
 
 /// Longest stored failure reason, in bytes (`relay_status` reads at most 200 characters).
 pub const MAX_ERROR: usize = 200;
+/// Kind 445 events queued for MDK per identity; more wait on the relay for the next catch-up.
+pub const MAX_MLS_INBOX: i64 = 10_000;
 
 /// How a relay is doing for one identity, from local records only (no probes).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -841,6 +879,162 @@ impl Store {
             params![identity, group, h.as_slice()],
             |r| r.get(0),
         )?)
+    }
+
+    /// Point a group at its current `h` and relays (routing may rotate with a commit).
+    pub fn mls_group_routing(&mut self, identity: i64, group: &GroupRow) -> Result<bool, Error> {
+        let relays: Vec<String> = group.relays.iter().map(|u| u.to_string()).collect();
+        Ok(self.conn.execute(
+            "UPDATE mls_group SET nostr_group_id = ?3, relays = ?4
+             WHERE identity_id = ?1 AND group_id = ?2 AND (nostr_group_id <> ?3 OR relays <> ?4)",
+            params![
+                identity,
+                group.group_id,
+                group.nostr_group_id.as_slice(),
+                relays.join("\n")
+            ],
+        )? > 0)
+    }
+
+    /// Forget a group this identity is no longer in. Its messages stay.
+    pub fn mls_group_remove(&mut self, identity: i64, group_id: &[u8]) -> Result<bool, Error> {
+        Ok(self.conn.execute(
+            "DELETE FROM mls_group WHERE identity_id = ? AND group_id = ?",
+            params![identity, group_id],
+        )? > 0)
+    }
+
+    /// Queue a kind 445 for MDK. `false` if it is queued already or the queue is full (it is
+    /// fetched again with the next catch-up).
+    pub fn mls_inbox_add(&mut self, identity: i64, event: &Event) -> Result<bool, Error> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO mls_inbox (identity_id, event_id, raw, created_at)
+             SELECT ?1, ?2, ?3, ?4 WHERE (SELECT COUNT(*) FROM mls_inbox WHERE identity_id = ?1) < ?5",
+            params![
+                identity,
+                event.id.as_bytes().as_slice(),
+                event.as_json(),
+                event.created_at.as_secs() as i64,
+                MAX_MLS_INBOX
+            ],
+        )? > 0)
+    }
+
+    /// Queued kind 445s of every identity, oldest first.
+    pub fn mls_inbox_take(&self, limit: usize) -> Result<Vec<(i64, EventId, String)>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT identity_id, event_id, raw FROM mls_inbox ORDER BY created_at, event_id LIMIT ?",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?))
+        })?;
+        rows.map(|row| {
+            let (identity, id, raw) = row?;
+            let id = EventId::from_slice(&id).map_err(|_| Error::BadDatabase)?;
+            Ok((identity, id, raw))
+        })
+        .collect()
+    }
+
+    pub fn mls_inbox_remove(&mut self, identity: i64, id: &EventId) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM mls_inbox WHERE identity_id = ? AND event_id = ?",
+            params![identity, id.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mls_backfill_set(&mut self, identity: i64, h: &[u8; 32], on: bool) -> Result<(), Error> {
+        let sql = if on {
+            "INSERT OR IGNORE INTO mls_backfill (identity_id, nostr_group_id) VALUES (?, ?)"
+        } else {
+            "DELETE FROM mls_backfill WHERE identity_id = ? AND nostr_group_id = ?"
+        };
+        self.conn.execute(sql, params![identity, h.as_slice()])?;
+        Ok(())
+    }
+
+    pub fn mls_backfill(&self, identity: i64) -> Result<Vec<[u8; 32]>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT nostr_group_id FROM mls_backfill WHERE identity_id = ?")?;
+        let rows = stmt.query_map([identity], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|h| h?.try_into().map_err(|_| Error::BadDatabase))
+            .collect()
+    }
+
+    /// Store a decrypted message; `false` if it is stored already.
+    pub fn group_message_add(&mut self, identity: i64, m: &GroupMessage) -> Result<bool, Error> {
+        let tags = serde_json::to_string(&m.tags).map_err(|_| Error::BadDatabase)?;
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO group_message (identity_id, group_id, message_id, sender, epoch,
+             kind, tags, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                identity,
+                m.group_id,
+                m.message_id.as_slice(),
+                m.sender.as_slice(),
+                m.epoch as i64,
+                i64::from(m.kind),
+                tags,
+                m.content,
+                m.created_at as i64
+            ],
+        )? > 0)
+    }
+
+    pub fn group_message_invalidate(
+        &mut self,
+        identity: i64,
+        message_id: &[u8],
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE group_message SET invalid = 1 WHERE identity_id = ? AND message_id = ?",
+            params![identity, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// A group's newest `limit` messages that MDK has not withdrawn, oldest first.
+    pub fn group_messages(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        limit: usize,
+    ) -> Result<Vec<GroupMessage>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT message_id, sender, epoch, kind, tags, content, created_at FROM group_message
+             WHERE identity_id = ? AND group_id = ? AND invalid = 0
+             ORDER BY created_at DESC, message_id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![identity, group_id, limit as i64], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = rows
+            .map(|row| {
+                let (id, sender, epoch, kind, tags, content, at) = row?;
+                Ok(GroupMessage {
+                    group_id: group_id.to_vec(),
+                    message_id: id,
+                    sender,
+                    epoch: epoch as u64,
+                    kind: u16::try_from(kind).map_err(|_| Error::BadDatabase)?,
+                    tags: serde_json::from_str(&tags).map_err(|_| Error::BadDatabase)?,
+                    content,
+                    created_at: at as u64,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     /// The identity's groups, oldest first.
@@ -1584,6 +1778,91 @@ mod tests {
         drop(store);
         let store = Store::open(&path, &key(1)).unwrap();
         assert_eq!(store.identity_list().unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn group_inbox_messages_and_routing() {
+        use nostr::event::FinalizeEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 1).unwrap();
+        let keys = Keys::generate();
+        let ev = |at| {
+            nostr::event::EventBuilder::new(Kind::Custom(445), "x")
+                .custom_created_at(nostr::types::Timestamp::from_secs(at))
+                .finalize(&keys)
+                .unwrap()
+        };
+        let (late, early) = (ev(20), ev(10));
+        assert!(s.mls_inbox_add(a.id, &late).unwrap());
+        assert!(s.mls_inbox_add(a.id, &early).unwrap());
+        assert!(!s.mls_inbox_add(a.id, &early).unwrap(), "queued once");
+        let ids: Vec<_> = s
+            .mls_inbox_take(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(ids, vec![early.id, late.id], "oldest first");
+        s.mls_inbox_remove(a.id, &early.id).unwrap();
+        assert_eq!(s.mls_inbox_take(10).unwrap().len(), 1);
+
+        let h = [7; 32];
+        s.mls_backfill_set(a.id, &h, true).unwrap();
+        assert_eq!(s.mls_backfill(a.id).unwrap(), vec![h]);
+        s.mls_backfill_set(a.id, &h, false).unwrap();
+        assert!(s.mls_backfill(a.id).unwrap().is_empty());
+
+        let relay: OnionUrl = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([9; 32])
+        )
+        .parse()
+        .unwrap();
+        let mut g = GroupRow {
+            group_id: vec![1],
+            nostr_group_id: h,
+            relays: vec![relay],
+        };
+        s.mls_group_add(a.id, &g, 1).unwrap();
+        assert!(!s.mls_group_routing(a.id, &g).unwrap(), "unchanged");
+        g.nostr_group_id = [8; 32];
+        assert!(s.mls_group_routing(a.id, &g).unwrap());
+        assert_eq!(s.mls_groups(a.id).unwrap(), vec![g.clone()]);
+
+        let m = |id: u8, at| GroupMessage {
+            group_id: g.group_id.clone(),
+            message_id: vec![id],
+            sender: vec![9; 32],
+            epoch: 1,
+            kind: 9,
+            tags: vec![vec!["channel".into(), "c".into()]],
+            content: "hi".into(),
+            created_at: at,
+        };
+        assert!(s.group_message_add(a.id, &m(2, 20)).unwrap());
+        assert!(s.group_message_add(a.id, &m(1, 10)).unwrap());
+        assert!(!s.group_message_add(a.id, &m(1, 10)).unwrap());
+        assert_eq!(
+            s.group_messages(a.id, &g.group_id, 10).unwrap(),
+            vec![m(1, 10), m(2, 20)]
+        );
+        assert_eq!(
+            s.group_messages(a.id, &g.group_id, 1).unwrap(),
+            vec![m(2, 20)],
+            "newest"
+        );
+        s.group_message_invalidate(a.id, &[2]).unwrap();
+        assert_eq!(
+            s.group_messages(a.id, &g.group_id, 10).unwrap(),
+            vec![m(1, 10)]
+        );
+        assert!(s.mls_group_remove(a.id, &g.group_id).unwrap());
+        assert_eq!(
+            s.group_messages(a.id, &g.group_id, 10).unwrap().len(),
+            1,
+            "messages stay"
+        );
     }
 
     #[test]
