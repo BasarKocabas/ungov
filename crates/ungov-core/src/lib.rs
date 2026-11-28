@@ -195,15 +195,18 @@ impl Core {
                 changes.send_modify(|n| *n = n.wrapping_add(1));
             },
         ))?;
+        let ids: Vec<i64> = store.identity_list()?.iter().map(|i| i.id).collect();
+        let mut mls = groups::Mls::new(
+            self.dir.join("mls"),
+            key.subkey(vault::MLS_DB_LABEL),
+            self.policy.wrap_pow_bits,
+        );
+        mls.sweep(&ids)?;
         self.session = Some(Session {
             store: Arc::new(Mutex::new(store)),
             engine: None,
             profile_fetches: Default::default(),
-            mls: groups::Mls::new(
-                self.dir.join("mls"),
-                key.subkey(vault::MLS_DB_LABEL),
-                self.policy.wrap_pow_bits,
-            ),
+            mls,
         });
         Ok(())
     }
@@ -955,9 +958,8 @@ impl Core {
             .await
             .map_err(|e| Error::Mls(e.to_string()))?;
         let SendResult::FoundingGroupCreated { welcomes } = created else {
-            return Err(Error::Mls(format!(
-                "unexpected creation result {created:?}"
-            )));
+            // Not `{created:?}`: its payloads are whole events, and errors reach the log.
+            return Err(Error::Mls("unexpected creation result".into()));
         };
         row.group_id = group_id.as_slice().to_vec();
         {
@@ -1023,7 +1025,7 @@ impl Core {
             pending,
         } = sent
         else {
-            return Err(Error::Mls(format!("unexpected invite result {sent:?}")));
+            return Err(Error::Mls("unexpected invite result".into()));
         };
         let commit = nostr::event::Event::from_json(&msg.payload)
             .map_err(|_| Error::Mls("the commit is not a Nostr event".into()))?;
@@ -1148,8 +1150,12 @@ impl Core {
                 .relays
                 .iter()
                 .filter_map(|u| u.trim_end_matches('/').parse().ok())
+                .take(groups::MAX_GROUP_RELAYS)
                 .collect(),
         };
+        if group.relays.is_empty() {
+            return Err(Error::Mls("the group has no onion relay".into()));
+        }
         sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
         self.refresh_sync()?;
         self.key_package_publish(identity, true).await?;
@@ -1195,10 +1201,17 @@ impl Core {
         self.store()?.identity_pubkey(id)?;
         vault::unlock(&self.vault_path(), pass)?;
         let done = self.store()?.identity_delete(id);
-        // Even if the checkpoint after the commit failed: its connections must stop.
-        self.refresh_sync()?;
+        // Even if the checkpoint after the commit failed: its connections must stop and its
+        // group secrets must go once the row is gone.
+        let synced = self.refresh_sync();
+        if matches!(
+            self.store()?.identity_pubkey(id),
+            Err(Error::NoSuchIdentity)
+        ) {
+            self.session.as_mut().ok_or(Error::Locked)?.mls.remove(id)?;
+        }
         done?;
-        self.session.as_mut().ok_or(Error::Locked)?.mls.remove(id)
+        synced
     }
 
     /// Add the key in a NIP-49 `ncryptsec` as a new identity. `pass` is the passphrase it was
@@ -1306,6 +1319,25 @@ mod tests {
         assert!(!fs::read(&db).unwrap().starts_with(b"SQLite format 3\0"));
         core.delete_identity(id.id, &pass).unwrap();
         assert!(!db.exists());
+    }
+
+    #[tokio::test]
+    async fn mls_state_of_a_gone_identity_is_swept_at_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path().join("ungov")).unwrap();
+        let pass = SecretString::from("pw");
+        core.create(&pass, vault::FLOOR).unwrap();
+        let id = core.identity_create(None).unwrap();
+        let mls = dir.path().join("ungov/mls");
+        fs::create_dir_all(&mls).unwrap();
+        // Left behind by a delete interrupted before `Mls::remove`.
+        let stray = mls.join(format!("{}.db", id.id + 1));
+        let kept = mls.join(format!("{}.db", id.id));
+        fs::write(&stray, b"x").unwrap();
+        fs::write(&kept, b"x").unwrap();
+        core.lock().await;
+        core.unlock(&pass).unwrap();
+        assert!(!stray.exists() && kept.exists());
     }
 
     #[tokio::test]

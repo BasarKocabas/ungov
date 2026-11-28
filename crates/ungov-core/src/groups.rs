@@ -117,6 +117,25 @@ impl Mls {
         Ok(self.engines.get_mut(&identity).expect("inserted above"))
     }
 
+    /// Delete the MLS state of identities that no longer exist: a crash or an error between
+    /// `identity_delete` and [`Mls::remove`] must not leave a deleted identity's groups behind.
+    pub fn sweep(&mut self, keep: &[i64]) -> Result<(), Error> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let id = name
+                .to_str()
+                .and_then(|n| n.split('.').next()?.parse::<i64>().ok());
+            if let Some(id) = id.filter(|id| !keep.contains(id)) {
+                self.remove(id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Close and delete an identity's MLS state (identity.delete).
     pub fn remove(&mut self, identity: i64) -> Result<(), Error> {
         self.engines.remove(&identity);
