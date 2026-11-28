@@ -105,6 +105,7 @@
 - Task 3 invariant review fixes: received group events verified before they are queued, the queue capped by bytes too; Groups catch-ups page past floods of events in one second and keep what arrived before a timeout; a routing change onto another identity's group is not followed; one identity's or group's failure no longer stops `group_process` for the others; stored message tags capped.
 - Channels, store: `group_message.channel` (channel id of a chat message, `d` tag of app data) with the first schema migration; `group_messages` lists one channel's chat messages; `group_app_data` picks the newest app data event from a set of senders.
 - Channels, model (`ungov_core::channels`): the channel directory format (kind 30078, `d` `ungov/channels`) with strict limits; received messages carry their channel, and other app data is dropped.
+- Channels, core: `group_send` and `group_messages` take a channel; `group_channels` (the newest valid directory from a current admin), `group_channels_set`, `channel_add`, `channel_rename`, `channel_remove` (admins only) and `channel_create_private` (a new group of workspace members, listed by name and MLS group id); received directories are kept only when valid.
 
 ### Phase 3 — Client daemon and social basics
 

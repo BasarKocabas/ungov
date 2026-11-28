@@ -1074,26 +1074,55 @@ impl Core {
     }
 
     /// Send a chat message (inner kind 9, Marmot `foundation/application-messages.md`) to a
-    /// group, kept as our own copy. MDK holds it back while the group settles a change and
-    /// sends it at the epoch the group lands on.
+    /// channel of a group (`None`: the default channel), kept as our own copy. MDK holds it
+    /// back while the group settles a change and sends it at the epoch the group lands on.
     pub async fn group_send(
         &mut self,
         identity: i64,
         group_id: &[u8],
+        channel: Option<&str>,
         text: &str,
     ) -> Result<(), Error> {
-        use cgka_traits::engine::{SendIntent, SendResult};
         if text.is_empty() || text.len() > dm::MAX_TEXT {
             return Err(Error::Invalid("a message is 1 to 16384 bytes"));
         }
+        let channel = channel.unwrap_or_default();
+        let tags = if channel.is_empty() {
+            Vec::new()
+        } else {
+            // A private channel's messages go to its own group, not to the workspace.
+            let dir = self.group_channels(identity, group_id)?;
+            if dir.get(channel).is_none_or(|c| c.private_group.is_some()) {
+                return Err(Error::Invalid("no such channel in the group"));
+            }
+            vec![vec!["channel".to_owned(), channel.to_owned()]]
+        };
+        let at = now_ms() / 1000;
+        self.group_app_event(identity, group_id, groups::KIND_CHAT, tags, text, at)
+            .await
+    }
+
+    /// Send one inner app event to a group and keep our own copy; no checks beyond MDK's.
+    /// [`Core::group_send`] and [`Core::group_channels_set`] are the checked ways in; this is
+    /// public so tests can play a member that skips them (receivers never rely on them).
+    #[doc(hidden)]
+    pub async fn group_app_event(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: &str,
+        created_at: u64,
+    ) -> Result<(), Error> {
+        use cgka_traits::engine::{SendIntent, SendResult};
         let me = self.store()?.identity_pubkey(identity)?;
-        let created_at = now_ms() / 1000;
         let event = cgka_traits::app_event::MarmotAppEvent::new(
             me.to_hex(),
             created_at,
-            u64::from(groups::KIND_CHAT),
-            Vec::new(),
-            text,
+            u64::from(kind),
+            tags.clone(),
+            content,
         );
         let payload = event
             .encode()
@@ -1112,6 +1141,12 @@ impl Core {
             (None, SendResult::Queued { intent_id, .. }) => intent_id.as_slice().to_vec(),
             _ => return Err(Error::Mls("unexpected send result".into())),
         };
+        let channel = match kind {
+            groups::KIND_APP_DATA => groups::tag_value(&tags, "d"),
+            _ => groups::tag_value(&tags, "channel"),
+        }
+        .unwrap_or_default()
+        .to_owned();
         self.store()?.group_message_add(
             identity,
             &store::GroupMessage {
@@ -1119,14 +1154,216 @@ impl Core {
                 message_id,
                 sender: me.to_bytes().to_vec(),
                 epoch,
-                kind: groups::KIND_CHAT,
-                tags: Vec::new(),
-                content: text.to_owned(),
+                kind,
+                tags,
+                content: content.to_owned(),
                 created_at,
-                channel: String::new(),
+                channel,
             },
         )?;
         Ok(())
+    }
+
+    /// The group's current admins (MDK, from signed group state) and whether we are one.
+    fn group_admins(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<(Vec<[u8; 32]>, bool), Error> {
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id);
+        let me = keys.public_key().to_bytes();
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let admins = session
+            .mls
+            .engine(identity, &keys)?
+            .admin_pubkeys(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let admin = admins.contains(&me);
+        Ok((admins, admin))
+    }
+
+    /// The group's channel directory (guide 11.3 "Channels"): the newest valid one from a
+    /// current admin, chosen now, so members at the same epoch agree. Empty: only the default
+    /// channel.
+    pub fn group_channels(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<channels::Directory, Error> {
+        Ok(self
+            .group_directory(identity, group_id)?
+            .map(|(dir, _)| dir)
+            .unwrap_or_default())
+    }
+
+    /// The winning directory and its `created_at`.
+    fn group_directory(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<Option<(channels::Directory, u64)>, Error> {
+        let (admins, _) = self.group_admins(identity, group_id)?;
+        let found =
+            self.store()?
+                .group_app_data(identity, group_id, channels::DIRECTORY_D, &admins)?;
+        Ok(found.and_then(|m| Some((channels::Directory::decode(&m.content)?, m.created_at))))
+    }
+
+    /// Replace the group's channel directory (admins only).
+    pub async fn group_channels_set(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        dir: &channels::Directory,
+    ) -> Result<(), Error> {
+        let content = dir
+            .encode()
+            .ok_or(Error::Invalid("the channel directory breaks a limit"))?;
+        if !self.group_admins(identity, group_id)?.1 {
+            return Err(Error::Invalid("only a group admin can change its channels"));
+        }
+        // Later than the directory it replaces, even within one second: the newest wins.
+        let previous = self.group_directory(identity, group_id)?.map(|(_, at)| at);
+        let at = (now_ms() / 1000).max(previous.map_or(0, |at| at + 1));
+        let tags = vec![vec!["d".to_owned(), channels::DIRECTORY_D.to_owned()]];
+        self.group_app_event(
+            identity,
+            group_id,
+            groups::KIND_APP_DATA,
+            tags,
+            &content,
+            at,
+        )
+        .await
+    }
+
+    /// Change the directory with `edit` and publish it (admins only).
+    async fn group_channels_edit(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        edit: impl FnOnce(&mut channels::Directory) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut dir = self.group_channels(identity, group_id)?;
+        edit(&mut dir)?;
+        self.group_channels_set(identity, group_id, &dir).await
+    }
+
+    /// Add a channel to the group (admins only); yields its id.
+    pub async fn channel_add(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        name: &str,
+    ) -> Result<String, Error> {
+        self.channel_insert(identity, group_id, name, None).await
+    }
+
+    async fn channel_insert(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        name: &str,
+        private_group: Option<Vec<u8>>,
+    ) -> Result<String, Error> {
+        if !channels::name_ok(name) {
+            return Err(Error::Invalid("a channel name is 1 to 64 bytes"));
+        }
+        let id = channels::new_id()?;
+        let channel = channels::Channel {
+            id: id.clone(),
+            name: name.to_owned(),
+            private_group,
+        };
+        self.group_channels_edit(identity, group_id, |dir| {
+            dir.channels.push(channel);
+            Ok(())
+        })
+        .await?;
+        Ok(id)
+    }
+
+    /// Rename a channel (admins only).
+    pub async fn channel_rename(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        channel: &str,
+        name: &str,
+    ) -> Result<(), Error> {
+        if !channels::name_ok(name) {
+            return Err(Error::Invalid("a channel name is 1 to 64 bytes"));
+        }
+        self.group_channels_edit(identity, group_id, |dir| {
+            let c = dir
+                .channels
+                .iter_mut()
+                .find(|c| c.id == channel)
+                .ok_or(Error::Invalid("no such channel in the group"))?;
+            name.clone_into(&mut c.name);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove a channel from the directory (admins only). Its messages are kept, unlisted.
+    pub async fn channel_remove(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        channel: &str,
+    ) -> Result<(), Error> {
+        self.group_channels_edit(identity, group_id, |dir| {
+            let before = dir.channels.len();
+            dir.channels.retain(|c| c.id != channel);
+            if dir.channels.len() == before {
+                return Err(Error::Invalid("no such channel in the group"));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Create a private channel of a workspace (admins only): a new group of this identity and
+    /// `contacts`, who must all be workspace members, listed in the workspace directory by
+    /// name and MLS group id only (owner, 2026-11-28). Yields the channel id and the new
+    /// group's id.
+    pub async fn channel_create_private(
+        &mut self,
+        identity: i64,
+        workspace: &[u8],
+        name: &str,
+        contacts: &[String],
+    ) -> Result<(String, Vec<u8>), Error> {
+        use cgka_traits::engine::CgkaEngine;
+        if !channels::name_ok(name) {
+            return Err(Error::Invalid("a channel name is 1 to 64 bytes"));
+        }
+        if !self.group_admins(identity, workspace)?.1 {
+            return Err(Error::Invalid("only a group admin can change its channels"));
+        }
+        let (keys, group) = self.group_row(identity, workspace)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id);
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let members = session
+            .mls
+            .engine(identity, &keys)?
+            .members(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        for contact in contacts {
+            let (peer, _) = social::parse_contact(contact)?;
+            if !members.iter().any(|m| m.id.as_slice() == peer.to_bytes()) {
+                return Err(Error::Invalid(
+                    "a private channel's members must be in the workspace",
+                ));
+            }
+        }
+        let private = self.group_create(identity, name, contacts).await?;
+        let id = self
+            .channel_insert(identity, workspace, name, Some(private.clone()))
+            .await?;
+        Ok((id, private))
     }
 
     /// Remove members (MDK `RemoveMembers`, admins only), published before it applies.
@@ -1182,15 +1419,31 @@ impl Core {
         Ok(engine.epoch(&gid).map_err(|e| Error::Mls(e.to_string()))?.0)
     }
 
-    /// A group's newest messages, oldest first (at most `limit`, up to 500).
+    /// A channel's newest chat messages (`None`: the default channel), oldest first (at most
+    /// `limit`, up to 500).
     pub fn group_messages(
         &self,
         identity: i64,
         group_id: &[u8],
+        channel: Option<&str>,
         limit: usize,
     ) -> Result<Vec<store::GroupMessage>, Error> {
-        self.store()?
-            .group_messages(identity, group_id, "", limit.min(500))
+        self.store()?.group_messages(
+            identity,
+            group_id,
+            channel.unwrap_or_default(),
+            limit.min(500),
+        )
+    }
+
+    /// Whether this identity holds a copy of the group with this MLS group id (a private
+    /// channel's entry shows as joined).
+    pub fn group_joined(&self, identity: i64, group_id: &[u8]) -> Result<bool, Error> {
+        Ok(self
+            .store()?
+            .mls_groups(identity)?
+            .iter()
+            .any(|g| g.group_id == group_id))
     }
 
     /// Finish staged group changes whose commit a relay has now accepted: MDK applies it and

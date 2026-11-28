@@ -199,7 +199,7 @@ async fn settle(cores: &mut [&mut Core], what: &str, cond: impl Fn(&[&mut Core])
 }
 
 fn texts(core: &Core, id: &Identity, group: &[u8]) -> Vec<String> {
-    core.group_messages(id.id, group, 100)
+    core.group_messages(id.id, group, None, 100)
         .unwrap()
         .into_iter()
         .map(|m| m.content)
@@ -229,7 +229,7 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
     assert_eq!(accept_one(&mut b, &bob).await, group);
     assert_eq!(accept_one(&mut c, &carol).await, group);
 
-    a.group_send(alice.id, &group, "hello from alice")
+    a.group_send(alice.id, &group, None, "hello from alice")
         .await
         .unwrap();
     settle(&mut [&mut a, &mut b, &mut c], "alice's message", |cs| {
@@ -237,7 +237,9 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
             && has(cs[2], &carol, &group, "hello from alice")
     })
     .await;
-    b.group_send(bob.id, &group, "hi, bob here").await.unwrap();
+    b.group_send(bob.id, &group, None, "hi, bob here")
+        .await
+        .unwrap();
     settle(&mut [&mut a, &mut b, &mut c], "bob's message", |cs| {
         has(cs[0], &alice, &group, "hi, bob here") && has(cs[2], &carol, &group, "hi, bob here")
     })
@@ -251,7 +253,7 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
     })
     .await;
     assert_eq!(accept_one(&mut d, &dave).await, group);
-    a.group_send(alice.id, &group, "welcome dave")
+    a.group_send(alice.id, &group, None, "welcome dave")
         .await
         .unwrap();
     settle(&mut [&mut a, &mut b, &mut c, &mut d], "dave reads", |cs| {
@@ -280,7 +282,9 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
         },
     )
     .await;
-    a.group_send(alice.id, &group, "after carol").await.unwrap();
+    a.group_send(alice.id, &group, None, "after carol")
+        .await
+        .unwrap();
     settle(
         &mut [&mut a, &mut b, &mut c, &mut d],
         "the rest read",
@@ -330,7 +334,7 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
     let group = a.group_create(alice.id, "g", &invited).await.unwrap();
     assert_eq!(accept_one(&mut b, &bob).await, group);
     assert_eq!(accept_one(&mut c, &carol).await, group);
-    a.group_send(alice.id, &group, "ready").await.unwrap();
+    a.group_send(alice.id, &group, None, "ready").await.unwrap();
     settle(&mut [&mut a, &mut b, &mut c], "everyone ready", |cs| {
         has(cs[1], &bob, &group, "ready")
             && has(cs[2], &carol, &group, "ready")
@@ -349,10 +353,10 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
             .all(|c| c.store().unwrap().mls_pending_all().unwrap().is_empty())
     })
     .await;
-    a.group_send(alice.id, &group, "after the race")
+    a.group_send(alice.id, &group, None, "after the race")
         .await
         .unwrap();
-    b.group_send(bob.id, &group, "bob after the race")
+    b.group_send(bob.id, &group, None, "bob after the race")
         .await
         .unwrap();
     settle(&mut [&mut a, &mut b], "alice and bob agree", |cs| {
@@ -397,7 +401,7 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
     let epoch = a.group_epoch(alice.id, &group).unwrap();
     assert_eq!(b.group_epoch(bob.id, &group).unwrap(), epoch);
     assert_eq!(c.group_epoch(carol.id, &group).unwrap(), epoch);
-    c.group_send(carol.id, &group, "carol is back")
+    c.group_send(carol.id, &group, None, "carol is back")
         .await
         .unwrap();
     settle(&mut [&mut a, &mut b, &mut c], "carol is read", |cs| {

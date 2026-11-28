@@ -462,10 +462,13 @@ pub fn message(
         .collect();
     let kind = u16::try_from(event.kind).ok()?;
     let channel = match kind {
-        // Only the channel directory is app data we read; other `d` tags are dropped.
+        // Only the channel directory is app data we read, and only a valid one is kept (so an
+        // admin's broken directory cannot hide the valid one before it); the rest is dropped.
         KIND_APP_DATA => {
             let d = tag_value(&tags, "d")?;
-            (d == crate::channels::DIRECTORY_D).then(|| d.to_owned())?
+            let valid = d == crate::channels::DIRECTORY_D
+                && crate::channels::Directory::decode(&content).is_some();
+            valid.then(|| d.to_owned())?
         }
         _ => tag_value(&tags, "channel").unwrap_or_default().to_owned(),
     };
@@ -749,7 +752,12 @@ mod tests {
         let mid = MessageId::new(vec![2; 32]);
         let sender = MemberId::new(vec![3; 32]);
         let parse = |kind: u64, tags: Vec<Vec<String>>| {
-            let ev = MarmotAppEvent::new("03".repeat(32), 5, kind, tags, "c");
+            let content = if kind == 30078 {
+                r#"{"v":1,"channels":[]}"#
+            } else {
+                "c"
+            };
+            let ev = MarmotAppEvent::new("03".repeat(32), 5, kind, tags, content);
             message(&gid, &mid, &sender, 1, &ev.encode().unwrap()).map(|m| m.channel)
         };
         let tag = |n: &str, v: &str| vec![vec![n.to_string(), v.to_string()]];
@@ -761,6 +769,17 @@ mod tests {
         );
         assert_eq!(parse(30078, tag("d", "other")), None, "other app data");
         assert_eq!(parse(30078, Vec::new()), None, "no d tag");
+        let broken = MarmotAppEvent::new(
+            "03".repeat(32),
+            5,
+            30078,
+            tag("d", crate::channels::DIRECTORY_D),
+            "{}",
+        );
+        assert!(
+            message(&gid, &mid, &sender, 1, &broken.encode().unwrap()).is_none(),
+            "invalid directory"
+        );
     }
 
     #[tokio::test]
