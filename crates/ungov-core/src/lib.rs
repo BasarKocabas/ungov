@@ -141,6 +141,8 @@ pub enum ProfileFetch {
 
 /// How long an opened profile's fetch counts as fresh.
 const PROFILE_FETCH_FRESH: std::time::Duration = std::time::Duration::from_secs(600);
+/// Received kind 445 events handed to MDK per `group_process` call; the rest wait for the next.
+const GROUP_BATCH: usize = 500;
 
 impl Core {
     /// Use `dir` for the vault and databases, creating it with mode 0700.
@@ -1005,7 +1007,8 @@ impl Core {
         let requirements = engine
             .invite_key_package_requirements(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
-        let (kps, inboxes) = groups::members(
+        // `members` checks each has an inbox; `publish` addresses the welcomes to them.
+        let (kps, _) = groups::members(
             &sync::engine::lock(&session.store),
             &peers,
             &requirements,
@@ -1027,34 +1030,14 @@ impl Core {
         else {
             return Err(Error::Mls("unexpected invite result".into()));
         };
-        let commit = nostr::event::Event::from_json(&msg.payload)
-            .map_err(|_| Error::Mls("the commit is not a Nostr event".into()))?;
-        let welcomes = groups::addressed(&welcomes, &inboxes)?;
-        let mut store = sync::engine::lock(&session.store);
-        store.mls_pending_add(
+        groups::publish(
+            &mut sync::engine::lock(&session.store),
             identity,
-            pending.as_u64(),
-            &group.group_id,
-            &commit.id,
-            &welcomes,
-        )?;
-        let now = now_ms();
-        for url in &group.relays {
-            let relay = store.relay_row(url)?;
-            let at = now
-                + sync::outbox::uniform_ms(
-                    self.policy.preset.private_delay(),
-                    &mut sync::outbox::os_rng,
-                );
-            store.outbox_add(
-                identity,
-                sync::isolation::Class::Groups.as_str(),
-                relay.id,
-                &commit,
-                at,
-            )?;
-        }
-        Ok(())
+            &group,
+            &msg,
+            Some((pending, &welcomes)),
+            self.policy.preset,
+        )
     }
 
     /// Finish staged group changes whose commit a relay has now accepted: MDK applies it and
@@ -1103,6 +1086,146 @@ impl Core {
         Ok(settled)
     }
 
+    /// Hand received kind 445 events to MDK and act on what it reports (Marmot
+    /// `protocol-core/inbound-processing.md`, `convergence.md`): decrypted messages are
+    /// stored, withdrawn ones marked, groups this identity left or was removed from are
+    /// forgotten, a group's whole history is fetched again when an epoch is missing, and what
+    /// MDK must publish is queued. MDK settles competing commits itself; this only runs its
+    /// convergence passes when they are due. Run after store changes and when the returned
+    /// delay is over.
+    pub async fn group_process(&mut self) -> Result<Option<std::time::Duration>, Error> {
+        use cgka_traits::engine::{CgkaEngine, GroupEvent};
+        use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
+        use cgka_traits::types::GroupId;
+        let rows = self.store()?.mls_inbox_take(GROUP_BATCH)?;
+        let mut identities: std::collections::BTreeSet<i64> = rows.iter().map(|r| r.0).collect();
+        {
+            let store = self.store()?;
+            for i in store.identity_list()? {
+                if !store.mls_groups(i.id)?.is_empty() {
+                    identities.insert(i.id);
+                }
+            }
+        }
+        let preset = self.policy.preset;
+        let (mut next, mut resync): (Option<u64>, bool) = (None, false);
+        for identity in identities {
+            let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            let engine = session.mls.engine(identity, &keys)?;
+            for (_, id, raw) in rows.iter().filter(|r| r.0 == identity) {
+                // Verify before trust (INV-8): the signature, then MDK's own checks.
+                let msg = nostr::event::Event::from_json(raw)
+                    .ok()
+                    .filter(|e| e.verify().is_ok())
+                    .and_then(|e| {
+                        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok()
+                    })
+                    .and_then(|e| e.to_transport_message().ok());
+                let outcome = match msg {
+                    Some(m) => engine.ingest(m).await.ok(),
+                    None => None,
+                };
+                let mut store = sync::engine::lock(&session.store);
+                let missing = match outcome {
+                    // An epoch is missing: fetch the history. A refused one must come again.
+                    Some(IngestOutcome::TransportDeferred {
+                        group_id,
+                        lineage: DeferralLineage::Uncontested,
+                    })
+                    | Some(IngestOutcome::ResourceRefused { group_id, .. }) => Some(group_id),
+                    _ => None,
+                };
+                if let Some(gid) = missing {
+                    let group = store.mls_groups(identity)?.into_iter();
+                    if let Some(g) = group.into_iter().find(|g| g.group_id == gid.as_slice()) {
+                        store.mls_backfill_set(identity, &g.nostr_group_id, true)?;
+                    }
+                }
+                store.mls_inbox_remove(identity, id)?;
+            }
+            let groups = sync::engine::lock(&session.store).mls_groups(identity)?;
+            let mut due = engine.drain_pending_convergence_groups();
+            for g in &groups {
+                let gid = GroupId::new(g.group_id.clone());
+                if !due.contains(&gid) {
+                    due.push(gid);
+                }
+            }
+            for gid in due {
+                let Some(group) = groups.iter().find(|g| g.group_id == gid.as_slice()) else {
+                    continue;
+                };
+                match engine.prepare_convergence_cutoff_delay_ms(&gid) {
+                    Ok(Some(0)) => {
+                        let results = engine
+                            .advance_convergence(&gid)
+                            .await
+                            .map_err(|e| Error::Mls(e.to_string()))?;
+                        let mut store = sync::engine::lock(&session.store);
+                        for r in &results {
+                            groups::publish_result(&mut store, identity, group, r, preset)?;
+                        }
+                    }
+                    Ok(Some(ms)) => next = Some(next.map_or(ms, |n| n.min(ms))),
+                    _ => {}
+                }
+            }
+            let mut store = sync::engine::lock(&session.store);
+            for auto in engine.drain_auto_publish() {
+                if let Some(group) = groups::group_of(&groups, &auto.msg) {
+                    let staged = Some((auto.pending, auto.welcomes.as_slice()));
+                    groups::publish(&mut store, identity, group, &auto.msg, staged, preset)?;
+                }
+            }
+            for msg in engine.drain_auto_proposals() {
+                if let Some(group) = groups::group_of(&groups, &msg) {
+                    groups::publish(&mut store, identity, group, &msg, None, preset)?;
+                }
+            }
+            for event in engine.drain_events() {
+                match event {
+                    GroupEvent::MessageReceived {
+                        group_id,
+                        message_id,
+                        sender,
+                        epoch,
+                        payload,
+                        ..
+                    } => {
+                        if let Some(m) =
+                            groups::message(&group_id, &message_id, &sender, epoch.0, &payload)
+                        {
+                            store.group_message_add(identity, &m)?;
+                        }
+                    }
+                    GroupEvent::AppMessageInvalidated { message_id, .. } => {
+                        store.group_message_invalidate(identity, message_id.as_slice())?;
+                    }
+                    GroupEvent::LocalGroupCopyTerminated { group_id, .. } => {
+                        resync |= store.mls_group_remove(identity, group_id.as_slice())?;
+                    }
+                    _ => {}
+                }
+            }
+            // Routing may rotate with a commit (`nostr-routing-v1.md`): follow the new `h`.
+            for g in &groups {
+                if let Ok(now) = groups::routing(engine, &GroupId::new(g.group_id.clone()))
+                    && !now.relays.is_empty()
+                {
+                    resync |= store.mls_group_routing(identity, &now)?;
+                }
+            }
+        }
+        if resync {
+            self.refresh_sync()?;
+        }
+        if rows.len() == GROUP_BATCH {
+            next = Some(0);
+        }
+        Ok(next.map(std::time::Duration::from_millis))
+    }
+
     /// Invitations waiting for an answer (owner, 2026-11-28: never joined on arrival).
     pub fn group_invites(&self, identity: i64) -> Result<Vec<store::Invite>, Error> {
         self.store()?.mls_invites(identity)
@@ -1117,7 +1240,6 @@ impl Core {
         identity: i64,
         wrap_id: &EventId,
     ) -> Result<Vec<u8>, Error> {
-        use cgka_traits::app_components::{NOSTR_ROUTING_COMPONENT_ID, decode_nostr_routing_v1};
         use cgka_traits::engine::CgkaEngine;
         let (keys, raw) = {
             let store = self.store()?;
@@ -1134,25 +1256,9 @@ impl Core {
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
         let joined = engine.join_welcome(msg).await;
-        let row = joined.and_then(|gid| {
-            let routing = engine.app_component(&gid, NOSTR_ROUTING_COMPONENT_ID)?;
-            Ok((gid, routing))
-        });
         sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
-        let (gid, routing) = row.map_err(|e| Error::Mls(e.to_string()))?;
-        let routing = routing
-            .ok_or_else(|| Error::Mls("the group has no Nostr routing".into()))
-            .and_then(|b| decode_nostr_routing_v1(&b).map_err(Error::Mls))?;
-        let group = store::GroupRow {
-            group_id: gid.as_slice().to_vec(),
-            nostr_group_id: routing.nostr_group_id,
-            relays: routing
-                .relays
-                .iter()
-                .filter_map(|u| u.trim_end_matches('/').parse().ok())
-                .take(groups::MAX_GROUP_RELAYS)
-                .collect(),
-        };
+        let gid = joined.map_err(|e| Error::Mls(e.to_string()))?;
+        let group = groups::routing(engine, &gid)?;
         let refused = if group.relays.is_empty() {
             Some(Error::Mls("the group has no onion relay".into()))
         } else if sync::engine::lock(&session.store).mls_group_held_elsewhere(

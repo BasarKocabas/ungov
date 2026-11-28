@@ -99,6 +99,7 @@
 - Two identities of one vault in one group (owner, INV-6): accepting an invitation to a group another identity of the vault is in is refused (`LinksIdentities`); the joined copy is forgotten and the key package replaced.
 - Group store (task 3): `mls_inbox` (kind 445s from Groups connections waiting for MDK, at most 10,000 per identity), `mls_backfill` (groups whose relay history is wanted), `group_message` (decrypted messages; withdrawn ones are marked, not shown); a group's `h` and relays can be updated when routing rotates.
 - Groups sessions receive (task 3): each follows kind 445 with the `h` tags of its identity's groups on that relay (whole history first, then from an hour before the last catch-up, then live) and queues what arrives for MDK; it publishes only between subscriptions.
+- MDK ingest (task 3): `Core::group_process` hands queued kind 445s to MDK (signature checked first), stores decrypted messages, marks withdrawn ones, forgets groups whose copy MDK ended, asks the Groups sessions for a group's whole history when an epoch is missing, queues what MDK publishes on its own (auto commits through publish-before-apply, proposals), runs convergence passes when due and follows routing rotation. The daemon runs it with the commit check, after store changes and when MDK's convergence window ends.
 
 ### Phase 3 — Client daemon and social basics
 

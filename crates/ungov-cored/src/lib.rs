@@ -1133,12 +1133,15 @@ impl Daemon {
     }
 
     /// Staged group changes are applied once a relay accepted their commit, and their
-    /// welcomes sent (`Core::group_publish_check`): checked once now (a restart may find them
-    /// done) and after store changes, which include every outbox update.
+    /// welcomes sent (`Core::group_publish_check`); received group events go to MDK
+    /// (`Core::group_process`). Both run once now (a restart may find work done or waiting),
+    /// after store changes (every outbox update and received event) and when MDK's
+    /// convergence window ends.
     fn settle_group_commits(self: &Arc<Self>, s: &State) {
         let (me, round) = (self.clone(), s.round);
         let mut changes = s.core.changes();
         tokio::spawn(async move {
+            let mut due;
             loop {
                 {
                     let mut st = me.state.lock().await;
@@ -1150,10 +1153,23 @@ impl Daemon {
                         Err(e) => tracing::warn!(error = %e, "group commit not settled"),
                         Ok(_) => {}
                     }
+                    due = match st.core.group_process().await {
+                        Err(ungov_core::Error::Locked) => return,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "group events not processed");
+                            None
+                        }
+                        Ok(due) => due,
+                    };
                     changes.mark_unchanged();
                 }
-                if changes.changed().await.is_err() {
-                    return;
+                // MDK's convergence window, or more received events than one batch.
+                let wait = due.unwrap_or(std::time::Duration::MAX);
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() {
+                        return;
+                    },
+                    _ = tokio::time::sleep(wait) => {}
                 }
                 tokio::time::sleep(GROUP_CHECK_SETTLE).await;
             }

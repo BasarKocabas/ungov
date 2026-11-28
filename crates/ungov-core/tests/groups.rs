@@ -104,6 +104,11 @@ async fn create_invite_and_join_through_the_relay() {
         !b.store().unwrap().mls_inbox_take(10).unwrap().is_empty()
     })
     .await;
+    b.group_process().await.unwrap();
+    assert!(
+        b.store().unwrap().mls_inbox_take(10).unwrap().is_empty(),
+        "handed to MDK"
+    );
 
     // The commit travelled on a Groups connection: never authenticated, only kind 445 from
     // keys that are none of ours.

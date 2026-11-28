@@ -19,17 +19,19 @@ use cgka_engine::key_package::{KeyPackageRequirements, key_package_metadata};
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::GroupRecoveryMessage;
 use cgka_traits::app_components::{
-    AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
-    encode_nostr_routing_v1,
+    AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, decode_nostr_routing_v1,
+    default_group_components, encode_nostr_routing_v1,
 };
-use cgka_traits::engine::{KeyPackage, WelcomeMetadata};
+use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::engine::{KeyPackage, SendResult, WelcomeMetadata};
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::PeeledMessage;
 use cgka_traits::peeler::{GroupMessageMetadata, PreparedGroupMessage, TransportPeeler};
-use cgka_traits::transport::{EncryptedPayload, TransportMessage};
-use cgka_traits::types::{MemberId, MessageId};
+use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
+use cgka_traits::types::{GroupId, MemberId, MessageId};
 use hkdf::Hkdf;
 use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
 use nostr::key::{Keys, PublicKey};
@@ -43,7 +45,7 @@ use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
 
 use crate::Error;
-use crate::store::{GroupRow, Store};
+use crate::store::{GroupMessage, GroupRow, Store};
 use crate::sync::isolation::Class;
 use crate::sync::outbox::Draft;
 use crate::sync::outbox::uniform_ms;
@@ -295,6 +297,157 @@ pub fn members(
         kps.extend(chosen);
     }
     Ok((kps, inboxes))
+}
+
+/// Queue a kind 445 for every relay of a group on its identity's Groups sessions, each copy
+/// with its own delay, as invites do.
+pub fn queue_event(
+    store: &mut Store,
+    identity: i64,
+    relays: &[OnionUrl],
+    event: &Event,
+    preset: Preset,
+) -> Result<(), Error> {
+    let now = crate::sync::engine::now_ms();
+    for url in relays {
+        let relay = store.relay_row(url)?;
+        let at = now + uniform_ms(preset.private_delay(), &mut crate::sync::outbox::os_rng);
+        store.outbox_add(identity, Class::Groups.as_str(), relay.id, event, at)?;
+    }
+    Ok(())
+}
+
+/// Queue what MDK asks to publish for `group`. A commit (with any welcomes) waits in
+/// `mls_pending` until a relay accepts it (publish-before-apply); messages and proposals are
+/// only sent. Welcomes MDK regenerates go to the inboxes we hold for their recipients.
+pub fn publish(
+    store: &mut Store,
+    identity: i64,
+    group: &GroupRow,
+    msg: &TransportMessage,
+    staged: Option<(PendingStateRef, &[TransportMessage])>,
+    preset: Preset,
+) -> Result<(), Error> {
+    let event = Event::from_json(&msg.payload)
+        .map_err(|_| Error::Mls("a group event is not a Nostr event".into()))?;
+    if let Some((pending, welcomes)) = staged {
+        let mut inboxes = Inboxes::new();
+        for w in welcomes {
+            let to = Event::from_json(&w.payload)
+                .ok()
+                .and_then(|wrap| wrap.tags.public_keys().next());
+            if let Some(to) = to {
+                let mut inbox = store.inbox_relays(&to)?;
+                inbox.truncate(crate::dm::MAX_INBOXES);
+                inboxes.insert(to, inbox);
+            }
+        }
+        let welcomes = addressed(welcomes, &inboxes)?;
+        store.mls_pending_add(
+            identity,
+            pending.as_u64(),
+            &group.group_id,
+            &event.id,
+            &welcomes,
+        )?;
+    }
+    queue_event(store, identity, &group.relays, &event, preset)
+}
+
+/// Queue one result of `send` or `advance_convergence`: commits staged, messages and proposals
+/// sent; nothing for a send MDK keeps queued. Yields the transport id of an application message.
+pub fn publish_result(
+    store: &mut Store,
+    identity: i64,
+    group: &GroupRow,
+    result: &SendResult,
+    preset: Preset,
+) -> Result<Option<MessageId>, Error> {
+    match result {
+        SendResult::GroupEvolution {
+            msg,
+            welcomes,
+            pending,
+        } => publish(
+            store,
+            identity,
+            group,
+            msg,
+            Some((*pending, welcomes)),
+            preset,
+        )
+        .map(|()| None),
+        SendResult::ApplicationMessage { msg, .. } => {
+            publish(store, identity, group, msg, None, preset)?;
+            Ok(Some(msg.id.clone()))
+        }
+        SendResult::Proposal { msg } => {
+            publish(store, identity, group, msg, None, preset).map(|()| None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The group a kind 445 from MDK belongs to, by its transport group id (the `h` tag).
+pub fn group_of<'a>(groups: &'a [GroupRow], msg: &TransportMessage) -> Option<&'a GroupRow> {
+    match &msg.envelope {
+        TransportEnvelope::GroupMessage { transport_group_id } => groups
+            .iter()
+            .find(|g| g.nostr_group_id.as_slice() == transport_group_id.as_slice()),
+        TransportEnvelope::Welcome { .. } => None,
+    }
+}
+
+/// The group's `h` and relays as its routing component says now (onion URLs only, P-7, at
+/// most [`MAX_GROUP_RELAYS`]).
+pub fn routing(engine: &MlsEngine, gid: &GroupId) -> Result<GroupRow, Error> {
+    use cgka_traits::engine::CgkaEngine;
+    let bytes = engine
+        .app_component(gid, NOSTR_ROUTING_COMPONENT_ID)
+        .map_err(|e| Error::Mls(e.to_string()))?
+        .ok_or_else(|| Error::Mls("the group has no Nostr routing".into()))?;
+    let routing = decode_nostr_routing_v1(&bytes).map_err(Error::Mls)?;
+    Ok(GroupRow {
+        group_id: gid.as_slice().to_vec(),
+        nostr_group_id: routing.nostr_group_id,
+        relays: routing
+            .relays
+            .iter()
+            .filter_map(|u| u.trim_end_matches('/').parse().ok())
+            .take(MAX_GROUP_RELAYS)
+            .collect(),
+    })
+}
+
+/// A decrypted application message as stored: MDK's inner app event (Marmot
+/// `foundation/application-messages.md`). `None` if it does not decode or its kind is out of
+/// range; the content is cut to [`crate::dm::MAX_TEXT`] bytes.
+pub fn message(
+    group_id: &GroupId,
+    message_id: &MessageId,
+    sender: &MemberId,
+    epoch: u64,
+    payload: &[u8],
+) -> Option<GroupMessage> {
+    let event = MarmotAppEvent::decode(payload).ok()?;
+    let mut content = event.content;
+    if content.len() > crate::dm::MAX_TEXT {
+        let mut end = crate::dm::MAX_TEXT;
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        content.truncate(end);
+    }
+    Some(GroupMessage {
+        group_id: group_id.as_slice().to_vec(),
+        message_id: message_id.as_slice().to_vec(),
+        sender: sender.as_slice().to_vec(),
+        epoch,
+        kind: u16::try_from(event.kind).ok()?,
+        tags: event.tags,
+        content,
+        created_at: event.created_at,
+    })
 }
 
 /// Each welcome gift wrap (as JSON) with its recipient's inbox relays: what
