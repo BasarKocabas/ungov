@@ -15,9 +15,11 @@ use clap::{Parser, Subcommand};
 use secrecy::SecretString;
 use serde_json::Value;
 use ungov_ipc::{
-    AuthorPage, ChangePassphrase, Client, Contact, DmRef, DmSend, EventRef, FeedPage,
-    IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityRef, KeyRef, NoParams,
-    NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef,
+    AuthorPage, ChangePassphrase, ChannelAdd, ChannelPrivate, ChannelRef, ChannelRename, Client,
+    Contact, DmRef, DmSend, EventRef, FeedPage, GroupCreate, GroupMembers, GroupPage, GroupRef,
+    GroupSend, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityRef,
+    InviteRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet,
+    RelayAdd, RelayRef,
 };
 use zeroize::Zeroizing;
 
@@ -88,6 +90,12 @@ enum Cmd {
     /// can read every message sent to or from it.
     #[command(subcommand)]
     Dm(Dm),
+    /// Group chats (MLS, forward secrecy). A group is named by the id `group list` shows.
+    #[command(subcommand)]
+    Group(Group),
+    /// Channels of a group. The default channel is always there and has no id.
+    #[command(subcommand)]
+    Channel(Channel),
     /// Development commands that bypass the client daemon.
     #[cfg(feature = "dev")]
     #[command(subcommand)]
@@ -165,6 +173,106 @@ enum Dm {
     Show { identity: i64, peer: String },
     /// The identity's conversations, newest first.
     List { identity: i64 },
+}
+
+/// Members are `npub`, hex or `nprofile`.
+#[derive(Subcommand)]
+enum Group {
+    /// The identity's groups.
+    List {
+        identity: i64,
+    },
+    /// A new group of the identity (its only admin) and up to 20 members.
+    Create {
+        identity: i64,
+        name: String,
+        members: Vec<String>,
+    },
+    /// Add members (admins only).
+    Invite {
+        identity: i64,
+        group: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+    },
+    /// Remove members (admins only).
+    Remove {
+        identity: i64,
+        group: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+    },
+    Members {
+        identity: i64,
+        group: String,
+    },
+    /// Invitations waiting for an answer.
+    Invites {
+        identity: i64,
+    },
+    Accept {
+        identity: i64,
+        invite: String,
+    },
+    /// Forget an invitation; the inviter is not told.
+    Decline {
+        identity: i64,
+        invite: String,
+    },
+    Leave {
+        identity: i64,
+        group: String,
+    },
+    /// Send a message, read from stdin (never an argument, so it stays out of shell history).
+    Send {
+        identity: i64,
+        group: String,
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// The newest messages of a channel (default: the default channel).
+    Show {
+        identity: i64,
+        group: String,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+
+/// Changing channels is for the group's admins.
+#[derive(Subcommand)]
+enum Channel {
+    List {
+        identity: i64,
+        group: String,
+    },
+    Add {
+        identity: i64,
+        group: String,
+        name: String,
+    },
+    Rename {
+        identity: i64,
+        group: String,
+        channel: String,
+        name: String,
+    },
+    Remove {
+        identity: i64,
+        group: String,
+        channel: String,
+    },
+    /// A private channel: a separate group of the identity and these workspace members,
+    /// listed in the workspace by name and a lock.
+    Private {
+        identity: i64,
+        group: String,
+        name: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -440,6 +548,8 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
         }
         Cmd::Dm(Dm::Show { identity, peer }) => c.call("dm.list", &DmRef { identity, peer })?,
         Cmd::Dm(Dm::List { identity }) => c.call("dm.conversations", &IdentityRef { identity })?,
+        Cmd::Group(g) => group(&mut c, g)?,
+        Cmd::Channel(ch) => channel(&mut c, ch)?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {
             identity,
@@ -459,6 +569,149 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
         )?,
         #[cfg(feature = "dev")]
         Cmd::Dev(_) => unreachable!("handled in main"),
+    })
+}
+
+fn group(c: &mut Client, cmd: Group) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(match cmd {
+        Group::List { identity } => c.call("group.list", &IdentityRef { identity })?,
+        Group::Create {
+            identity,
+            name,
+            members,
+        } => c.call(
+            "group.create",
+            &GroupCreate {
+                identity,
+                name,
+                members,
+            },
+        )?,
+        Group::Invite {
+            identity,
+            group,
+            members,
+        } => c.call(
+            "group.invite",
+            &GroupMembers {
+                identity,
+                group,
+                members,
+            },
+        )?,
+        Group::Remove {
+            identity,
+            group,
+            members,
+        } => c.call(
+            "group.remove",
+            &GroupMembers {
+                identity,
+                group,
+                members,
+            },
+        )?,
+        Group::Members { identity, group } => {
+            c.call("group.members", &GroupRef { identity, group })?
+        }
+        Group::Invites { identity } => c.call("group.invites", &IdentityRef { identity })?,
+        Group::Accept { identity, invite } => {
+            c.call("group.accept", &InviteRef { identity, invite })?
+        }
+        Group::Decline { identity, invite } => {
+            c.call("group.decline", &InviteRef { identity, invite })?
+        }
+        Group::Leave { identity, group } => c.call("group.leave", &GroupRef { identity, group })?,
+        Group::Send {
+            identity,
+            group,
+            channel,
+        } => {
+            let text = read_message()?;
+            c.call(
+                "group.send",
+                &GroupSend {
+                    identity,
+                    group,
+                    channel,
+                    text,
+                },
+            )?
+        }
+        Group::Show {
+            identity,
+            group,
+            channel,
+            limit,
+        } => c.call(
+            "group.messages",
+            &GroupPage {
+                identity,
+                group,
+                channel,
+                limit,
+            },
+        )?,
+    })
+}
+
+fn channel(c: &mut Client, cmd: Channel) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(match cmd {
+        Channel::List { identity, group } => {
+            c.call("channel.list", &GroupRef { identity, group })?
+        }
+        Channel::Add {
+            identity,
+            group,
+            name,
+        } => c.call(
+            "channel.add",
+            &ChannelAdd {
+                identity,
+                group,
+                name,
+            },
+        )?,
+        Channel::Rename {
+            identity,
+            group,
+            channel,
+            name,
+        } => c.call(
+            "channel.rename",
+            &ChannelRename {
+                identity,
+                group,
+                channel,
+                name,
+            },
+        )?,
+        Channel::Remove {
+            identity,
+            group,
+            channel,
+        } => c.call(
+            "channel.remove",
+            &ChannelRef {
+                identity,
+                group,
+                channel,
+            },
+        )?,
+        Channel::Private {
+            identity,
+            group,
+            name,
+            members,
+        } => c.call(
+            "channel.create_private",
+            &ChannelPrivate {
+                identity,
+                group,
+                name,
+                members,
+            },
+        )?,
     })
 }
 
@@ -484,5 +737,40 @@ fn main() -> ExitCode {
             eprintln!("ungov-cli: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("ungov-cli").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn group_and_channel_commands_parse() {
+        let a = parse(&["group", "create", "1", "team", "npub1a", "npub1b"]).unwrap();
+        assert!(matches!(
+            a.cmd,
+            Cmd::Group(Group::Create { identity: 1, ref name, ref members })
+                if name == "team" && members.len() == 2
+        ));
+        let a = parse(&["group", "send", "1", "ab", "--channel", "cd"]).unwrap();
+        assert!(matches!(
+            a.cmd,
+            Cmd::Group(Group::Send { ref channel, .. }) if channel.as_deref() == Some("cd")
+        ));
+        assert!(
+            parse(&["group", "send", "1", "ab", "the text"]).is_err(),
+            "message text is never an argument"
+        );
+        assert!(parse(&["group", "invite", "1", "ab"]).is_err(), "no member");
+        assert!(
+            parse(&["channel", "private", "1", "ab", "board"]).is_err(),
+            "no member"
+        );
+        let a = parse(&["channel", "rename", "1", "ab", "cd", "studio"]).unwrap();
+        assert!(matches!(a.cmd, Cmd::Channel(Channel::Rename { .. })));
     }
 }

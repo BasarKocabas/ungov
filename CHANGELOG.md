@@ -113,6 +113,7 @@
 - Leaving a group works (task 5, found by the IPC test): engines now advertise SelfRemove (proposal type `0x000a`, Required, as MDK's own app does), without which MDK could not commit a leave (`UnsupportedProposalType`); and `group_process` keeps a wakeup armed for MDK's scheduled SelfRemove auto-commit (mdk#1736), so a leave in a quiet group no longer waits for an unrelated commit. Core tests now cover leaving after a removal and in a quiet group.
 - Group reads (task 5): `Core::group_list` / `group_summary` (name, epoch, members, admins from MDK's signed group state); `group_messages` yields a `more` flag and refuses a group the identity does not hold; invite and remove are refused locally for non-admins, with 1 to 20 members per call.
 - Daemon group and channel methods (task 5): `group.list`, `group.members`, `group.create`, `group.invite`, `group.remove`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.list`, `channel.add`, `channel.rename`, `channel.remove`, `channel.create_private`. Contact lookups are waited on and welcomes and key packages mined without the state lock (a welcome miner task per round; `relay.add` publishes its key package after answering).
+- `ungov-cli` (task 5): `group list|create|invite|remove|members|invites|accept|decline|leave|send|show` and `channel list|add|rename|remove|private`; message text is read from stdin, as for `dm send`.
 
 ### Phase 3 — Client daemon and social basics
 
