@@ -104,9 +104,12 @@ async fn create_invite_and_join_through_the_relay() {
         !b.store().unwrap().mls_inbox_take(10).unwrap().is_empty()
     })
     .await;
+    // Carol's post-join self-update may arrive meanwhile: check the events queued before.
+    let queued: Vec<_> = b.store().unwrap().mls_inbox_take(10).unwrap();
     b.group_process().await.unwrap();
+    let left = b.store().unwrap().mls_inbox_take(100).unwrap();
     assert!(
-        b.store().unwrap().mls_inbox_take(10).unwrap().is_empty(),
+        queued.iter().all(|q| left.iter().all(|l| l.1 != q.1)),
         "handed to MDK"
     );
 
@@ -281,4 +284,90 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
         "{:?}",
         texts(&c, &carol, &group)
     );
+}
+
+/// Guide 7 / phase 6 harness item: kind 445 travels only on unauthenticated connections
+/// carrying nothing else, never signed by one of our keys; gift wraps (welcomes) each on a
+/// connection of their own (Oneshot).
+fn assert_classes(net: &Net, ours: &[nostr::key::PublicKey]) {
+    for conn in net.relays[0].conns() {
+        if conn.events.iter().any(|e| e.1 == 445) {
+            assert!(conn.auth.is_none(), "{conn:?}");
+            assert!(
+                conn.events
+                    .iter()
+                    .all(|e| e.1 == 445 && !ours.contains(&e.0)),
+                "{conn:?}"
+            );
+        }
+        if conn.events.iter().any(|e| e.1 == 1059) {
+            assert!(conn.auth.is_none() && conn.events.len() == 1, "{conn:?}");
+        }
+    }
+}
+
+/// Phase 6 acceptance: two members commit at the same time and every member ends on the same
+/// state; a member offline meanwhile catches up when it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn competing_commits_converge_and_an_offline_member_catches_up() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
+    let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
+    let group = a.group_create(alice.id, "g", &invited).await.unwrap();
+    assert_eq!(accept_one(&mut b, &bob).await, group);
+    assert_eq!(accept_one(&mut c, &carol).await, group);
+    a.group_send(alice.id, &group, "ready").await.unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "everyone ready", |cs| {
+        has(cs[1], &bob, &group, "ready")
+            && has(cs[2], &carol, &group, "ready")
+            && cs
+                .iter()
+                .all(|c| c.store().unwrap().mls_pending_all().unwrap().is_empty())
+    })
+    .await;
+
+    c.stop_sync().await;
+    // Both stage a commit on the same epoch before either sees the other's.
+    a.group_rotate(alice.id, &group).await.unwrap();
+    b.group_rotate(bob.id, &group).await.unwrap();
+    settle(&mut [&mut a, &mut b], "both commits settled", |cs| {
+        cs.iter()
+            .all(|c| c.store().unwrap().mls_pending_all().unwrap().is_empty())
+    })
+    .await;
+    a.group_send(alice.id, &group, "after the race")
+        .await
+        .unwrap();
+    b.group_send(bob.id, &group, "bob after the race")
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b], "alice and bob agree", |cs| {
+        has(cs[1], &bob, &group, "after the race")
+            && has(cs[0], &alice, &group, "bob after the race")
+    })
+    .await;
+
+    c.start_sync(net.transport.clone(), cfg()).unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "carol catches up", |cs| {
+        has(cs[2], &carol, &group, "after the race")
+            && has(cs[2], &carol, &group, "bob after the race")
+    })
+    .await;
+    let epoch = a.group_epoch(alice.id, &group).unwrap();
+    assert_eq!(b.group_epoch(bob.id, &group).unwrap(), epoch);
+    assert_eq!(c.group_epoch(carol.id, &group).unwrap(), epoch);
+    c.group_send(carol.id, &group, "carol is back")
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "carol is read", |cs| {
+        has(cs[0], &alice, &group, "carol is back") && has(cs[1], &bob, &group, "carol is back")
+    })
+    .await;
+    assert_classes(&net, &[alice.pubkey, bob.pubkey, carol.pubkey]);
 }

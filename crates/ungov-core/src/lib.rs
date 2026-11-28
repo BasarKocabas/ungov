@@ -1158,6 +1158,27 @@ impl Core {
         .map(drop)
     }
 
+    /// Rotate this identity's key material in a group (a self-update commit, guide 11.3 "key
+    /// rotation"), published before it applies.
+    pub async fn group_rotate(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        use cgka_traits::engine::SendIntent;
+        self.group_intent(identity, group_id, |group_id| SendIntent::SelfUpdate {
+            group_id,
+        })
+        .await
+        .map(drop)
+    }
+
+    /// The group's MLS epoch on this identity's copy.
+    pub fn group_epoch(&mut self, identity: i64, group_id: &[u8]) -> Result<u64, Error> {
+        use cgka_traits::engine::CgkaEngine;
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id);
+        Ok(engine.epoch(&gid).map_err(|e| Error::Mls(e.to_string()))?.0)
+    }
+
     /// A group's newest messages, oldest first (at most `limit`, up to 500).
     pub fn group_messages(
         &self,
@@ -1223,7 +1244,7 @@ impl Core {
     /// convergence passes when they are due. Run after store changes and when the returned
     /// delay is over.
     pub async fn group_process(&mut self) -> Result<Option<std::time::Duration>, Error> {
-        use cgka_traits::engine::{CgkaEngine, GroupEvent};
+        use cgka_traits::engine::{CgkaEngine, GroupEvent, SendResult};
         use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
         use cgka_traits::types::GroupId;
         let rows = self.store()?.mls_inbox_take(GROUP_BATCH)?;
@@ -1285,19 +1306,51 @@ impl Core {
                 let Some(group) = groups.iter().find(|g| g.group_id == gid.as_slice()) else {
                     continue;
                 };
-                match engine.prepare_convergence_cutoff_delay_ms(&gid) {
-                    Ok(Some(0)) => {
-                        let results = engine
-                            .advance_convergence(&gid)
-                            .await
-                            .map_err(|e| Error::Mls(e.to_string()))?;
-                        let mut store = sync::engine::lock(&session.store);
-                        for r in &results {
-                            groups::publish_result(&mut store, identity, group, r, preset)?;
-                        }
+                // A pass is due, events MDK parked (they arrived before the epoch they need)
+                // may be readable now, or sends MDK held back may go out. Each pass retries
+                // the parked events; nothing else does.
+                let mut ready = false;
+                for delay in [
+                    engine.prepare_convergence_cutoff_delay_ms(&gid).ok(),
+                    engine.deferred_peel_cutoff_delay_ms(&gid).ok(),
+                ] {
+                    match delay.flatten() {
+                        Some(0) => ready = true,
+                        Some(ms) => next = Some(next.map_or(ms, |n| n.min(ms))),
+                        None => {}
                     }
-                    Ok(Some(ms)) => next = Some(next.map_or(ms, |n| n.min(ms))),
-                    _ => {}
+                }
+                ready = ready || engine.has_queued_outbound_intents(&gid).unwrap_or(false);
+                if !ready {
+                    continue;
+                }
+                let results = engine
+                    .advance_convergence(&gid)
+                    .await
+                    .map_err(|e| Error::Mls(e.to_string()))?;
+                for r in &results {
+                    groups::publish_result(
+                        &mut sync::engine::lock(&session.store),
+                        identity,
+                        group,
+                        r,
+                        preset,
+                    )?;
+                    // shortcut: a released send is retired once it is in the outbox, which
+                    // retries it per relay; MDK's own retry (`retry_queued_outbound_intent`)
+                    // is not used. Revisit if a group's relays all refuse messages for long.
+                    let msg = match r {
+                        SendResult::ApplicationMessage { msg, .. }
+                        | SendResult::Proposal { msg } => Some(msg),
+                        _ => None,
+                    };
+                    if let Some((_, intent)) =
+                        msg.and_then(|m| engine.regenerated_queued_intent_for_message(&m.id))
+                    {
+                        engine
+                            .confirm_queued_outbound_intent(&intent)
+                            .map_err(|e| Error::Mls(e.to_string()))?;
+                    }
                 }
             }
             let mut store = sync::engine::lock(&session.store);
