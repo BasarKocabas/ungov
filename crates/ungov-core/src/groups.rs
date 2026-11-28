@@ -421,6 +421,11 @@ pub fn routing(engine: &MlsEngine, gid: &GroupId) -> Result<GroupRow, Error> {
     })
 }
 
+/// Most tags kept of a received group message.
+pub const MAX_TAGS: usize = 32;
+/// Most bytes of tag values kept of a received group message.
+pub const MAX_TAG_BYTES: usize = 4096;
+
 /// A decrypted application message as stored: MDK's inner app event (Marmot
 /// `foundation/application-messages.md`). `None` if it does not decode or its kind is out of
 /// range; the content is cut to [`crate::dm::MAX_TEXT`] bytes.
@@ -440,13 +445,26 @@ pub fn message(
         }
         content.truncate(end);
     }
+    // Tags are kept while they fit: at most MAX_TAGS, MAX_TAG_BYTES in all.
+    let mut left = MAX_TAG_BYTES;
+    let tags = event
+        .tags
+        .into_iter()
+        .take(MAX_TAGS)
+        .take_while(|t| {
+            let n: usize = t.iter().map(String::len).sum();
+            let fits = n <= left;
+            left = left.saturating_sub(n);
+            fits
+        })
+        .collect();
     Some(GroupMessage {
         group_id: group_id.as_slice().to_vec(),
         message_id: message_id.as_slice().to_vec(),
         sender: sender.as_slice().to_vec(),
         epoch,
         kind: u16::try_from(event.kind).ok()?,
-        tags: event.tags,
+        tags,
         content,
         created_at: event.created_at,
     })

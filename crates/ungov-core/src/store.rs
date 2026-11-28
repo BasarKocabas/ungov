@@ -420,6 +420,17 @@ pub struct RelayRow {
 pub const MAX_ERROR: usize = 200;
 /// Kind 445 events queued for MDK per identity; more wait on the relay for the next catch-up.
 pub const MAX_MLS_INBOX: i64 = 10_000;
+/// What [`Store::mls_group_follow`] did with a group's new routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    Unchanged,
+    Moved,
+    /// Another identity of the vault holds the new `h`; the routing was not followed.
+    LinksIdentities,
+}
+
+/// Most bytes of kind 445 waiting for MDK per identity (events are up to 1 MiB each).
+pub const MAX_MLS_INBOX_BYTES: i64 = 64 << 20;
 
 /// How a relay is doing for one identity, from local records only (no probes).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -881,10 +892,14 @@ impl Store {
         )?)
     }
 
-    /// Point a group at its current `h` and relays (routing may rotate with a commit).
-    pub fn mls_group_routing(&mut self, identity: i64, group: &GroupRow) -> Result<bool, Error> {
+    /// Point a group at its current `h` and relays (routing may rotate with a commit), unless
+    /// another identity of this vault holds that `h` (INV-6): then nothing changes.
+    pub fn mls_group_follow(&mut self, identity: i64, group: &GroupRow) -> Result<Follow, Error> {
+        if self.mls_group_held_elsewhere(identity, &group.group_id, &group.nostr_group_id)? {
+            return Ok(Follow::LinksIdentities);
+        }
         let relays: Vec<String> = group.relays.iter().map(|u| u.to_string()).collect();
-        Ok(self.conn.execute(
+        let moved = self.conn.execute(
             "UPDATE mls_group SET nostr_group_id = ?3, relays = ?4
              WHERE identity_id = ?1 AND group_id = ?2 AND (nostr_group_id <> ?3 OR relays <> ?4)",
             params![
@@ -893,7 +908,12 @@ impl Store {
                 group.nostr_group_id.as_slice(),
                 relays.join("\n")
             ],
-        )? > 0)
+        )? > 0;
+        Ok(if moved {
+            Follow::Moved
+        } else {
+            Follow::Unchanged
+        })
     }
 
     /// Forget a group this identity is no longer in. Its messages stay.
@@ -904,34 +924,53 @@ impl Store {
         )? > 0)
     }
 
-    /// Queue a kind 445 for MDK. `false` if it is queued already or the queue is full (it is
-    /// fetched again with the next catch-up).
+    /// Queue a kind 445 for MDK. `false` if it is queued already or the queue is full
+    /// ([`MAX_MLS_INBOX`] events or [`MAX_MLS_INBOX_BYTES`]; it is fetched again with the next
+    /// catch-up).
     pub fn mls_inbox_add(&mut self, identity: i64, event: &Event) -> Result<bool, Error> {
+        let raw = event.as_json();
         Ok(self.conn.execute(
             "INSERT OR IGNORE INTO mls_inbox (identity_id, event_id, raw, created_at)
-             SELECT ?1, ?2, ?3, ?4 WHERE (SELECT COUNT(*) FROM mls_inbox WHERE identity_id = ?1) < ?5",
+             SELECT ?1, ?2, ?3, ?4 FROM (SELECT COUNT(*) AS n, COALESCE(SUM(length(raw)), 0) AS b
+               FROM mls_inbox WHERE identity_id = ?1)
+             WHERE n < ?5 AND b + length(?3) <= ?6",
             params![
                 identity,
                 event.id.as_bytes().as_slice(),
-                event.as_json(),
+                raw,
                 event.created_at.as_secs() as i64,
-                MAX_MLS_INBOX
+                MAX_MLS_INBOX,
+                MAX_MLS_INBOX_BYTES
             ],
         )? > 0)
     }
 
-    /// Queued kind 445s of every identity, oldest first.
-    pub fn mls_inbox_take(&self, limit: usize) -> Result<Vec<(i64, EventId, String)>, Error> {
+    /// Identities with kind 445s waiting for MDK.
+    pub fn mls_inbox_identities(&self) -> Result<Vec<i64>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT identity_id FROM mls_inbox")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One identity's queued kind 445s in the order they arrived (MDK sequences them; the
+    /// sender's own `created_at` is not trusted for order).
+    pub fn mls_inbox_take(
+        &self,
+        identity: i64,
+        limit: usize,
+    ) -> Result<Vec<(EventId, String)>, Error> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT identity_id, event_id, raw FROM mls_inbox ORDER BY created_at, event_id LIMIT ?",
+            "SELECT event_id, raw FROM mls_inbox WHERE identity_id = ? ORDER BY rowid LIMIT ?",
         )?;
-        let rows = stmt.query_map([limit as i64], |r| {
-            Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?))
+        let rows = stmt.query_map(params![identity, limit as i64], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?))
         })?;
         rows.map(|row| {
-            let (identity, id, raw) = row?;
+            let (id, raw) = row?;
             let id = EventId::from_slice(&id).map_err(|_| Error::BadDatabase)?;
-            Ok((identity, id, raw))
+            Ok((id, raw))
         })
         .collect()
     }
@@ -1798,14 +1837,24 @@ mod tests {
         assert!(s.mls_inbox_add(a.id, &early).unwrap());
         assert!(!s.mls_inbox_add(a.id, &early).unwrap(), "queued once");
         let ids: Vec<_> = s
-            .mls_inbox_take(10)
+            .mls_inbox_take(a.id, 10)
             .unwrap()
             .into_iter()
-            .map(|r| r.1)
+            .map(|r| r.0)
             .collect();
-        assert_eq!(ids, vec![early.id, late.id], "oldest first");
+        assert_eq!(
+            ids,
+            vec![late.id, early.id],
+            "in arrival order, not by created_at"
+        );
+        assert_eq!(s.mls_inbox_identities().unwrap(), vec![a.id]);
+        let b = s.identity_create(None, 1).unwrap();
+        assert!(
+            s.mls_inbox_take(b.id, 10).unwrap().is_empty(),
+            "per identity"
+        );
         s.mls_inbox_remove(a.id, &early.id).unwrap();
-        assert_eq!(s.mls_inbox_take(10).unwrap().len(), 1);
+        assert_eq!(s.mls_inbox_take(a.id, 10).unwrap().len(), 1);
 
         let h = [7; 32];
         s.mls_backfill_set(a.id, &h, true).unwrap();
@@ -1825,10 +1874,31 @@ mod tests {
             relays: vec![relay],
         };
         s.mls_group_add(a.id, &g, 1).unwrap();
-        assert!(!s.mls_group_routing(a.id, &g).unwrap(), "unchanged");
+        assert_eq!(s.mls_group_follow(a.id, &g).unwrap(), Follow::Unchanged);
         g.nostr_group_id = [8; 32];
-        assert!(s.mls_group_routing(a.id, &g).unwrap());
+        assert_eq!(s.mls_group_follow(a.id, &g).unwrap(), Follow::Moved);
         assert_eq!(s.mls_groups(a.id).unwrap(), vec![g.clone()]);
+        // A rotation onto the `h` another identity of the vault follows is not followed
+        // (INV-6): it would link the two by timing.
+        let other = GroupRow {
+            group_id: vec![2],
+            nostr_group_id: [5; 32],
+            relays: g.relays.clone(),
+        };
+        s.mls_group_add(b.id, &other, 1).unwrap();
+        let onto = GroupRow {
+            nostr_group_id: other.nostr_group_id,
+            ..g.clone()
+        };
+        assert_eq!(
+            s.mls_group_follow(a.id, &onto).unwrap(),
+            Follow::LinksIdentities
+        );
+        assert_eq!(
+            s.mls_groups(a.id).unwrap(),
+            vec![g.clone()],
+            "kept as it was"
+        );
 
         let m = |id: u8, at| GroupMessage {
             group_id: g.group_id.clone(),

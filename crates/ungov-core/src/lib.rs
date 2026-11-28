@@ -141,8 +141,9 @@ pub enum ProfileFetch {
 
 /// How long an opened profile's fetch counts as fresh.
 const PROFILE_FETCH_FRESH: std::time::Duration = std::time::Duration::from_secs(600);
-/// Received kind 445 events handed to MDK per `group_process` call; the rest wait for the next.
-const GROUP_BATCH: usize = 500;
+/// Received kind 445 events of one identity handed to MDK per `group_process` call; the rest
+/// wait for the next. Small, as the daemon holds its state lock meanwhile.
+const GROUP_BATCH: usize = 100;
 
 impl Core {
     /// Use `dir` for the vault and databases, creating it with mode 0700.
@@ -1243,12 +1244,9 @@ impl Core {
     /// MDK must publish is queued. MDK settles competing commits itself; this only runs its
     /// convergence passes when they are due. Run after store changes and when the returned
     /// delay is over.
-    pub async fn group_process(&mut self) -> Result<Option<std::time::Duration>, Error> {
-        use cgka_traits::engine::{CgkaEngine, GroupEvent, SendResult};
-        use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
-        use cgka_traits::types::GroupId;
-        let rows = self.store()?.mls_inbox_take(GROUP_BATCH)?;
-        let mut identities: std::collections::BTreeSet<i64> = rows.iter().map(|r| r.0).collect();
+    pub async fn group_process(&mut self) -> Result<GroupPass, Error> {
+        let mut identities: std::collections::BTreeSet<i64> =
+            self.store()?.mls_inbox_identities()?.into_iter().collect();
         {
             let store = self.store()?;
             for i in store.identity_list()? {
@@ -1257,155 +1255,176 @@ impl Core {
                 }
             }
         }
-        let preset = self.policy.preset;
-        let (mut next, mut resync): (Option<u64>, bool) = (None, false);
+        // One identity's failure (a hostile group, a broken copy) must not hold up the others:
+        // each is processed, and the first error is reported with the deadline.
+        let (mut next, mut resync, mut failed) = (None, false, None);
         for identity in identities {
-            let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
-            let session = self.session.as_mut().ok_or(Error::Locked)?;
-            let engine = session.mls.engine(identity, &keys)?;
-            for (_, id, raw) in rows.iter().filter(|r| r.0 == identity) {
-                // Verify before trust (INV-8): the signature, then MDK's own checks.
-                let msg = nostr::event::Event::from_json(raw)
-                    .ok()
-                    .filter(|e| e.verify().is_ok())
-                    .and_then(|e| {
-                        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok()
-                    })
-                    .and_then(|e| e.to_transport_message().ok());
-                let outcome = match msg {
-                    Some(m) => engine.ingest(m).await.ok(),
-                    None => None,
-                };
-                let mut store = sync::engine::lock(&session.store);
-                let missing = match outcome {
-                    // An epoch is missing: fetch the history. A refused one must come again.
-                    Some(IngestOutcome::TransportDeferred {
-                        group_id,
-                        lineage: DeferralLineage::Uncontested,
-                    })
-                    | Some(IngestOutcome::ResourceRefused { group_id, .. }) => Some(group_id),
-                    _ => None,
-                };
-                if let Some(gid) = missing {
-                    let group = store.mls_groups(identity)?.into_iter();
-                    if let Some(g) = group.into_iter().find(|g| g.group_id == gid.as_slice()) {
-                        store.mls_backfill_set(identity, &g.nostr_group_id, true)?;
-                    }
-                }
-                store.mls_inbox_remove(identity, id)?;
-            }
-            let groups = sync::engine::lock(&session.store).mls_groups(identity)?;
-            let mut due = engine.drain_pending_convergence_groups();
-            for g in &groups {
-                let gid = GroupId::new(g.group_id.clone());
-                if !due.contains(&gid) {
-                    due.push(gid);
-                }
-            }
-            for gid in due {
-                let Some(group) = groups.iter().find(|g| g.group_id == gid.as_slice()) else {
-                    continue;
-                };
-                // A pass is due, events MDK parked (they arrived before the epoch they need)
-                // may be readable now, or sends MDK held back may go out. Each pass retries
-                // the parked events; nothing else does.
-                let mut ready = false;
-                for delay in [
-                    engine.prepare_convergence_cutoff_delay_ms(&gid).ok(),
-                    engine.deferred_peel_cutoff_delay_ms(&gid).ok(),
-                ] {
-                    match delay.flatten() {
-                        Some(0) => ready = true,
-                        Some(ms) => next = Some(next.map_or(ms, |n| n.min(ms))),
-                        None => {}
-                    }
-                }
-                ready = ready || engine.has_queued_outbound_intents(&gid).unwrap_or(false);
-                if !ready {
-                    continue;
-                }
-                let results = engine
-                    .advance_convergence(&gid)
-                    .await
-                    .map_err(|e| Error::Mls(e.to_string()))?;
-                for r in &results {
-                    groups::publish_result(
-                        &mut sync::engine::lock(&session.store),
-                        identity,
-                        group,
-                        r,
-                        preset,
-                    )?;
-                    // shortcut: a released send is retired once it is in the outbox, which
-                    // retries it per relay; MDK's own retry (`retry_queued_outbound_intent`)
-                    // is not used. Revisit if a group's relays all refuse messages for long.
-                    let msg = match r {
-                        SendResult::ApplicationMessage { msg, .. }
-                        | SendResult::Proposal { msg } => Some(msg),
-                        _ => None,
-                    };
-                    if let Some((_, intent)) =
-                        msg.and_then(|m| engine.regenerated_queued_intent_for_message(&m.id))
-                    {
-                        engine
-                            .confirm_queued_outbound_intent(&intent)
-                            .map_err(|e| Error::Mls(e.to_string()))?;
-                    }
-                }
-            }
-            let mut store = sync::engine::lock(&session.store);
-            for auto in engine.drain_auto_publish() {
-                if let Some(group) = groups::group_of(&groups, &auto.msg) {
-                    let staged = Some((auto.pending, auto.welcomes.as_slice()));
-                    groups::publish(&mut store, identity, group, &auto.msg, staged, preset)?;
-                }
-            }
-            for msg in engine.drain_auto_proposals() {
-                if let Some(group) = groups::group_of(&groups, &msg) {
-                    groups::publish(&mut store, identity, group, &msg, None, preset)?;
-                }
-            }
-            for event in engine.drain_events() {
-                match event {
-                    GroupEvent::MessageReceived {
-                        group_id,
-                        message_id,
-                        sender,
-                        epoch,
-                        payload,
-                        ..
-                    } => {
-                        if let Some(m) =
-                            groups::message(&group_id, &message_id, &sender, epoch.0, &payload)
-                        {
-                            store.group_message_add(identity, &m)?;
-                        }
-                    }
-                    GroupEvent::AppMessageInvalidated { message_id, .. } => {
-                        store.group_message_invalidate(identity, message_id.as_slice())?;
-                    }
-                    GroupEvent::LocalGroupCopyTerminated { group_id, .. } => {
-                        resync |= store.mls_group_remove(identity, group_id.as_slice())?;
-                    }
-                    _ => {}
-                }
-            }
-            // Routing may rotate with a commit (`nostr-routing-v1.md`): follow the new `h`.
-            for g in &groups {
-                if let Ok(now) = groups::routing(engine, &GroupId::new(g.group_id.clone()))
-                    && !now.relays.is_empty()
-                {
-                    resync |= store.mls_group_routing(identity, &now)?;
-                }
+            match self
+                .group_process_one(identity, &mut next, &mut resync)
+                .await
+            {
+                Err(Error::Locked) => return Err(Error::Locked),
+                Err(e) => failed = failed.or(Some(e)),
+                Ok(()) => {}
             }
         }
         if resync {
             self.refresh_sync()?;
         }
+        Ok(GroupPass {
+            due: next.map(std::time::Duration::from_millis),
+            failed,
+        })
+    }
+
+    /// [`Self::group_process`] for one identity: `next` takes the earliest convergence
+    /// deadline (0 if events are left over), `resync` whether its groups or routing changed.
+    async fn group_process_one(
+        &mut self,
+        identity: i64,
+        next: &mut Option<u64>,
+        resync: &mut bool,
+    ) -> Result<(), Error> {
+        use cgka_traits::engine::{CgkaEngine, GroupEvent};
+        use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
+        use cgka_traits::types::GroupId;
+        let rows = self.store()?.mls_inbox_take(identity, GROUP_BATCH)?;
         if rows.len() == GROUP_BATCH {
-            next = Some(0);
+            *next = Some(0);
         }
-        Ok(next.map(std::time::Duration::from_millis))
+        let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
+        let preset = self.policy.preset;
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        for (id, raw) in &rows {
+            // Verified on arrival (INV-5); checked again, then MDK's own checks.
+            let msg = nostr::event::Event::from_json(raw)
+                .ok()
+                .filter(|e| e.verify().is_ok())
+                .and_then(|e| {
+                    transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok()
+                })
+                .and_then(|e| e.to_transport_message().ok());
+            let outcome = match msg {
+                Some(m) => engine.ingest(m).await.ok(),
+                None => None,
+            };
+            let mut store = sync::engine::lock(&session.store);
+            let missing = match outcome {
+                // An epoch is missing: fetch the history. A refused one must come again.
+                Some(IngestOutcome::TransportDeferred {
+                    group_id,
+                    lineage: DeferralLineage::Uncontested,
+                })
+                | Some(IngestOutcome::ResourceRefused { group_id, .. }) => Some(group_id),
+                _ => None,
+            };
+            if let Some(gid) = missing {
+                let group = store.mls_groups(identity)?.into_iter();
+                if let Some(g) = group.into_iter().find(|g| g.group_id == gid.as_slice()) {
+                    store.mls_backfill_set(identity, &g.nostr_group_id, true)?;
+                }
+            }
+            store.mls_inbox_remove(identity, id)?;
+        }
+        let groups = sync::engine::lock(&session.store).mls_groups(identity)?;
+        let mut due = engine.drain_pending_convergence_groups();
+        for g in &groups {
+            let gid = GroupId::new(g.group_id.clone());
+            if !due.contains(&gid) {
+                due.push(gid);
+            }
+        }
+        // One group failing a pass does not stop the others; the first error is reported.
+        let mut failed = None;
+        for gid in due {
+            let Some(group) = groups.iter().find(|g| g.group_id == gid.as_slice()) else {
+                continue;
+            };
+            // A pass is due, events MDK parked (they arrived before the epoch they need)
+            // may be readable now, or sends MDK held back may go out. Each pass retries
+            // the parked events; nothing else does.
+            let mut ready = false;
+            for delay in [
+                engine.prepare_convergence_cutoff_delay_ms(&gid).ok(),
+                engine.deferred_peel_cutoff_delay_ms(&gid).ok(),
+            ] {
+                match delay.flatten() {
+                    Some(0) => ready = true,
+                    Some(ms) => *next = Some(next.map_or(ms, |n| n.min(ms))),
+                    None => {}
+                }
+            }
+            ready = ready || engine.has_queued_outbound_intents(&gid).unwrap_or(false);
+            if ready
+                && let Err(e) =
+                    converge(engine, &session.store, identity, group, &gid, preset).await
+            {
+                failed = failed.or(Some(e));
+            }
+        }
+        let mut store = sync::engine::lock(&session.store);
+        for auto in engine.drain_auto_publish() {
+            if let Some(group) = groups::group_of(&groups, &auto.msg) {
+                let staged = Some((auto.pending, auto.welcomes.as_slice()));
+                groups::publish(&mut store, identity, group, &auto.msg, staged, preset)?;
+            }
+        }
+        for msg in engine.drain_auto_proposals() {
+            if let Some(group) = groups::group_of(&groups, &msg) {
+                groups::publish(&mut store, identity, group, &msg, None, preset)?;
+            }
+        }
+        for event in engine.drain_events() {
+            match event {
+                GroupEvent::MessageReceived {
+                    group_id,
+                    message_id,
+                    sender,
+                    epoch,
+                    payload,
+                    ..
+                } => {
+                    if let Some(m) =
+                        groups::message(&group_id, &message_id, &sender, epoch.0, &payload)
+                    {
+                        store.group_message_add(identity, &m)?;
+                    }
+                }
+                GroupEvent::AppMessageInvalidated { message_id, .. } => {
+                    store.group_message_invalidate(identity, message_id.as_slice())?;
+                }
+                GroupEvent::LocalGroupCopyTerminated { group_id, .. } => {
+                    *resync |= store.mls_group_remove(identity, group_id.as_slice())?;
+                }
+                _ => {}
+            }
+        }
+        // Routing may rotate with a commit (`nostr-routing-v1.md`): follow the new `h`, unless
+        // another identity of this vault follows it (owner, 2026-11-28: two identities in one
+        // group would be linked by timing, INV-6). Such a group is forgotten here, as at accept.
+        for g in &groups {
+            let gid = GroupId::new(g.group_id.clone());
+            let Ok(now) = groups::routing(engine, &gid) else {
+                continue;
+            };
+            if now.relays.is_empty() {
+                continue;
+            }
+            match store.mls_group_follow(identity, &now)? {
+                store::Follow::Unchanged => {}
+                store::Follow::Moved => *resync = true,
+                store::Follow::LinksIdentities => {
+                    engine
+                        .forget_group_local(&gid)
+                        .map_err(|e| Error::Mls(e.to_string()))?;
+                    store.mls_group_remove(identity, &g.group_id)?;
+                    *resync = true;
+                    failed = failed.or(Some(Error::LinksIdentities));
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// Invitations waiting for an answer (owner, 2026-11-28: never joined on arrival).
@@ -1563,6 +1582,49 @@ impl Core {
         self.refresh_sync()?;
         Ok(id)
     }
+}
+
+/// What one [`Core::group_process`] run left: when to run again, and the first error an
+/// identity or group met (the others were processed all the same).
+#[derive(Debug)]
+pub struct GroupPass {
+    pub due: Option<std::time::Duration>,
+    pub failed: Option<Error>,
+}
+
+/// One convergence pass of a group (MDK `advance_convergence`), its results queued like a
+/// send's, and the sends it released retired.
+async fn converge(
+    engine: &mut groups::MlsEngine,
+    store: &sync::engine::SharedStore,
+    identity: i64,
+    group: &store::GroupRow,
+    gid: &cgka_traits::types::GroupId,
+    preset: ungov_proto::policy::Preset,
+) -> Result<(), Error> {
+    use cgka_traits::engine::{CgkaEngine, SendResult};
+    let results = engine
+        .advance_convergence(gid)
+        .await
+        .map_err(|e| Error::Mls(e.to_string()))?;
+    for r in &results {
+        groups::publish_result(&mut sync::engine::lock(store), identity, group, r, preset)?;
+        // shortcut: a released send is retired once it is in the outbox, which retries it per
+        // relay; MDK's own retry (`retry_queued_outbound_intent`) is not used. Revisit if a
+        // group's relays all refuse messages for long.
+        let msg = match r {
+            SendResult::ApplicationMessage { msg, .. } | SendResult::Proposal { msg } => Some(msg),
+            _ => None,
+        };
+        if let Some((_, intent)) =
+            msg.and_then(|m| engine.regenerated_queued_intent_for_message(&m.id))
+        {
+            engine
+                .confirm_queued_outbound_intent(&intent)
+                .map_err(|e| Error::Mls(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

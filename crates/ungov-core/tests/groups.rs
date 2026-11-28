@@ -5,6 +5,8 @@ mod harness;
 
 use std::time::Duration;
 
+use nostr::event::FinalizeEvent;
+
 use harness::{Net, wait_until};
 use secrecy::SecretString;
 use ungov_core::sync::EngineConfig;
@@ -101,15 +103,20 @@ async fn create_invite_and_join_through_the_relay() {
     assert_eq!(accept_one(&mut c, &carol).await, group);
     // Bob's Groups session follows the group: Alice's commit reaches his queue for MDK.
     wait_until("bob receives the commit", || {
-        !b.store().unwrap().mls_inbox_take(10).unwrap().is_empty()
+        !b.store()
+            .unwrap()
+            .mls_inbox_take(bob.id, 10)
+            .unwrap()
+            .is_empty()
     })
     .await;
     // Carol's post-join self-update may arrive meanwhile: check the events queued before.
-    let queued: Vec<_> = b.store().unwrap().mls_inbox_take(10).unwrap();
-    b.group_process().await.unwrap();
-    let left = b.store().unwrap().mls_inbox_take(100).unwrap();
+    let queued: Vec<_> = b.store().unwrap().mls_inbox_take(bob.id, 10).unwrap();
+    let pass = b.group_process().await.unwrap();
+    assert!(pass.failed.is_none(), "{:?}", pass.failed);
+    let left = b.store().unwrap().mls_inbox_take(bob.id, 100).unwrap();
     assert!(
-        queued.iter().all(|q| left.iter().all(|l| l.1 != q.1)),
+        queued.iter().all(|q| left.iter().all(|l| l.0 != q.0)),
         "handed to MDK"
     );
 
@@ -180,7 +187,8 @@ async fn settle(cores: &mut [&mut Core], what: &str, cond: impl Fn(&[&mut Core])
     for _ in 0..1200 {
         for c in cores.iter_mut() {
             c.group_publish_check().await.unwrap();
-            c.group_process().await.unwrap();
+            let pass = c.group_process().await.unwrap();
+            assert!(pass.failed.is_none(), "{:?}", pass.failed);
         }
         if cond(cores) {
             return;
@@ -352,6 +360,33 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
             && has(cs[0], &alice, &group, "bob after the race")
     })
     .await;
+
+    // Anyone who sees the `h` can post kind 445s with it: a flood of junk in one second,
+    // newer than everything, must not hide the real events from Carol's catch-up.
+    let h = c.store().unwrap().mls_groups(carol.id).unwrap()[0].nostr_group_id;
+    let key = ungov_transport::IsolationKey::from_bytes([43; 32]);
+    let mut conn =
+        ungov_core::sync::conn::RelayConn::open(net.transport.as_ref(), &net.relays[0].url, &key)
+            .await
+            .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let at = nostr::types::Timestamp::from_secs(now + 600);
+    let h: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    for i in 0..250 {
+        let junk = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(445), i.to_string())
+            .tag(nostr::event::Tag::parse(["h", &h]).unwrap())
+            .custom_created_at(at)
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        assert_eq!(
+            conn.publish(&junk.as_json(), &junk.id).await.unwrap(),
+            Ok(())
+        );
+    }
+    conn.close().await;
 
     c.start_sync(net.transport.clone(), cfg()).unwrap();
     settle(&mut [&mut a, &mut b, &mut c], "carol catches up", |cs| {

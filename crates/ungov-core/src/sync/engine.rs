@@ -403,8 +403,9 @@ async fn publish_row(
 /// Seconds a Groups catch-up reaches back before the last one started (clock skew between
 /// group members; kind 445 carries the sender's own time).
 const GROUP_OVERLAP: u64 = 3_600;
-/// Largest kind 445 queued for MDK (Marmot asks group relays to take 2 MiB events).
-const MAX_GROUP_EVENT: usize = 2_200_000;
+/// Largest kind 445 queued for MDK: the largest relay message a connection accepts. Marmot
+/// asks group relays to take 2 MiB events; ours stop at 1 MiB (DECISIONS, 11.3).
+const MAX_GROUP_EVENT: usize = crate::sync::conn::MAX_MESSAGE;
 
 /// One identity's Groups session on one relay (guide 11.3, section 7): publishes its queued
 /// kind 445 events and follows `kinds:[445] #h:[its groups on this relay]`, handing what
@@ -517,36 +518,62 @@ async fn groups_session(
     }
 }
 
-/// Every stored event matching `filter`, newest first in pages of [`FETCH_BATCH`], each
-/// handed to `take`.
+/// Kind 445s per catch-up page: few, as each may be up to [`crate::sync::conn::MAX_MESSAGE`].
+const GROUP_PAGE: usize = 100;
+/// Most distinct events one Groups catch-up hands over; the inbox holds far fewer
+/// ([`crate::store::MAX_MLS_INBOX`]).
+const MAX_GROUP_CATCHUP: usize = 100_000;
+
+/// Every stored event matching `filter`, newest first in pages of [`GROUP_PAGE`], each new
+/// one handed to `take`. A relay's `until` is inclusive, so a full page holding nothing new
+/// (many events in one second, as anyone who knows the `h` can post) moves on to the second
+/// before it instead of stopping there.
 async fn fetch_pages(
     conn: &mut RelayConn,
     filter: &Filter,
     take: &impl Fn(&str),
 ) -> Result<(), ConnError> {
     let mut until: Option<u64> = None;
+    let mut seen: HashSet<EventId> = HashSet::new();
     loop {
-        let mut page = filter.clone().limit(FETCH_BATCH);
+        let mut page = filter.clone().limit(GROUP_PAGE);
         if let Some(u) = until {
             page = page.until(nostr::types::Timestamp::from_secs(u));
         }
-        let raws = conn.fetch(&[page]).await?;
-        raws.iter().for_each(|raw| take(raw));
-        let oldest = raws
-            .iter()
-            .filter_map(|raw| Event::from_json(raw).ok())
-            .map(|e| e.created_at.as_secs())
-            .min();
-        match oldest {
-            // `until` is inclusive: a page of one second only would repeat forever.
-            Some(t) if raws.len() >= FETCH_BATCH && Some(t) != until => until = Some(t),
-            _ => return Ok(()),
+        let (mut fresh, mut oldest) = (0usize, None::<u64>);
+        let got = conn
+            .fetch_each(&[page], GROUP_PAGE, |raw| {
+                let Ok(e) = Event::from_json(raw) else {
+                    return;
+                };
+                let t = e.created_at.as_secs();
+                oldest = Some(oldest.map_or(t, |o: u64| o.min(t)));
+                if seen.len() < MAX_GROUP_CATCHUP && seen.insert(e.id) {
+                    fresh += 1;
+                    take(raw);
+                }
+            })
+            .await?;
+        let next = match oldest {
+            Some(t) if got >= GROUP_PAGE && seen.len() < MAX_GROUP_CATCHUP => {
+                if fresh == 0 {
+                    t.checked_sub(1)
+                } else {
+                    Some(t)
+                }
+            }
+            _ => None,
+        };
+        match next {
+            Some(n) => until = Some(n),
+            None => return Ok(()),
         }
     }
 }
 
 /// A kind 445 for one of `hs`, as Marmot shapes it (one `h` tag), not signed by the identity
-/// key and not oversized. The signature is checked when MDK takes it (`group_process`).
+/// key, not oversized, and with a valid ID and signature (INV-5: verified before it is
+/// stored, so a relay cannot fill the inbox with forgeries or shadow a real event's ID).
 fn group_event(raw: &str, pubkey: PublicKey, hs: &[[u8; 32]]) -> Option<Event> {
     if raw.len() > MAX_GROUP_EVENT {
         return None;
@@ -558,8 +585,9 @@ fn group_event(raw: &str, pubkey: PublicKey, hs: &[[u8; 32]]) -> Option<Event> {
         .filter(|t| t.as_slice().first().map(String::as_str) == Some("h"));
     let one = h.next()?.content()?.to_owned();
     let ours = hs.iter().any(|x| crate::vault::hex(x) == one);
-    (event.kind == KIND_GROUP_EVENT && event.pubkey != pubkey && ours && h.next().is_none())
-        .then_some(event)
+    let shaped =
+        event.kind == KIND_GROUP_EVENT && event.pubkey != pubkey && ours && h.next().is_none();
+    (shaped && event.verify().is_ok()).then_some(event)
 }
 
 /// Send due Oneshot rows (repair of others' events, DM wraps) of every identity: each on its
@@ -1083,6 +1111,9 @@ mod tests {
             !take(&ev(&me, 445, &[ours], "x")),
             "signed by the identity key"
         );
+        let forged =
+            ev(&other, 445, &[ours], "x").replace("\"content\":\"x\"", "\"content\":\"y\"");
+        assert!(!take(&forged), "ID and signature do not match the content");
         let big = "x".repeat(MAX_GROUP_EVENT);
         assert!(!take(&ev(&other, 445, &[ours], &big)), "oversized");
     }

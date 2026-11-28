@@ -30,7 +30,7 @@ pub const WAIT: Duration = Duration::from_secs(30);
 pub const MAX_FETCH: usize = 5_000;
 /// Largest relay message accepted: above our relays' `max_message_bytes`, far below the
 /// library default of 64 MiB, so a hostile relay cannot balloon memory.
-const MAX_MESSAGE: usize = 1 << 20;
+pub const MAX_MESSAGE: usize = 1 << 20;
 /// Negentropy frame limit, so our `NEG-MSG`s stay inside a relay's message limit.
 const NEG_FRAME: u64 = 60_000;
 
@@ -230,6 +230,44 @@ impl RelayConn {
         }
         self.send(json!(["CLOSE", sub])).await?;
         Ok(out)
+    }
+
+    /// Like [`Self::fetch`], but each stored event goes to `take` as it arrives, so what came
+    /// before a timeout is kept, and the deadline is renewed by every event: a slow relay
+    /// carrying large events (kind 445, up to [`MAX_MESSAGE`]) is not cut off while it
+    /// progresses. Yields the number of events, at most `limit`.
+    pub async fn fetch_each(
+        &mut self,
+        filters: &[Filter],
+        limit: usize,
+        mut take: impl FnMut(&str),
+    ) -> Result<usize, ConnError> {
+        let sub = self.sub_id();
+        let mut req = vec![json!("REQ"), json!(sub)];
+        req.extend(filters.iter().map(|f| json!(f)));
+        self.send(Value::Array(req)).await?;
+        let mut deadline = Instant::now() + 2 * WAIT;
+        let mut n = 0;
+        while n < limit {
+            let m = self.recv_by(deadline).await?;
+            if m.str(0).as_deref() != Some(sub.as_str()) {
+                continue;
+            }
+            match m.kind.as_str() {
+                "EVENT" => {
+                    if let Some(e) = m.rest.get(1) {
+                        take(e.get());
+                        n += 1;
+                        deadline = Instant::now() + 2 * WAIT;
+                    }
+                }
+                "EOSE" => break,
+                "CLOSED" => return Err(ConnError::Refused(m.str(1).unwrap_or_default())),
+                _ => {}
+            }
+        }
+        self.send(json!(["CLOSE", sub])).await?;
+        Ok(n)
     }
 
     /// NIP-77: `(have, need)` = IDs only we hold, IDs only the relay holds. `None` if the relay

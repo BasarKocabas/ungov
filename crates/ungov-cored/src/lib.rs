@@ -1159,7 +1159,12 @@ impl Daemon {
                             tracing::warn!(error = %e, "group events not processed");
                             None
                         }
-                        Ok(due) => due,
+                        Ok(pass) => {
+                            if let Some(e) = pass.failed {
+                                tracing::warn!(error = %e, "some group events not processed");
+                            }
+                            pass.due
+                        }
                     };
                     changes.mark_unchanged();
                 }
