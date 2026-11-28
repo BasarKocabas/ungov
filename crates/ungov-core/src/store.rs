@@ -881,6 +881,27 @@ impl Store {
         .transpose()
     }
 
+    /// Run `f` as one unit: everything it wrote stays, or nothing does (a savepoint, so it
+    /// nests inside other transactions).
+    pub fn atomically<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.conn.execute_batch("SAVEPOINT atomically")?;
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("RELEASE atomically")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO atomically; RELEASE atomically");
+                Err(e)
+            }
+        }
+    }
+
     /// Forget a released welcome; whether it was still there.
     pub fn group_welcome_remove(&mut self, id: i64) -> Result<bool, Error> {
         Ok(self

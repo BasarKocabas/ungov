@@ -705,7 +705,7 @@ Initial method set (extend per phase):
 | Follows | `follow.list`, `follow.add`, `follow.remove`, `mute.add`, `mute.remove` |
 | Feed | `feed.page`, `thread.get`, `note.publish`, `reaction.set`, `event.delete` |
 | DMs (phase 4) | `dm.conversations`, `dm.messages`, `dm.send` |
-| Groups (phase 6) | `group.list`, `group.create`, `group.invite`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.*` |
+| Groups (phase 6) | `group.list`, `group.members`, `group.create`, `group.invite`, `group.remove`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.list`, `channel.add`, `channel.rename`, `channel.remove`, `channel.create_private` |
 | Communities (phase 7) | `community.list`, `community.create`, `community.posts`, `community.post`, `community.moderate`, `community.view.set` |
 | Notifications | `status.changed`, `data.changed` (phase 5: one coalesced "the database changed"; per-topic ones such as `feed.updated`, `dm.message`, `group.message` when a client needs them) |
 

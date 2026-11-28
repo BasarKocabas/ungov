@@ -1872,6 +1872,12 @@ impl Core {
         Ok(None)
     }
 
+    /// Give up on a released welcome that could not be mined, so it does not hold up the
+    /// ones after it.
+    pub fn welcome_drop(&self, row: i64) -> Result<(), Error> {
+        self.store()?.group_welcome_remove(row).map(drop)
+    }
+
     /// Queue a mined welcome on Oneshot (see [`groups::finish_welcome`]).
     pub fn welcome_finish(&self, mined: groups::WelcomeMined) -> Result<(), Error> {
         groups::finish_welcome(
@@ -2362,6 +2368,12 @@ mod tests {
         let carol = b.identity_create(None).unwrap();
         b.relay_add(carol.id, &url(3), true, true, true).unwrap();
         b.key_package_refresh(carol.id).await.unwrap().unwrap();
+        // The step after the lookup checks again: a contact that is (now) another identity of
+        // this vault is refused before MDK sees it (INV-6).
+        assert!(matches!(
+            b.group_create_for(bob.id, "g", &[carol.pubkey]).await,
+            Err(Error::LinksIdentities)
+        ));
         for kind in [groups::KIND_KEY_PACKAGE, Kind::InboxRelays] {
             let ev = b
                 .store()

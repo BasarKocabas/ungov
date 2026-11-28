@@ -114,6 +114,7 @@
 - Group reads (task 5): `Core::group_list` / `group_summary` (name, epoch, members, admins from MDK's signed group state); `group_messages` yields a `more` flag and refuses a group the identity does not hold; invite and remove are refused locally for non-admins, with 1 to 20 members per call.
 - Daemon group and channel methods (task 5): `group.list`, `group.members`, `group.create`, `group.invite`, `group.remove`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.list`, `channel.add`, `channel.rename`, `channel.remove`, `channel.create_private`. Contact lookups are waited on and welcomes and key packages mined without the state lock (a welcome miner task per round; `relay.add` publishes its key package after answering).
 - `ungov-cli` (task 5): `group list|create|invite|remove|members|invites|accept|decline|leave|send|show` and `channel list|add|rename|remove|private`; message text is read from stdin, as for `dm send`.
+- Task 5 invariant review fixes: own identities refused again just before MDK; member counts, admin rights and private-channel membership checked before any relay read; welcome copies queued atomically and an unminable welcome dropped; one key package in flight per identity. Manual Tor script for phase 6 in `docs/TESTING.md`.
 
 ### Phase 3 — Client daemon and social basics
 

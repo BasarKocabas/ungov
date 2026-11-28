@@ -121,3 +121,104 @@ wraps in the compose box.
 |---|---|
 | In B, Settings → Wipe all data: a wrong passphrase, then the right one | Refused, then the app closes; `$T/b` keeps only the socket lock (no data, no config). |
 | Stop A's daemon (Ctrl+C), then the relay: `sudo systemctl stop ungov-relayd tor` | — |
+
+---
+
+# Manual test script: groups over Tor (phase 6)
+
+Guide 14: Tor end-to-end runs "manually, per phase". This drives group chats and channels from
+`ungov-cli` with three vaults (**A**, **B**, **C**) on one machine, each daemon on its own Tor
+client, all talking through the local relay as an onion service. Automated checks are not
+repeated here (`./ci.sh` runs the same flows on loopback). Write down the date, the commit,
+how long the slow steps took, and anything that does not match.
+
+## Setup
+
+1. Build: `cargo build --release -p ungov-cored -p ungov-cli`.
+2. Start the local relay as in the phase 5 setup (`sudo systemctl start tor ungov-relayd`,
+   re-run `deploy/check-local.sh` after an update). `RELAY=ws://$(sudo cat /var/lib/tor/ungov_relay/hostname)`.
+3. Three daemons, each in its own terminal (`T` is an empty scratch folder; `x` is `a`, `b`, `c`):
+
+   ```sh
+   T=/path/to/scratch
+   target/release/ungov-cored --data-dir $T/x/data --socket $T/x/core.sock --config $T/x/config.toml
+   ```
+
+4. In a fourth terminal, one short command per vault, and the relay:
+
+   ```sh
+   a() { target/release/ungov-cli --socket $T/a/core.sock "$@"; }
+   b() { target/release/ungov-cli --socket $T/b/core.sock "$@"; }
+   c() { target/release/ungov-cli --socket $T/c/core.sock "$@"; }
+   ```
+
+5. For each of `a`, `b`, `c`: `x vault create` (a passphrase of 12 characters or more),
+   `x identity create`, `x relay add 1 $RELAY --inbox`, and wait for `x status` to show the
+   network ready. Then
+   `A=$(a identity share 1 | jq -r .nprofile)`, and the same for `B` and `C`.
+
+Every identity has id 1 in its own vault. Send a message with `echo 'text' | a group send 1 $G`.
+
+## 1. Create and join
+
+| Step | Expected |
+|---|---|
+| `a group create 1 "" $B`, then `a group create 1 team $B $B …` with 21 members | Both refused at once with a reason; nothing goes to the network. |
+| `G=$(a group create 1 team $B \| jq -r .group)`; note how long it takes | A group id (hex). Takes the key package lookup over Tor (seconds), not much more. |
+| `a group list 1` | `team`, epoch 1, 2 members, `admin: true`. |
+| `b group invites 1`, repeated until one shows | One invite, inviter A's npub and fingerprint; note how long it took to arrive (PoW mining plus the private delay). |
+| `I=$(b group invites 1 \| jq -r '.invites[0].id')`; `b group accept 1 $I` | `{"group": "$G"}`; `b group list 1` shows `team`, `admin: false`. |
+| A sends "hello B"; B: `b group show 1 $G` | Arrives within seconds; `from_me: false`, A as sender. B answers, A reads it. |
+
+## 2. Invite while offline
+
+| Step | Expected |
+|---|---|
+| Stop C's daemon (Ctrl+C) | — |
+| A sends "before carol"; `a group invite 1 $G $C` | Accepted (C's key package is already on the relay). |
+| `b group invite 1 $G $A` | Refused: only a group admin can invite. |
+| Start C's daemon again, `c vault unlock`, wait for `c group invites 1` | The invite arrives after the restart. |
+| C accepts; `c group show 1 $G` | Nothing from before C joined ("before carol" is not there). A sends "hi carol": B and C both read it. |
+| `a group members 1 $G` | Three members, only A an admin. |
+
+## 3. Channels
+
+| Step | Expected |
+|---|---|
+| `D=$(a channel add 1 $G design \| jq -r .channel)`, `a channel add 1 $G ops` | Two ids; B and C see both in `x channel list 1 $G` within seconds. |
+| `b channel add 1 $G mine` | Refused: only a group admin can change its channels. |
+| `echo 'in design' \| a group send 1 $G --channel $D` | B reads it with `--channel $D`; it is not in B's default channel (`b group show 1 $G`). |
+| `echo x \| a group send 1 $G --channel 00000000000000000000000000000000` | Refused: unknown channel. |
+| `a channel rename 1 $G <ops id> studio`, then `a channel remove 1 $G <studio id>` | B and C see the rename, then only `design`. |
+
+## 4. Private channel
+
+| Step | Expected |
+|---|---|
+| `P=$(a channel private 1 $G board $B \| jq -r .group)` | A group id for `board`. |
+| `a channel private 1 $G board2 <an npub not in the group>` | Refused: members must be in the workspace. |
+| `c channel list 1 $G` | `board` with `private: true`, `joined: false`. |
+| B accepts the new invite; `b channel list 1 $G` | `board` with `joined: true`. |
+| A sends "board only" to `$P`; `b group show 1 $P` | B reads it; `c group show 1 $P` is refused (no such group), and it is in none of C's channels. |
+
+## 5. Restarts and lock
+
+| Step | Expected |
+|---|---|
+| A sends "after restart", then at once stops A's daemon; start it again and unlock | The message goes out after the unlock; B reads it. |
+| Stop B's daemon; A sends two messages; start B again and unlock | B catches up on both, in order. |
+| `a group create 1 g2 $B &` then at once `a vault lock` | The lock answers at once. The create either fails with "locked" or went through; if it went through, B's invite still arrives after `a vault unlock`. |
+
+## 6. Remove and leave
+
+| Step | Expected |
+|---|---|
+| `b group remove 1 $G $C` | Refused: only a group admin can remove members. |
+| `a group remove 1 $G $C` | C's `group list` loses `team` within seconds to a minute; A's later messages never reach C. |
+| `b group leave 1 $G` | Within a minute A's `group members 1 $G` shows only A; B's `group list` loses `team` (B keeps `board`). |
+
+## 7. Record
+
+Write down in DECISIONS (Measurements): the commit, the time from `group create` to the
+invite showing at B, from `invite` to C's invite, and from `send` to the other side reading.
+Then stop the daemons and the relay, and delete `$T`.

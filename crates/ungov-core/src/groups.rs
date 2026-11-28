@@ -299,6 +299,11 @@ pub fn members(
 ) -> Result<(Vec<KeyPackage>, Inboxes), Error> {
     let (mut kps, mut inboxes) = (Vec::new(), Inboxes::new());
     for peer in peers {
+        // Checked again here, just before MDK: the vault may have gained this identity while
+        // the lookup ran without a lock (INV-6).
+        if store.identity_by_pubkey(peer)?.is_some() {
+            return Err(Error::LinksIdentities);
+        }
         let stored = store.events_by(peer, KIND_KEY_PACKAGE, 100)?;
         let chosen = select(&stored, peer, req, now);
         if chosen.is_empty() {
@@ -602,6 +607,11 @@ impl WelcomePending {
         })
     }
 
+    /// Its `group_welcome` row, for [`crate::Core::welcome_drop`].
+    pub fn row(&self) -> i64 {
+        self.row
+    }
+
     /// Gift-wrap the seal with PoW (guide 11.2 steps 3-4). Blocking and slow; needs no lock.
     pub fn mine(self) -> Result<WelcomeMined, Error> {
         let now = crate::sync::engine::now_ms() / 1000;
@@ -630,22 +640,25 @@ pub fn finish_welcome(
     now_ms: u64,
     rng: &mut dyn FnMut() -> u64,
 ) -> Result<(), Error> {
-    if !store.group_welcome_remove(mined.row)? {
-        return Ok(());
-    }
-    for url in &mined.urls {
-        let url: OnionUrl = url.parse().map_err(|_| Error::BadDatabase)?;
-        let relay = store.relay_row(&url)?;
-        let at = now_ms + uniform_ms(preset.private_delay(), rng);
-        store.outbox_add(
-            mined.identity,
-            Class::Oneshot.as_str(),
-            relay.id,
-            &mined.wrap,
-            at,
-        )?;
-    }
-    Ok(())
+    // All copies or none: the row goes with them.
+    store.atomically(|store| {
+        if !store.group_welcome_remove(mined.row)? {
+            return Ok(());
+        }
+        for url in &mined.urls {
+            let url: OnionUrl = url.parse().map_err(|_| Error::BadDatabase)?;
+            let relay = store.relay_row(&url)?;
+            let at = now_ms + uniform_ms(preset.private_delay(), rng);
+            store.outbox_add(
+                mined.identity,
+                Class::Oneshot.as_str(),
+                relay.id,
+                &mined.wrap,
+                at,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// MDK's Nostr peeler, except for welcomes: MDK's gift wrap is signed by a one-time key it

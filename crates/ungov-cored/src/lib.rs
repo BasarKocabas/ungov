@@ -93,6 +93,9 @@ pub struct Daemon {
     bump: watch::Sender<u64>,
     /// Goes up when welcomes may have been released for mining (`Daemon::mine_welcomes`).
     welcomes: watch::Sender<u64>,
+    /// Identities whose key package is being prepared or mined (`Daemon::key_package`): one
+    /// at a time, so two never go out in two slots, which would look like two devices.
+    key_packages: std::sync::Mutex<std::collections::HashSet<i64>>,
 }
 
 /// What the connection does once a reply is written.
@@ -323,6 +326,7 @@ impl Daemon {
             exit: Notify::new(),
             bump: watch::Sender::new(0),
             welcomes: watch::Sender::new(0),
+            key_packages: Default::default(),
         }))
     }
 
@@ -900,6 +904,7 @@ impl Daemon {
             "group.remove" => {
                 let p: GroupMembers = params(p)?;
                 let gid = group_id(&p.group)?;
+                check_count(&p.members, 1)?;
                 let members = p
                     .members
                     .iter()
@@ -1404,6 +1409,27 @@ impl Daemon {
     /// it under it again (guide 11.3). Nothing if none is due, or if the vault was locked or
     /// unlocked again (`round`) meanwhile: the next check publishes one.
     async fn key_package(&self, identity: i64, replace: bool, round: u64) -> Result<(), Error> {
+        // One in flight per identity: the one already running publishes a fresh package.
+        if !self
+            .key_packages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(identity)
+        {
+            return Ok(());
+        }
+        struct Done<'a>(&'a Daemon, i64);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut busy = self
+                    .0
+                    .key_packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                busy.remove(&self.1);
+            }
+        }
+        let _done = Done(self, identity);
         let pending = {
             let mut st = self.state.lock().await;
             if st.round != round {
@@ -1449,6 +1475,7 @@ impl Daemon {
                     Err(e) => Some(e),
                     Ok(None) => None,
                     Ok(Some(pending)) => {
+                        let row = pending.row();
                         match tokio::task::spawn_blocking(move || pending.mine()).await {
                             Ok(Ok(mined)) => {
                                 let st = me.state.lock().await;
@@ -1462,7 +1489,12 @@ impl Daemon {
                                     Ok(()) => continue,
                                 }
                             }
-                            Ok(Err(e)) => Some(e),
+                            // Only signing can fail, and would again: dropped, so the
+                            // welcomes after it still go out.
+                            Ok(Err(e)) => {
+                                let _ = me.state.lock().await.core.welcome_drop(row);
+                                Some(e)
+                            }
                             Err(_) => Some(Error::Invalid("mining stopped")),
                         }
                     }
@@ -1503,6 +1535,7 @@ impl Daemon {
     async fn group_create(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
         let p: GroupCreate = params(p)?;
         check_name(&p.name)?;
+        check_count(&p.members, 0)?;
         let peers = self.group_peers(p.identity, &p.members).await?;
         let gid = self
             .state
@@ -1522,13 +1555,14 @@ impl Daemon {
     async fn group_invite(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
         let p: GroupMembers = params(p)?;
         let gid = group_id(&p.group)?;
+        check_count(&p.members, 1)?;
         // Before any relay read: a group that is not ours, or not ours to change.
-        self.state
-            .lock()
-            .await
-            .core
-            .group_summary(p.identity, &gid)
-            .map_err(rpc)?;
+        let mut st = self.state.lock().await;
+        let g = st.core.group_summary(p.identity, &gid).map_err(rpc)?;
+        if !g.admins.contains(&own_key(&st, p.identity)?) {
+            return Err(err(code::INVALID, "only a group admin can invite"));
+        }
+        drop(st);
         let peers = self.group_peers(p.identity, &p.members).await?;
         self.state
             .lock()
@@ -1544,12 +1578,39 @@ impl Daemon {
         let p: ChannelPrivate = params(p)?;
         let gid = group_id(&p.group)?;
         check_name(&p.name)?;
-        self.state
-            .lock()
-            .await
+        check_count(&p.members, 1)?;
+        // Before any relay read: what `channel_create_private_for` would refuse anyway.
+        let mut st = self.state.lock().await;
+        let g = st.core.group_summary(p.identity, &gid).map_err(rpc)?;
+        if !g.admins.contains(&own_key(&st, p.identity)?) {
+            return Err(err(
+                code::INVALID,
+                "only a group admin can change its channels",
+            ));
+        }
+        let full = st
             .core
-            .group_summary(p.identity, &gid)
-            .map_err(rpc)?;
+            .group_channels(p.identity, &gid)
+            .map_err(rpc)?
+            .channels
+            .len()
+            >= ungov_core::channels::MAX_CHANNELS;
+        if full {
+            return Err(err(
+                code::INVALID,
+                "the group has the most channels it can list",
+            ));
+        }
+        for m in &p.members {
+            let (pk, _) = social::parse_contact(m).map_err(rpc)?;
+            if !g.members.contains(&pk) {
+                return Err(err(
+                    code::INVALID,
+                    "a private channel's members must be in the workspace",
+                ));
+            }
+        }
+        drop(st);
         let peers = self.group_peers(p.identity, &p.members).await?;
         let (channel, private) = self
             .state
@@ -1645,6 +1706,27 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+/// Most members one group call names.
+const MAX_MEMBERS: usize = 20;
+
+/// `min` to [`MAX_MEMBERS`] members, checked before any of them is parsed or looked up.
+fn check_count(members: &[String], min: usize) -> Result<(), RpcError> {
+    if (min..=MAX_MEMBERS).contains(&members.len()) {
+        Ok(())
+    } else {
+        Err(err(code::INVALID, "name 1 to 20 members at a time"))
+    }
+}
+
+/// The identity's own key (it must exist in this vault).
+fn own_key(s: &State, identity: i64) -> Result<PublicKey, RpcError> {
+    s.core
+        .store()
+        .map_err(rpc)?
+        .identity_pubkey(identity)
+        .map_err(rpc)
 }
 
 /// A group or channel name: 1 to 64 bytes, no control characters, not blank.
