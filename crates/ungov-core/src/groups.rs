@@ -510,6 +510,20 @@ pub fn message(
     })
 }
 
+/// Largest `ms` tag: milliseconds within the message's second.
+pub const MAX_MS: u16 = 999;
+
+/// A chat message's `ms` tag: its order within its second, set by the sender inside the
+/// ciphertext (0 when absent or not a number up to [`MAX_MS`]). Orders only messages of the
+/// same second, so a member can do nothing with it beyond what its date already allows.
+pub fn ms_of(tags: &[Vec<String>]) -> u16 {
+    tag_value(tags, "ms")
+        .filter(|v| (1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse().ok())
+        .filter(|ms| *ms <= MAX_MS)
+        .unwrap_or(0)
+}
+
 /// The value of the first tag named `name`.
 pub fn tag_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
     tags.iter()

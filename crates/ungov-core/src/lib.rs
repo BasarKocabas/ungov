@@ -1156,17 +1156,25 @@ impl Core {
             }
             vec![vec!["channel".to_owned(), channel.to_owned()]]
         };
-        // Dated after our previous message in this channel: receivers order by date, and two
-        // sent within one second came out swapped (manual Tor run, 2026-11-30). Bounded, so a
-        // burst never dates a message far ahead.
-        let now = now_ms() / 1000;
-        let me = self.store()?.identity_pubkey(identity)?.to_bytes();
-        let last = self
-            .store()?
-            .group_last_sent(identity, group_id, channel, &me)?;
-        let at = last
-            .map_or(now, |t| now.max(t + 1))
-            .min(now + MAX_AHEAD_SECS);
+        // Dated by the second, as relays see it (MDK copies the inner date onto the kind 445);
+        // the order within the second goes in an `ms` tag, inside the ciphertext. After our
+        // previous message there, so two sent in one second keep their order (Tor run,
+        // 2026-11-30). Never a later date: a run of dates ahead of the clock would link them.
+        let now = now_ms();
+        let (at, mut ms) = (now / 1000, (now % 1000) as u16);
+        let last = {
+            let store = self.store()?;
+            let me = store.identity_pubkey(identity)?.to_bytes();
+            store.group_last_sent(identity, group_id, channel, &me)?
+        };
+        if let Some((last, last_ms)) = last
+            && last == at
+            && last_ms >= ms
+        {
+            ms = last_ms.saturating_add(1).min(groups::MAX_MS);
+        }
+        let mut tags = tags;
+        tags.push(vec!["ms".to_owned(), ms.to_string()]);
         self.app_event(identity, group_id, groups::KIND_CHAT, tags, text, at)
             .await
     }

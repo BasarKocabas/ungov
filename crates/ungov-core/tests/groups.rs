@@ -733,7 +733,7 @@ async fn sending_works_after_a_restart() {
 
 /// Messages sent within one second keep their order for everyone, the sender included:
 /// they were dated by the second and ordered by id, so two came out swapped (manual Tor run,
-/// 2026-11-30).
+/// 2026-11-30). The order rides in the encrypted `ms` tag, not in a later date.
 #[tokio::test]
 async fn quick_messages_keep_their_order() {
     let net = Net::with(1, |cfg| {
@@ -758,12 +758,14 @@ async fn quick_messages_keep_their_order() {
     })
     .await;
     assert_eq!(texts(&b, &bob, &group), sent);
-    let dates: Vec<u64> = b
-        .group_messages(bob.id, &group, None, 100)
+    // Never dated ahead of the clock: MDK copies the date onto the kind 445 relays see, and a
+    // run of future dates would link the sender's messages. The order is in the `ms` tag.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .0
-        .iter()
-        .map(|m| m.created_at)
-        .collect();
-    assert!(dates.windows(2).all(|w| w[0] < w[1]), "{dates:?}");
+        .as_secs();
+    for m in b.group_messages(bob.id, &group, None, 100).unwrap().0 {
+        assert!(m.created_at <= now, "dated ahead: {}", m.created_at);
+        assert!(m.tags.iter().any(|t| t[0] == "ms"), "{:?}", m.tags);
+    }
 }

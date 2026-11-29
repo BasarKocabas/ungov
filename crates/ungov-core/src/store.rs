@@ -162,11 +162,14 @@ CREATE TABLE IF NOT EXISTS group_message (
   group_id BLOB NOT NULL, message_id BLOB NOT NULL, sender BLOB NOT NULL, epoch INTEGER NOT NULL,
   kind INTEGER NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL,
   invalid INTEGER NOT NULL DEFAULT 0, channel TEXT NOT NULL DEFAULT '',
+  ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (identity_id, message_id)
 );
 DROP INDEX IF EXISTS group_message_at;
-CREATE INDEX IF NOT EXISTS group_message_channel
-  ON group_message (identity_id, group_id, kind, channel, created_at);
+-- `ms` orders messages within one second (the sender's `ms` tag, inside the ciphertext).
+DROP INDEX IF EXISTS group_message_channel;
+CREATE INDEX IF NOT EXISTS group_message_order
+  ON group_message (identity_id, group_id, kind, channel, created_at, ms);
 CREATE INDEX IF NOT EXISTS group_message_sender
   ON group_message (identity_id, group_id, kind, channel, sender, created_at);
 -- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
@@ -1107,7 +1110,7 @@ impl Store {
         let tags = serde_json::to_string(&m.tags).map_err(|_| Error::BadDatabase)?;
         Ok(self.conn.execute(
             "INSERT OR IGNORE INTO group_message (identity_id, group_id, message_id, sender, epoch,
-             kind, tags, content, created_at, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             kind, tags, content, created_at, channel, ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 identity,
                 m.group_id,
@@ -1118,7 +1121,8 @@ impl Store {
                 tags,
                 m.content,
                 m.created_at as i64,
-                m.channel
+                m.channel,
+                i64::from(crate::groups::ms_of(&m.tags))
             ],
         )? > 0)
     }
@@ -1147,7 +1151,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT message_id, sender, epoch, kind, tags, content, created_at FROM group_message
              WHERE identity_id = ? AND group_id = ? AND kind = 9 AND channel = ? AND invalid = 0
-             ORDER BY created_at DESC, message_id DESC LIMIT ?",
+             ORDER BY created_at DESC, ms DESC, message_id DESC LIMIT ?",
         )?;
         let rows = stmt.query_map(
             params![identity, group_id, channel, limit as i64],
@@ -1160,24 +1164,27 @@ impl Store {
         Ok(out)
     }
 
-    /// When `sender`'s newest chat message (kind 9) in a channel is dated, withdrawn ones
-    /// included: [`crate::Core::group_send`] dates the next one later, so the sender's order
-    /// survives the one-second clock.
+    /// `sender`'s newest chat message (kind 9) in a channel, withdrawn ones included, as
+    /// `(created_at, ms)`: [`crate::Core::group_send`] orders the next one after it.
     pub fn group_last_sent(
         &self,
         identity: i64,
         group_id: &[u8],
         channel: &str,
         sender: &[u8],
-    ) -> Result<Option<u64>, Error> {
-        let at: Option<i64> = self
+    ) -> Result<Option<(u64, u16)>, Error> {
+        let at: Option<(i64, i64)> = self
             .conn
             .prepare_cached(
-                "SELECT max(created_at) FROM group_message
-                 WHERE identity_id = ? AND group_id = ? AND kind = 9 AND channel = ? AND sender = ?",
+                "SELECT created_at, ms FROM group_message
+                 WHERE identity_id = ? AND group_id = ? AND kind = 9 AND channel = ? AND sender = ?
+                 ORDER BY created_at DESC, ms DESC LIMIT 1",
             )?
-            .query_row(params![identity, group_id, channel, sender], |r| r.get(0))?;
-        Ok(at.map(|t| t.max(0) as u64))
+            .query_row(params![identity, group_id, channel, sender], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        Ok(at.map(|(t, ms)| (t.max(0) as u64, u16::try_from(ms).unwrap_or(0))))
     }
 
     /// The newest kind 30078 with `d` tag `d` from one of `senders`, dated at most `latest`,
@@ -1966,6 +1973,10 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
             "ALTER TABLE group_message ADD COLUMN channel TEXT NOT NULL DEFAULT ''",
         )?;
     }
+    // Phase 6 task 5: order within one second.
+    if has("group_message", "ms")? == Some(false) {
+        conn.execute_batch("ALTER TABLE group_message ADD COLUMN ms INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
 }
 
@@ -2184,7 +2195,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_adds_the_channel_column() {
+    fn migrate_adds_the_channel_and_ms_columns() {
         let conn = Connection::open_in_memory().unwrap();
         // group_message as task 3 made it.
         conn.execute_batch(
@@ -2200,9 +2211,46 @@ mod tests {
             .query_row("SELECT channel FROM group_message", [], |r| r.get(0))
             .unwrap();
         assert_eq!(channel, "");
+        let ms: i64 = conn
+            .query_row("SELECT ms FROM group_message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, 0);
         // A fresh database: nothing to migrate.
         let fresh = Connection::open_in_memory().unwrap();
         migrate(&fresh).unwrap();
+    }
+
+    #[test]
+    fn messages_of_one_second_are_ordered_by_their_ms_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 1).unwrap();
+        // Ids against the order, one second: only `ms` puts them right; a bad tag counts as 0.
+        let m = |id: u8, ms: &str| GroupMessage {
+            group_id: vec![1],
+            message_id: vec![id],
+            sender: vec![2],
+            epoch: 1,
+            kind: 9,
+            tags: vec![vec!["ms".into(), ms.into()]],
+            content: format!("m{id}"),
+            created_at: 7,
+            channel: String::new(),
+        };
+        for (id, ms) in [(9, "5"), (8, "40"), (7, "999"), (6, "x"), (5, "1000")] {
+            assert!(s.group_message_add(a.id, &m(id, ms)).unwrap());
+        }
+        let order: Vec<_> = s
+            .group_messages(a.id, &[1], "", 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(order, ["m5", "m6", "m9", "m8", "m7"]);
+        assert_eq!(
+            s.group_last_sent(a.id, &[1], "", &[2]).unwrap(),
+            Some((7, 999))
+        );
     }
 
     #[test]
