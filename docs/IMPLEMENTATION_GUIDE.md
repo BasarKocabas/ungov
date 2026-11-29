@@ -989,10 +989,16 @@ Acceptance: every item has a test, a recorded measurement, or a signed-off docum
 | Property | Parsers, filter matching, replaceable-event rules, ingest idempotence. | Always |
 | Integration | In-process relays plus daemons over `LoopbackTransport`. | Always |
 | Fuzz | Relay message parser, event parser, IPC parser, URL parser. | On demand and in phase 9 |
-| Tor end-to-end | Real onion round trips. Marked ignored by default. | Manually, per phase |
+| Tor end-to-end | Real onion round trips. Marked ignored by default. | Per phase, as a script in `scripts/` that the agent runs against the local relay |
 | Performance | Criterion benchmarks and load scripts. | Per phase, results recorded |
 
 Tests never touch the real network unless explicitly marked.
+
+"Manual" means scripted wherever a script can observe the result: real-Tor runs, restarts,
+lock/unlock and timings are driven from `ungov-cli` by a script the agent writes and runs
+itself. The owner is asked only for what no script can check: how the UI looks and feels
+(phase 5+), steps that need root (starting the system tor and relay, packet capture), and
+judgement calls.
 
 ### 14.2 Static checks
 

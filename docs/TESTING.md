@@ -126,6 +126,10 @@ wraps in the compose box.
 
 # Manual test script: groups over Tor (phase 6)
 
+**Scripted:** `scripts/tor-groups.sh` runs every step below with fresh throwaway vaults and
+reports `[ok]`/`[FAIL]` and timings (guide 14.1). It needs only the relay running. The table
+stays as the reference for what each step expects.
+
 Guide 14: Tor end-to-end runs "manually, per phase". This drives group chats and channels from
 `ungov-cli` with three vaults (**A**, **B**, **C**) on one machine, each daemon on its own Tor
 client, all talking through the local relay as an onion service. Automated checks are not

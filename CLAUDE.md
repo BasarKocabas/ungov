@@ -31,6 +31,12 @@ the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, ta
 - After adding a dependency: exact `=` pin in the root `Cargo.toml`, a justification row in
   DECISIONS.md (R-5), then `cargo update -w`.
 - Small commits (R-9); keep CHANGELOG.md and DECISIONS.md current.
+- Manual tests (guide 14.1): script everything `ungov-cli` can drive (real-Tor runs against
+  the local relay, restarts, lock/unlock, timings) and run it yourself; give scripts
+  timeouts. Ask the owner only for what a script cannot check: UI look and feel, root steps
+  (starting tor and the relay, packet capture), judgement calls. When the owner must run
+  something, give one command that copies its output (`| wl-copy`) and ends with
+  `notify-send`.
 - When a task is complete, run the `invariant-reviewer` agent on the task's diff without being
   asked, fix its blockers and should-fixes (or record why not in DECISIONS.md), and only then
   report the task finished.
