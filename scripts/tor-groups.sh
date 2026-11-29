@@ -58,6 +58,14 @@ refused() {
   local d=$1 out; shift
   if out=$("$@" 2>&1); then bad "$d (was accepted: $out)"; else ok "$d: ${out#ungov-cli: }"; fi
 }
+# refused_with 'description' 'reason' command...: must fail with that reason (a dead daemon or
+# a timeout is not the refusal a privacy check is after)
+refused_with() {
+  local d=$1 why=$2 out; shift 2
+  if out=$("$@" 2>&1); then bad "$d (was accepted: $out)"
+  elif grep -q -- "$why" <<<"$out"; then ok "$d: ${out#ungov-cli: }"
+  else bad "$d (failed for another reason: $out)"; fi
+}
 timed() { local s=$SECONDS; "$@"; local r=$?; echo "  ($* took $(( SECONDS - s ))s)" >&2; return $r; }
 
 down() {
@@ -198,7 +206,7 @@ check "B accepts board" b group accept 1 "$(b group invites 1 | jq -r '.invites[
 b channel list 1 "$G" | jq -c '.channels[]|{name,private,joined}'
 echo "board only" | a group send 1 "$P"
 waitfor "b group show 1 $P" "board only" 120
-refused "C cannot read board" c group show 1 "$P"
+refused_with "C cannot read board" "no such group" c group show 1 "$P"
 
 h "5a: A restarts right after sending"
 echo "after restart" | a group send 1 "$G"
@@ -243,7 +251,7 @@ waitgone "c group list 1" '"team"' 120
 echo "after carol left" | a group send 1 "$G"
 waitfor "b group show 1 $G" "after carol left" 200
 # Removed, C no longer holds the group at all: refused, so 'after carol left' cannot be shown.
-refused "C cannot read the group after removal" c group show 1 "$G"
+refused_with "C cannot read the group after removal" "no such group" c group show 1 "$G"
 check "B leaves" timed b group leave 1 "$G"
 waitfor "a group members 1 $G | jq '.members|length'" '^1$' 180
 waitgone "b group list 1" '"team"' 120
