@@ -1174,7 +1174,8 @@ impl Core {
             ms = last_ms.saturating_add(1).min(groups::MAX_MS);
         }
         let mut tags = tags;
-        tags.push(vec!["ms".to_owned(), ms.to_string()]);
+        // Three digits always, so the tag never changes the plaintext length.
+        tags.push(vec!["ms".to_owned(), format!("{ms:03}")]);
         self.app_event(identity, group_id, groups::KIND_CHAT, tags, text, at)
             .await
     }
