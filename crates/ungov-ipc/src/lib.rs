@@ -751,7 +751,7 @@ pub struct GroupMessages {
 }
 
 /// A channel of a workspace. A private one is a separate group: `group` names it, and
-/// `joined` says whether the identity holds it.
+/// `joined` says whether the identity holds it; a public channel is always joined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelInfo {
     pub id: String,

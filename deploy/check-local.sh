@@ -63,6 +63,19 @@ else
   sudo grep -qx "$want" "$cfg" && echo "$want" || echo "could not set onion in $cfg: set it by hand"
 fi
 
+step "settings missing from the installed relay.toml"
+# relay.toml is kept across updates, so settings added to the example later are not in it
+# (a stale [pow.kind] without 445 = 0 refused every group message, 2026-11-29).
+keys() { awk '/^[[:space:]]*\[/ { gsub(/[][[:space:]]/, ""); sub(/#.*/, ""); sec = $0; next }
+  /^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=/ { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/[[:space:]]/, "", k); print sec "." k }' | sort -u; }
+missing=$(comm -23 <(keys < crates/ungov-relay/relay.example.toml) <(sudo cat "$cfg" | keys))
+if [[ -n $missing ]]; then
+  echo "WARNING: $cfg lacks these settings of relay.example.toml (defaults apply; compare and add them):"
+  sed 's/^/  /' <<<"$missing"
+else
+  echo "none"
+fi
+
 step "report"
 systemctl is-active ungov-relayd tor || true
 sudo ls -laZ /run/ungov-relay /run/ungov-relay-admin

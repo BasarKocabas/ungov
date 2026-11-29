@@ -289,7 +289,7 @@ async fn groups_and_channels_over_ipc() {
     .await;
     let design = design["channel"].as_str().unwrap().to_owned();
     let list = json!({"identity": b.id, "group": group});
-    until(
+    let seen = until(
         "bob sees design",
         &b.sock,
         "channel.list",
@@ -297,6 +297,9 @@ async fn groups_and_channels_over_ipc() {
         |r| r.as_ref().is_ok_and(|v| channel_names(v) == ["design"]),
     )
     .await;
+    // A public channel is open to every workspace member (manual Tor run, 2026-11-29).
+    assert_eq!(seen["channels"][0]["private"], false);
+    assert_eq!(seen["channels"][0]["joined"], true);
     let by_bob = json!({"identity": b.id, "group": group, "name": "mine"});
     assert_eq!(code_of(&b.sock, "channel.add", by_bob).await, code::INVALID);
     let (s, p) = send(&a, Some(&design), "in design");

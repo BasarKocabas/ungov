@@ -116,6 +116,8 @@
 - `ungov-cli` (task 5): `group list|create|invite|remove|members|invites|accept|decline|leave|send|show` and `channel list|add|rename|remove|private`; message text is read from stdin, as for `dm send`.
 - Task 5 invariant review fixes: own identities refused again just before MDK; member counts, admin rights and private-channel membership checked before any relay read; welcome copies queued atomically and an unminable welcome dropped; one key package in flight per identity. Manual Tor script for phase 6 in `docs/TESTING.md`.
 - Manual Tor run (task 5): after a daemon restart every group send failed with MDK's `unknown group`; engines now hydrate their stored groups when opened (regression test `sending_works_after_a_restart`).
+- Manual Tor run, more fixes: `channel.list` reports public channels as joined; the member-count error names the allowed range; `deploy/check-local.sh` warns about settings missing from an installed `relay.toml`; `scripts/tor-groups.sh` runs the whole phase 6 Tor script (guide 14.1: manual runs are scripted where a script can observe the result).
+- curve25519-dalek 5.0.0 → 5.1.0 (lockfile; RUSTSEC-2026-0620, AVX-512 backend only, which we never enable; via Arti and OpenMLS).
 
 ### Phase 3 — Client daemon and social basics
 

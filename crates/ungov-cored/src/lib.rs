@@ -927,7 +927,8 @@ impl Daemon {
                     .map(|c| {
                         let joined = match &c.private_group {
                             Some(g) => s.core.group_joined(p.identity, g).map_err(rpc)?,
-                            None => false,
+                            // A public channel is open to every workspace member.
+                            None => true,
                         };
                         Ok(ChannelInfo {
                             id: c.id,
@@ -1716,7 +1717,10 @@ fn check_count(members: &[String], min: usize) -> Result<(), RpcError> {
     if (min..=MAX_MEMBERS).contains(&members.len()) {
         Ok(())
     } else {
-        Err(err(code::INVALID, "name 1 to 20 members at a time"))
+        Err(err(
+            code::INVALID,
+            &format!("give {min} to {MAX_MEMBERS} members at a time"),
+        ))
     }
 }
 
