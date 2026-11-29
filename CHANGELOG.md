@@ -115,6 +115,7 @@
 - Daemon group and channel methods (task 5): `group.list`, `group.members`, `group.create`, `group.invite`, `group.remove`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.list`, `channel.add`, `channel.rename`, `channel.remove`, `channel.create_private`. Contact lookups are waited on and welcomes and key packages mined without the state lock (a welcome miner task per round; `relay.add` publishes its key package after answering).
 - `ungov-cli` (task 5): `group list|create|invite|remove|members|invites|accept|decline|leave|send|show` and `channel list|add|rename|remove|private`; message text is read from stdin, as for `dm send`.
 - Task 5 invariant review fixes: own identities refused again just before MDK; member counts, admin rights and private-channel membership checked before any relay read; welcome copies queued atomically and an unminable welcome dropped; one key package in flight per identity. Manual Tor script for phase 6 in `docs/TESTING.md`.
+- Manual Tor run (task 5): after a daemon restart every group send failed with MDK's `unknown group`; engines now hydrate their stored groups when opened (regression test `sending_works_after_a_restart`).
 
 ### Phase 3 — Client daemon and social basics
 

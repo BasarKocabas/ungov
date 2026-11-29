@@ -115,7 +115,7 @@ impl Mls {
             let storage =
                 SqliteAccountStorage::open_encrypted(self.path(identity), &self.key(identity))
                     .map_err(|e| Error::Mls(e.to_string()))?;
-            let engine = EngineBuilder::new(storage)
+            let mut engine = EngineBuilder::new(storage)
                 .identity(keys.public_key().to_bytes().to_vec())
                 .account_identity_proof_signer(Arc::new(ProofSigner(keys.clone())))
                 .feature_registry(feature_registry())
@@ -127,6 +127,12 @@ impl Mls {
                 )
                 .peeler(Box::new(Peeler::new(keys.clone())))
                 .build()
+                .map_err(|e| Error::Mls(e.to_string()))?;
+            // A reopened account's groups stay closed until hydrated: without this every
+            // send after a restart failed with `unknown group` (manual Tor run, 2026-11-29).
+            // A group that fails to hydrate is quarantined by MDK; the rest still open.
+            engine
+                .hydrate_all_stored_groups()
                 .map_err(|e| Error::Mls(e.to_string()))?;
             self.engines.insert(identity, engine);
         }

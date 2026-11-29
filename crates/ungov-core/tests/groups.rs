@@ -687,3 +687,46 @@ async fn channels_propagate_and_filter_messages() {
     })
     .await;
 }
+
+/// Manual Tor run, 2026-11-29: after a daemon restart every send failed with MDK's
+/// `unknown group`, though the group was still listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_works_after_a_restart() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let group = a
+        .group_create(alice.id, "g", &[b.share(bob.id).unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    a.group_send(alice.id, &group, None, "before")
+        .await
+        .unwrap();
+
+    a.lock().await;
+    drop(a);
+    let mut a = Core::new(dirs[0].path()).unwrap();
+    a.unlock(&SecretString::from("pw")).unwrap();
+    a.start_sync(net.transport.clone(), cfg()).unwrap();
+    a.group_send(alice.id, &group, None, "after").await.unwrap();
+    settle(&mut [&mut a, &mut b], "bob reads both", |c| {
+        has(c[1], &bob, &group, "before") && has(c[1], &bob, &group, "after")
+    })
+    .await;
+    // Bob restarts too, and answers.
+    b.lock().await;
+    drop(b);
+    let mut b = Core::new(dirs[1].path()).unwrap();
+    b.unlock(&SecretString::from("pw")).unwrap();
+    b.start_sync(net.transport.clone(), cfg()).unwrap();
+    b.group_send(bob.id, &group, None, "back").await.unwrap();
+    settle(&mut [&mut a, &mut b], "alice reads bob", |c| {
+        has(c[0], &alice, &group, "back")
+    })
+    .await;
+}
