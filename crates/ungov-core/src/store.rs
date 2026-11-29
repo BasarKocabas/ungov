@@ -1160,6 +1160,26 @@ impl Store {
         Ok(out)
     }
 
+    /// When `sender`'s newest chat message (kind 9) in a channel is dated, withdrawn ones
+    /// included: [`crate::Core::group_send`] dates the next one later, so the sender's order
+    /// survives the one-second clock.
+    pub fn group_last_sent(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        channel: &str,
+        sender: &[u8],
+    ) -> Result<Option<u64>, Error> {
+        let at: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT max(created_at) FROM group_message
+                 WHERE identity_id = ? AND group_id = ? AND kind = 9 AND channel = ? AND sender = ?",
+            )?
+            .query_row(params![identity, group_id, channel, sender], |r| r.get(0))?;
+        Ok(at.map(|t| t.max(0) as u64))
+    }
+
     /// The newest kind 30078 with `d` tag `d` from one of `senders`, dated at most `latest`,
     /// that MDK has not withdrawn (the channel directory: the newest from a current admin
     /// wins). One index lookup per sender, so others' events cost nothing here.

@@ -730,3 +730,40 @@ async fn sending_works_after_a_restart() {
     })
     .await;
 }
+
+/// Messages sent within one second keep their order for everyone, the sender included:
+/// they were dated by the second and ordered by id, so two came out swapped (manual Tor run,
+/// 2026-11-30).
+#[tokio::test]
+async fn quick_messages_keep_their_order() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let group = a
+        .group_create(alice.id, "g", &[b.share(bob.id).unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    let sent: Vec<String> = (1..=6).map(|n| format!("quick {n}")).collect();
+    for text in &sent {
+        a.group_send(alice.id, &group, None, text).await.unwrap();
+    }
+    assert_eq!(texts(&a, &alice, &group), sent);
+    settle(&mut [&mut a, &mut b], "bob reads all six", |c| {
+        texts(c[1], &bob, &group).len() == 6
+    })
+    .await;
+    assert_eq!(texts(&b, &bob, &group), sent);
+    let dates: Vec<u64> = b
+        .group_messages(bob.id, &group, None, 100)
+        .unwrap()
+        .0
+        .iter()
+        .map(|m| m.created_at)
+        .collect();
+    assert!(dates.windows(2).all(|w| w[0] < w[1]), "{dates:?}");
+}

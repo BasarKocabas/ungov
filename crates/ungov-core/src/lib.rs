@@ -1156,7 +1156,17 @@ impl Core {
             }
             vec![vec!["channel".to_owned(), channel.to_owned()]]
         };
-        let at = now_ms() / 1000;
+        // Dated after our previous message in this channel: receivers order by date, and two
+        // sent within one second came out swapped (manual Tor run, 2026-11-30). Bounded, so a
+        // burst never dates a message far ahead.
+        let now = now_ms() / 1000;
+        let me = self.store()?.identity_pubkey(identity)?.to_bytes();
+        let last = self
+            .store()?
+            .group_last_sent(identity, group_id, channel, &me)?;
+        let at = last
+            .map_or(now, |t| now.max(t + 1))
+            .min(now + MAX_AHEAD_SECS);
         self.app_event(identity, group_id, groups::KIND_CHAT, tags, text, at)
             .await
     }
