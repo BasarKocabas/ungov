@@ -1044,18 +1044,19 @@ impl Core {
         identity: i64,
         group_id: &[u8],
         contacts: &[String],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let peers = self.group_lookup(identity, contacts).await?;
         self.group_invite_for(identity, group_id, &peers).await
     }
 
-    /// [`Core::group_invite`] for contacts already looked up ([`Core::group_fetch`]).
+    /// [`Core::group_invite`] for contacts already looked up ([`Core::group_fetch`]). `true`
+    /// if MDK queued it while the group settles (`group.invite`'s `queued`).
     pub async fn group_invite_for(
         &mut self,
         identity: i64,
         group_id: &[u8],
         peers: &[PublicKey],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
         if peers.is_empty() || peers.len() > MAX_GROUP_CONTACTS {
             return Err(Error::Invalid("invite 1 to 20 members at a time"));
@@ -1093,7 +1094,7 @@ impl Core {
             } => (msg, welcomes, pending),
             // The group is settling a change: MDK makes the invite once it is stable and hands
             // it to `group_process` (auto-publish), which checks the welcomes' size the same way.
-            SendResult::Queued { .. } => return Ok(()),
+            SendResult::Queued { .. } => return Ok(true),
             _ => return Err(Error::Mls("unexpected invite result".into())),
         };
         // A welcome carries the whole member tree: one that no relay would take must stop the
@@ -1112,7 +1113,8 @@ impl Core {
             &msg,
             Some((pending, &welcomes)),
             self.policy.preset,
-        )
+        )?;
+        Ok(false)
     }
 
     /// The identity's keys and one of its groups.
@@ -1927,9 +1929,13 @@ impl Core {
             if !auto.welcomes.is_empty()
                 && groups::welcomes_fit(&auto.welcomes, ungov_proto::MAX_BIG_EVENT).is_err()
             {
-                if let Err(e) = engine.publish_failed(auto.pending).await {
-                    failed = failed.or(Some(Error::Mls(e.to_string())));
-                }
+                // Reported like a failed pass (the daemon logs it; nothing of the group is in
+                // the error).
+                let refused = match engine.publish_failed(auto.pending).await {
+                    Ok(()) => Error::Invalid("a held-back invite was too large to send"),
+                    Err(e) => Error::Mls(e.to_string()),
+                };
+                failed = failed.or(Some(refused));
                 continue;
             }
             autos.push(auto);
@@ -2061,6 +2067,11 @@ impl Core {
     /// Invitations waiting for an answer (owner, 2026-11-28: never joined on arrival).
     pub fn group_invites(&self, identity: i64) -> Result<Vec<store::Invite>, Error> {
         self.store()?.mls_invites(identity)
+    }
+
+    /// Invitations held back by the caps ([`dm::MAX_INVITES`] and the rest), waiting for room.
+    pub fn group_invites_held(&self, identity: i64) -> Result<u32, Error> {
+        self.store()?.mls_invites_held(identity)
     }
 
     /// Join through an invitation (Marmot `protocol-core/joining.md`): [`Core::group_review`]

@@ -195,6 +195,13 @@ CREATE INDEX IF NOT EXISTS group_message_sender
   ON group_message (identity_id, group_id, kind, channel, sender, created_at);
 -- Welcomes (kind 444 in a gift wrap) waiting for the user to accept or decline them: nothing is
 -- joined and no relay of the inviter's is contacted before that (owner, 2026-11-28).
+-- Invitations held back by the caps (`dm::MAX_INVITES`, per inviter, bytes): their wraps stay
+-- recorded so sync does not fetch them again and again; once the user accepts or declines one,
+-- these wrap rows are forgotten and the next inbox sync brings them back.
+CREATE TABLE IF NOT EXISTS mls_invite_held (
+  wrap_id BLOB PRIMARY KEY REFERENCES dm_wrap(id) ON DELETE CASCADE,
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS mls_invite (
   wrap_id BLOB PRIMARY KEY REFERENCES dm_wrap(id) ON DELETE CASCADE,
   identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
@@ -1175,11 +1182,39 @@ impl Store {
 
     /// Forget an invitation (accepted or declined). Its wrap ID stays in `dm_wrap`, so inbox
     /// sync does not bring it back.
+    /// Forget an answered invitation. Room is free again, so invitations held back by the caps
+    /// are forgotten too and come back with the next inbox sync.
     pub fn mls_invite_remove(&mut self, identity: i64, wrap_id: &EventId) -> Result<bool, Error> {
-        Ok(self.conn.execute(
+        let removed = self.conn.execute(
             "DELETE FROM mls_invite WHERE identity_id = ? AND wrap_id = ?",
             params![identity, wrap_id.as_bytes().as_slice()],
-        )? > 0)
+        )? > 0;
+        if removed {
+            self.conn.execute(
+                "DELETE FROM dm_wrap_relay WHERE wrap_id IN
+                   (SELECT wrap_id FROM mls_invite_held WHERE identity_id = ?)",
+                [identity],
+            )?;
+            self.conn.execute(
+                "DELETE FROM dm_wrap WHERE id IN
+                   (SELECT wrap_id FROM mls_invite_held WHERE identity_id = ?)",
+                [identity],
+            )?;
+            self.conn.execute(
+                "DELETE FROM mls_invite_held WHERE identity_id = ?",
+                [identity],
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// Invitations held back by the caps, waiting for room.
+    pub fn mls_invites_held(&self, identity: i64) -> Result<u32, Error> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM mls_invite_held WHERE identity_id = ?",
+            [identity],
+            |r| r.get(0),
+        )?)
     }
 
     /// The invitation's state: `None` if there is none, `Some(None)` not reviewed yet,

@@ -884,7 +884,8 @@ impl Daemon {
                         })
                     })
                     .collect::<Result<_, RpcError>>()?;
-                json(Invites { invites })
+                let held = s.core.group_invites_held(p.identity).map_err(rpc)?;
+                json(Invites { invites, held })
             }
             "group.decline" => {
                 let p: InviteRef = params(p)?;
@@ -1658,14 +1659,15 @@ impl Daemon {
         }
         drop(st);
         let peers = self.group_peers(p.identity, &p.members).await?;
-        self.state
+        let queued = self
+            .state
             .lock()
             .await
             .core
             .group_invite_for(p.identity, &gid, &peers)
             .await
             .map_err(rpc)?;
-        json(())
+        json(ungov_ipc::Invited { queued })
     }
 
     async fn channel_private(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {

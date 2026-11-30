@@ -522,6 +522,8 @@ const GROUP_PAGE: usize = 100;
 /// Most distinct events one Groups catch-up hands over; the inbox holds far fewer
 /// ([`crate::store::MAX_MLS_INBOX`]).
 const MAX_GROUP_CATCHUP: usize = 100_000;
+/// Most pages one Groups catch-up asks for (each moves `until` back or brings something new).
+const MAX_GROUP_PAGES: usize = 10_000;
 
 /// Every stored event matching `filter`, newest first in pages of [`GROUP_PAGE`], each new
 /// one handed to `take`. Paging goes on while a page brings anything: a relay may end a page
@@ -535,7 +537,9 @@ async fn fetch_pages(
 ) -> Result<(), ConnError> {
     let mut until: Option<u64> = None;
     let mut seen: HashSet<EventId> = HashSet::new();
+    let mut pages = 0usize;
     loop {
+        pages += 1;
         let mut page = filter.clone().limit(GROUP_PAGE);
         if let Some(u) = until {
             page = page.until(nostr::types::Timestamp::from_secs(u));
@@ -565,6 +569,10 @@ async fn fetch_pages(
             _ => None,
         };
         match next {
+            // No progress: a page with nothing new that would ask the same `until` again (a
+            // relay ignoring `until` answers every page alike). Pages are capped as well.
+            Some(n) if fresh == 0 && until.is_some_and(|u| n >= u) => return Ok(()),
+            Some(_) if pages >= MAX_GROUP_PAGES => return Ok(()),
             Some(n) => until = Some(n),
             None => return Ok(()),
         }

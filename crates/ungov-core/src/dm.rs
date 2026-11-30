@@ -315,6 +315,8 @@ pub(crate) fn ingest_wrap(
             end -= 1;
         }
         content.truncate(end);
+        // Said in the text, so a cut message never reads as the whole one.
+        content.push_str(CUT_MARK);
     }
     let stored = tx
         .prepare_cached(
@@ -345,8 +347,14 @@ pub(crate) fn ingest_wrap(
 pub const MAX_INVITES: i64 = 50;
 /// Most bytes of waiting invitations per identity (a welcome to a large group is up to 2 MiB).
 pub const MAX_INVITE_BYTES: usize = 32 * 1024 * 1024;
+/// Most waiting invitations from one inviter.
+pub const MAX_INVITES_PER_INVITER: i64 = 5;
+/// Most invitations held back (wrap IDs only) per identity; beyond, they are dropped.
+pub const MAX_HELD: i64 = 1_000;
 /// Most text kept of a received message: four times what we send ([`MAX_TEXT`]).
 pub const MAX_STORED_TEXT: usize = 4 * MAX_TEXT;
+/// Appended to a received message cut at [`MAX_STORED_TEXT`].
+pub const CUT_MARK: &str = "\n[… message too long, cut here]";
 
 /// A wrap that opened into something other than a chat message: keep it as an invitation if
 /// its rumor is a Marmot welcome (kind 444), sealed by someone not in this vault (INV-6).
@@ -367,16 +375,28 @@ fn invite(
     if gift.rumor.kind != Kind::Custom(transport_nostr_peeler::KIND_MARMOT_WELCOME_RUMOR) || ours {
         return Ok(Ingested::Dropped);
     }
-    // Anyone can send invitations, each up to 2 MiB: past the cap new ones are dropped until
-    // the user declines or accepts some, so a stranger cannot fill the disk.
-    let (count, bytes): (i64, i64) = tx
+    // Anyone can send invitations, each up to 2 MiB: past the caps new ones are held back
+    // (only their wrap ID kept) until the user accepts or declines some, so a stranger cannot
+    // fill the disk, and one inviter cannot take every place.
+    let (count, bytes, from_inviter): (i64, i64, i64) = tx
         .prepare_cached(
-            "SELECT count(*), coalesce(sum(octet_length(raw)), 0) FROM mls_invite
-             WHERE identity_id = ?",
+            "SELECT count(*), coalesce(sum(octet_length(raw)), 0),
+                    coalesce(sum(inviter = ?), 0)
+             FROM mls_invite WHERE identity_id = ?",
         )?
-        .query_row([identity], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        .query_row(params![gift.sender.as_bytes().as_slice(), identity], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
     let raw = wrap.as_json();
-    if count >= MAX_INVITES || bytes as usize + raw.len() > MAX_INVITE_BYTES {
+    if count >= MAX_INVITES
+        || from_inviter >= MAX_INVITES_PER_INVITER
+        || bytes as usize + raw.len() > MAX_INVITE_BYTES
+    {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO mls_invite_held (wrap_id, identity_id)
+             SELECT ?1, ?2 WHERE (SELECT count(*) FROM mls_invite_held WHERE identity_id = ?2) < ?3",
+        )?
+        .execute(params![wrap.id.as_bytes().as_slice(), identity, MAX_HELD])?;
         return Ok(Ingested::Dropped);
     }
     tx.prepare_cached(
@@ -950,7 +970,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(stored, "a".repeat(MAX_STORED_TEXT - 1));
+        assert_eq!(
+            stored,
+            format!("{}{CUT_MARK}", "a".repeat(MAX_STORED_TEXT - 1))
+        );
     }
 
     #[test]
@@ -966,10 +989,36 @@ mod tests {
             let got = deliver(&mut s, &invite(&i.to_string())).unwrap();
             assert!(matches!(got, Ingested::Invite { .. }), "{i}");
         }
+        let held = invite("one more");
+        assert!(matches!(deliver(&mut s, &held).unwrap(), Ingested::Dropped));
+        let bob = s.identity_by_pubkey(&b.public_key()).unwrap().unwrap();
+        assert_eq!(s.mls_invites_held(bob).unwrap(), 1);
+        // Held, not forgotten: the same wrap again is a duplicate (not fetched over and over)…
         assert!(matches!(
-            deliver(&mut s, &invite("one more")).unwrap(),
-            Ingested::Dropped
+            deliver(&mut s, &held).unwrap(),
+            Ingested::Duplicate
         ));
+        // …until an answer frees a place: then it comes back as an invitation.
+        let first = s.mls_invites(bob).unwrap()[0].wrap_id;
+        assert!(s.mls_invite_remove(bob, &first).unwrap());
+        assert_eq!(s.mls_invites_held(bob).unwrap(), 0);
+        assert!(matches!(
+            deliver(&mut s, &held).unwrap(),
+            Ingested::Invite { .. }
+        ));
+        // One inviter has at most MAX_INVITES_PER_INVITER places.
+        let (_d, mut s, bob) = vault(&b);
+        let a = Keys::generate();
+        for i in 0..=MAX_INVITES_PER_INVITER {
+            let r = raw_rumor(&a, &b, Kind::Custom(444), &i.to_string());
+            let got = deliver(&mut s, &wrap0(&a, &r, &b.public_key())).unwrap();
+            assert_eq!(
+                matches!(got, Ingested::Invite { .. }),
+                i < MAX_INVITES_PER_INVITER,
+                "{i}"
+            );
+        }
+        assert_eq!(s.mls_invites_held(bob).unwrap(), 1);
         // Large ones stop at the byte cap well before the count.
         let (_d, mut s, bob) = vault(&b);
         let big = "x".repeat(500_000);

@@ -769,10 +769,21 @@ pub struct InviteInfo {
     pub reviewed: bool,
 }
 
+/// `group.invite`: `queued` when the group was settling a change, so MDK makes the invite
+/// once it is stable; it can still be refused then (a welcome too large for relays).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invited {
+    pub queued: bool,
+}
+
 /// `group.invites`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invites {
     pub invites: Vec<InviteInfo>,
+    /// Invitations held back by the per-identity caps; they come back once one of `invites`
+    /// is accepted or declined.
+    #[serde(default)]
+    pub held: u32,
 }
 
 /// `group.create`, `group.accept`; `channel` for `channel.add` and `channel.create_private`.

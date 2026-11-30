@@ -278,7 +278,7 @@ pub enum GroupMsg {
     Members,
     MembersLoaded(i64, String, Result<Members, Fail>),
     Invite,
-    Invited(i64, Result<(), Fail>),
+    Invited(i64, Result<ungov_ipc::Invited, Fail>),
     /// Ask to remove a member (`Some(npub)`), to leave (`Some(None)`), or neither.
     Ask(Option<Option<String>>),
     Remove(String),
@@ -1046,7 +1046,9 @@ impl App {
                 };
                 p.busy = false;
                 match r {
-                    Ok(()) => {
+                    // shortcut: a queued invite (`queued`) reads as sent; say "goes out when
+                    // the group settles" with the UI pass.
+                    Ok(_) => {
                         p.input.clear();
                         p.loading = true;
                         let group = p.group.clone();
@@ -2572,6 +2574,7 @@ mod tests {
                         received_at: 5,
                         reviewed: false,
                     }],
+                    held: 0,
                 },
                 PastGroups { groups: past },
             )),
@@ -2614,7 +2617,10 @@ mod tests {
                 GroupList {
                     groups: vec![info("aa", "theirs")],
                 },
-                Invites { invites: vec![] },
+                Invites {
+                    invites: vec![],
+                    held: 0,
+                },
                 PastGroups { groups: vec![] },
             )),
         )));
