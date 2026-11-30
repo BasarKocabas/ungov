@@ -43,7 +43,7 @@ hyper = { version = "=1.13.0", default-features = false }
 rusqlite = { version = "=0.40.2", default-features = false }
 argon2 = "=0.6.0"
 hkdf = "=0.13.0"
-sha2 = "=0.11.2"
+sha2 = "=0.11.3"
 chacha20poly1305 = "=0.11.0"
 zeroize = "=1.9.2"
 secrecy = "=0.10.3"

@@ -27,7 +27,7 @@ Phase 6 refresh (2026-11-27): `hyper` 1.12.0 → 1.13.0, `sha2` 0.11.1 → 0.11.
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
 | `tracing-subscriber` | 0.3.23 | 2026-11-18 | `default-features = false`; `fmt`, `std` in `ungov-relayd`. |
 | `futures-util` | 0.3.34 | 2026-11-18 | Already in the tree through `tokio-tungstenite`. Features `sink`, `std`. |
-| `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.2 | 2026-11-27 | Phase 6 refresh: sha2 0.11.1 → 0.11.2. Vault KDF and sub-keys (`ungov-core`). Dev profile builds argon2, blake2, scrypt, salsa20 at `opt-level = 3` so tests at the floor parameters stay fast. |
+| `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.3 | 2026-11-30 | sha2 0.11.2 → 0.11.3 (0.11.2 yanked, found by `cargo deny`). Phase 6 refresh: sha2 0.11.1 → 0.11.2. Vault KDF and sub-keys (`ungov-core`). Dev profile builds argon2, blake2, scrypt, salsa20 at `opt-level = 3` so tests at the floor parameters stay fast. |
 | `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
 | `zeroize` / `secrecy` | 1.9.2 / 0.10.3 | 2026-11-20 | Phase 2 refresh: zeroize 1.9.1 → 1.9.2 |
 | `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.3 | 2026-11-27 | Phase 6 refresh: toml 1.2.2 → 1.2.3 |
