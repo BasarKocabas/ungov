@@ -505,6 +505,10 @@ All configurable in `relay.toml` and advertised through NIP-11 where the spec ha
 | Events per connection | 30 per minute, burst 10 |
 | `REQ` per connection | 60 per minute |
 | Events per author key | 120 per hour |
+| Bytes of large kinds (those with their own larger `max_event_bytes`: 445, 1059, 30443) | 8 MiB per minute per connection; 1 GiB per hour for the whole relay (PoW prices events, not bytes; owner, 2026-11-30) |
+| Messages other than `EVENT` | at most 262144 bytes |
+| One `REQ`'s answer | at most 32 MiB of event text, newest first (8 queries at once); a client pages on with `until` |
+| Live events queued per connection | 256 messages and 4 MiB; a send waits up to 60 s for room |
 | `max_connections` | 2000 |
 | Idle timeout | 10 minutes without any frame |
 | Retention | unlimited; kinds 445 and 1059: 90 days |
@@ -1157,6 +1161,8 @@ events_per_minute_per_connection = 30
 events_burst = 10
 reqs_per_minute_per_connection = 60
 events_per_hour_per_key = 120
+large_bytes_per_minute_per_connection = 8388608
+large_bytes_per_hour = 1073741824
 
 [retention]
 default_days = 0             # 0 = keep forever

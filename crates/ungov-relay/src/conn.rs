@@ -14,8 +14,8 @@ use nostr::filter::{Filter, MatchEventOptions, SingleLetterTag};
 use nostr::key::PublicKey;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -34,6 +34,8 @@ const OUT_QUEUE: usize = 256;
 /// queued messages could hold 512 MiB for one slow reader. At least two of the largest
 /// messages, so any accepted event can be delivered.
 const OUT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// How long a send waits for the reader to make room before the connection closes.
+const DRAIN_WAIT: Duration = Duration::from_secs(60);
 /// How far an `AUTH` event's `created_at` may be from the relay clock (NIP-42: ~10 minutes).
 const AUTH_WINDOW_SECS: u64 = 600;
 /// Keys one connection may authenticate as; our client uses one.
@@ -92,8 +94,11 @@ where
         );
         stream.write_all(response.as_bytes()).await?;
         stream.flush().await?;
-        // The library's own limit is a backstop above ours, so oversize messages get a NOTICE.
-        let max = cfg.limits.max_message_bytes.saturating_mul(2);
+        // The library's own limit is a backstop just above ours, so a slightly oversize
+        // message gets a NOTICE; one far over it ends the connection (each connection may
+        // buffer this much, so not twice the limit: with 2 MiB events that was 8 GiB at
+        // `max_connections`).
+        let max = cfg.limits.max_message_bytes.saturating_add(64 * 1024);
         let ws_cfg = WebSocketConfig::default()
             .max_message_size(Some(max))
             .max_frame_size(Some(max));
@@ -235,8 +240,10 @@ struct Session {
     out: mpsc::Sender<Message>,
     /// Bytes in `out` not yet written; the writer takes off what it sends.
     queued: Arc<AtomicUsize>,
-    /// Most bytes live delivery may leave in `out`.
+    /// Most bytes live delivery may leave in `out`; stored events wait for room.
     queue_budget: usize,
+    /// Woken by the writer after each message it sends.
+    drained: Arc<Notify>,
     subs: HashMap<String, Vec<Filter>>,
     /// Open NIP-77 sessions (at most `max_negentropy_sessions`).
     negs: HashMap<String, NegSession>,
@@ -257,6 +264,8 @@ where
     let (out, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
     let queued = Arc::new(AtomicUsize::new(0));
     let written = queued.clone();
+    let drained = Arc::new(Notify::new());
+    let wake = drained.clone();
     let writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
             let n = m.len();
@@ -264,6 +273,7 @@ where
                 return;
             }
             written.fetch_sub(n, Ordering::Relaxed);
+            wake.notify_one();
         }
         let _ = sink.close().await;
     });
@@ -277,6 +287,7 @@ where
         out,
         queued,
         queue_budget: OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes),
+        drained,
         subs: HashMap::new(),
         negs: HashMap::new(),
         limits: ConnLimits::new(&cfg),
@@ -628,8 +639,21 @@ impl Session {
         true
     }
 
+    /// Queue a message, first waiting (up to [`DRAIN_WAIT`]) while the bytes queued are over
+    /// the budget, so stored events from a `REQ` to a reader that does not read stay bounded
+    /// too. False if the connection should close.
     async fn send(&self, msg: Message) -> bool {
         let n = msg.len();
+        let deadline = Instant::now() + DRAIN_WAIT;
+        loop {
+            let q = self.queued.load(Ordering::Relaxed);
+            if q == 0 || q + n <= self.queue_budget {
+                break;
+            }
+            if timeout_at(deadline, self.drained.notified()).await.is_err() {
+                return false;
+            }
+        }
         self.queued.fetch_add(n, Ordering::Relaxed);
         let ok = self.out.send(msg).await.is_ok();
         if !ok {

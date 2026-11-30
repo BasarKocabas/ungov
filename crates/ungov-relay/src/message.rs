@@ -95,10 +95,25 @@ fn event(raw: &str) -> Result<Event, ParseError> {
     serde_json::from_str(raw).map_err(|e| notice(format!("invalid: event: {e}")))
 }
 
-/// Parse one text frame. `max_bytes` is `max_message_bytes` (step 1).
+/// Largest message other than `EVENT`: what every message could be before events grew to
+/// 2 MiB, so a `REQ` or `NEG-OPEN` cannot carry eight times more filter values.
+pub const MAX_CONTROL_BYTES: usize = 262_144;
+
+/// Parse one text frame. `max_bytes` is `max_message_bytes` (step 1); messages other than
+/// `EVENT` stop at [`MAX_CONTROL_BYTES`].
 pub fn parse(text: &str, max_bytes: usize) -> Result<ClientMessage<'_>, ParseError> {
     if text.len() > max_bytes {
         return Err(notice("invalid: message too large"));
+    }
+    if text.len() > MAX_CONTROL_BYTES.min(max_bytes) {
+        let head = text
+            .trim_start()
+            .strip_prefix('[')
+            .unwrap_or("")
+            .trim_start();
+        if !head.starts_with("\"EVENT\"") {
+            return Err(notice("invalid: message too large"));
+        }
     }
     let parts: Vec<&RawValue> =
         serde_json::from_str(text).map_err(|_| notice("invalid: message is not a JSON array"))?;

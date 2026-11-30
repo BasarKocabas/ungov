@@ -243,10 +243,22 @@ fn apply_deletion(tx: &Transaction, event: &Event) -> Result<(), DbError> {
 /// Each filter's `limit` is applied to that filter; callers clamp it beforehand.
 /// Expired events (NIP-40) are never returned.
 pub fn query(conn: &Connection, filters: &[Filter], now: Timestamp) -> Result<Vec<Event>, DbError> {
-    let mut out: Vec<(i64, [u8; 32], String)> = Vec::new();
+    query_bounded(conn, filters, now, usize::MAX)
+}
+
+/// [`query`], stopping before the events' raw text passes `max_bytes` (at least one event is
+/// always returned): matches are picked by `(created_at, id, size)` alone, and only the ones
+/// kept are read, so a request for thousands of 2 MiB events never loads them all.
+pub fn query_bounded(
+    conn: &Connection,
+    filters: &[Filter],
+    now: Timestamp,
+    max_bytes: usize,
+) -> Result<Vec<Event>, DbError> {
+    let mut out: Vec<(i64, [u8; 32], usize)> = Vec::new();
     let mut seen = BTreeSet::new();
     for filter in filters {
-        let Some((sql, args)) = filter_sql(filter, now, "created_at, id, raw") else {
+        let Some((sql, args)) = filter_sql(filter, now, "created_at, id, octet_length(raw)") else {
             continue;
         };
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -254,25 +266,39 @@ pub fn query(conn: &Connection, filters: &[Filter], now: Timestamp) -> Result<Ve
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, i64>(2)?,
             ))
         })?;
         for row in rows {
-            let (at, id, raw) = row?;
+            let (at, id, len) = row?;
             let id: [u8; 32] = id.try_into().map_err(|_| DbError::InvalidQuery)?;
             if seen.insert(id) {
-                out.push((at, id, raw));
+                out.push((at, id, usize::try_from(len).unwrap_or(usize::MAX)));
             }
         }
     }
     out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    out.into_iter()
-        .map(|(_, _, raw)| {
-            Event::from_json(&raw).map_err(|e| {
-                DbError::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
-            })
-        })
-        .collect()
+    let mut total = 0usize;
+    let kept = out.into_iter().take_while(|(_, _, len)| {
+        let first = total == 0;
+        total = total.saturating_add(*len);
+        first || total <= max_bytes
+    });
+    let mut raw_of = conn.prepare_cached("SELECT raw FROM event WHERE id = ?")?;
+    let mut events = Vec::new();
+    for (_, id, _) in kept {
+        // Deleted between the two reads: skipped.
+        let Some(raw) = raw_of
+            .query_row([&id[..]], |r| r.get::<_, String>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        events.push(Event::from_json(&raw).map_err(|e| {
+            DbError::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?);
+    }
+    Ok(events)
 }
 
 /// `(created_at, id)`: one negentropy item.

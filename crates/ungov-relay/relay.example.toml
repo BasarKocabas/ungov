@@ -47,6 +47,10 @@ events_per_minute_per_connection = 30
 events_burst = 10
 reqs_per_minute_per_connection = 60
 events_per_hour_per_key = 120
+# Bytes of large kinds (445, 1059, 30443: those with their own larger max_event_bytes). PoW
+# prices events, not bytes, so these bound large junk: per connection, and for the relay.
+large_bytes_per_minute_per_connection = 8388608
+large_bytes_per_hour = 1073741824
 
 [retention]
 default_days = 0             # 0 = keep forever

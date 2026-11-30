@@ -20,6 +20,14 @@ use crate::config::Config;
 use crate::store::{self, DbError, Inserted};
 
 const SEEN_CAP: usize = 100_000;
+/// Most raw event text one `REQ` returns (a client pages on with `until`).
+pub const QUERY_BYTES: usize = 32 * 1024 * 1024;
+/// `REQ` queries the relay runs at once; the rest wait.
+const QUERIES: usize = 8;
+
+fn cfg_large_hour(cfg: &Config) -> f64 {
+    cfg.rate.large_bytes_per_hour as f64
+}
 const REJECTED_CAP: usize = 100_000;
 const AUTHORS_CAP: usize = 100_000;
 const WRITE_BATCH: usize = 512;
@@ -66,15 +74,27 @@ impl Bucket {
 
     /// Take one token; `per_sec` is the refill rate.
     pub fn take(&mut self, per_sec: f64, burst: u32) -> bool {
+        self.take_n(1.0, per_sec, f64::from(burst))
+    }
+
+    /// Take `n` tokens (bytes, for the byte limits) out of at most `cap`.
+    pub fn take_n(&mut self, n: f64, per_sec: f64, cap: f64) -> bool {
         let now = Instant::now();
         let refill = now.duration_since(self.last).as_secs_f64() * per_sec;
-        self.tokens = (self.tokens + refill).min(f64::from(burst));
+        self.tokens = (self.tokens + refill).min(cap);
         self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= n {
+            self.tokens -= n;
             true
         } else {
             false
+        }
+    }
+
+    fn full_of(cap: f64) -> Self {
+        Self {
+            tokens: cap,
+            last: Instant::now(),
         }
     }
 }
@@ -84,6 +104,8 @@ impl Bucket {
 pub struct ConnLimits {
     pub events: Bucket,
     pub reqs: Bucket,
+    /// Bytes of large-kind events.
+    pub large: Bucket,
 }
 
 impl ConnLimits {
@@ -91,6 +113,7 @@ impl ConnLimits {
         Self {
             events: Bucket::full(cfg.rate.events_burst),
             reqs: Bucket::full(cfg.rate.reqs_per_minute_per_connection),
+            large: Bucket::full_of(cfg.rate.large_bytes_per_minute_per_connection as f64),
         }
     }
 }
@@ -217,6 +240,10 @@ pub struct Relay {
     reject_hasher: RandomState,
     authors: Mutex<HashMap<PublicKey, Bucket>>,
     banned: RwLock<HashSet<PublicKey>>,
+    /// Bytes of large-kind events the relay may still store this hour.
+    large: Mutex<Bucket>,
+    /// `REQ` queries running at once ([`QUERIES`]).
+    queries: tokio::sync::Semaphore,
     pub stats: Stats,
 }
 
@@ -231,6 +258,7 @@ impl Relay {
             .name("relay-writer".into())
             .spawn(move || writer_loop(conn, rx))
             .map_err(|_| RelayError::Closed)?;
+        let large_hour = cfg_large_hour(&cfg);
         Ok(Arc::new(Self {
             cfg: RwLock::new(Arc::new(cfg)),
             db_path,
@@ -242,6 +270,8 @@ impl Relay {
             reject_hasher: RandomState::new(),
             authors: Mutex::new(HashMap::new()),
             banned: RwLock::new(banned),
+            large: Mutex::new(Bucket::full_of(large_hour)),
+            queries: tokio::sync::Semaphore::new(QUERIES),
             stats: Stats::default(),
         }))
     }
@@ -319,7 +349,14 @@ impl Relay {
                     .min(cfg.limits.max_limit),
             );
         }
-        self.read(move |c| store::query(c, &filters, Timestamp::now()))
+        // Few queries at once, each bounded by bytes: memory stays bounded however many
+        // large events match (with 2 MiB events, 10 filters × 500 could be 10 GiB).
+        let _permit = self
+            .queries
+            .acquire()
+            .await
+            .map_err(|_| RelayError::Closed)?;
+        self.read(move |c| store::query_bounded(c, &filters, Timestamp::now(), QUERY_BYTES))
             .await
     }
 
@@ -447,12 +484,37 @@ impl Relay {
         if !self.take_author(&event.pubkey, &cfg) {
             return EventReply::reject(id, "rate-limited: too many events from this key");
         }
+        // Bytes of large kinds, per connection (PoW prices events, not bytes).
+        let large = cfg.is_large(kind);
+        let per_conn = cfg.rate.large_bytes_per_minute_per_connection as f64;
+        if large
+            && !limits
+                .large
+                .take_n(text.len() as f64, per_conn / 60.0, per_conn)
+        {
+            return EventReply::reject(id, "rate-limited: too many bytes on this connection");
+        }
         // 11, 12. ID and signature.
         if !event.verify_id() {
             return remember(EventReply::reject(id, "invalid: bad event id"));
         }
         if !event.verify_signature() {
             return remember(EventReply::reject(id, "invalid: bad signature"));
+        }
+        // The relay-wide byte budget, charged only for verified events so forgeries cannot
+        // drain it.
+        let per_hour = cfg_large_hour(&cfg);
+        if large
+            && !self.large.lock().unwrap_or_else(|e| e.into_inner()).take_n(
+                text.len() as f64,
+                per_hour / 3600.0,
+                per_hour,
+            )
+        {
+            return EventReply::reject(
+                id,
+                "rate-limited: relay is taking no more large events now",
+            );
         }
         // 13. Store (or only relay, for ephemeral kinds).
         let event = Arc::new(event);

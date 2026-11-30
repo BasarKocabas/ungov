@@ -89,6 +89,13 @@ pub struct Rate {
     pub events_burst: u32,
     pub reqs_per_minute_per_connection: u32,
     pub events_per_hour_per_key: u32,
+    /// Bytes of large-kind events (kinds whose own `max_event_bytes` is above the default:
+    /// group events, gift wraps, key packages) one connection may send per minute. PoW
+    /// prices events, not bytes, so this bounds large junk (owner, 2026-11-30).
+    pub large_bytes_per_minute_per_connection: u64,
+    /// Bytes of large-kind events the whole relay stores per hour: a ceiling on disk growth
+    /// whoever sends them. Under attack, real ones are refused too until it refills.
+    pub large_bytes_per_hour: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +200,9 @@ impl Default for Rate {
             events_burst: 10,
             reqs_per_minute_per_connection: 60,
             events_per_hour_per_key: 120,
+            // Four full-size welcomes a minute; a 500-member group's invite of 20 is 10 MB.
+            large_bytes_per_minute_per_connection: 8 * 1024 * 1024,
+            large_bytes_per_hour: 1024 * 1024 * 1024,
         }
     }
 }
@@ -237,6 +247,12 @@ impl Config {
             .kind
             .get(&kind)
             .and_then(|k| k.max_content_bytes)
+    }
+
+    /// A kind allowed past the default event size: its bytes count against the large-kind
+    /// byte limits (`rate.large_bytes_*`).
+    pub fn is_large(&self, kind: u16) -> bool {
+        self.max_event_bytes(kind) > self.limits.max_event_bytes
     }
 
     pub fn min_pow(&self, kind: u16) -> u8 {

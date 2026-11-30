@@ -587,18 +587,17 @@ async fn a_two_mib_group_event_is_accepted_and_served() {
 #[tokio::test]
 async fn a_slow_reader_of_big_events_is_cut_off_by_bytes() {
     let h = Harness::new(|_| {});
-    let (mut a, mut b) = (h.client().await, h.client().await);
+    let (mut a, mut a2, mut b) = (h.client().await, h.client().await, h.client().await);
     let k = Keys::generate();
     b.send(json!(["REQ", "live", {"kinds": [445]}])).await;
     assert_eq!(b.recv().await[0], "EOSE");
-    // b reads nothing while six 1.5 MB events arrive: far below the 256-message bound, but
-    // past the byte budget, so its subscription is closed instead of holding 9 MB.
+    // b reads nothing while six 1.5 MB events arrive (from two connections, each within its
+    // byte limit): far below the 256-message bound, but past the byte budget, so its
+    // subscription is closed instead of holding 9 MB.
     for i in 0..6 {
-        let unsigned =
-            EventBuilder::new(Kind::from_u16(445), format!("{i}{}", "x".repeat(1_500_000)))
-                .tags([Tag::parse(["h", "ab"]).unwrap()])
-                .finalize_unsigned(k.public_key());
-        assert!(a.publish(&k.sign_event(unsigned).unwrap()).await.0);
+        let unsigned = big_group_event(&k, i, 1_500_000);
+        let publisher = if i % 2 == 0 { &mut a } else { &mut a2 };
+        assert!(publisher.publish(&k.sign_event(unsigned).unwrap()).await.0);
     }
     let mut events = 0;
     loop {
@@ -1023,4 +1022,81 @@ async fn wraps_reach_only_their_recipient() {
     let got = r.recv().await;
     assert_eq!(got[2]["id"], second.id.to_hex());
     assert_eq!(c.try_recv(Duration::from_millis(300)).await, None);
+}
+
+/// An unsigned kind 445 of about `len` bytes of content, distinct per `i`.
+fn big_group_event(k: &Keys, i: usize, len: usize) -> nostr::event::UnsignedEvent {
+    EventBuilder::new(Kind::from_u16(445), format!("{i}{}", "x".repeat(len)))
+        .tags([Tag::parse(["h", "ab"]).unwrap()])
+        .finalize_unsigned(k.public_key())
+}
+
+#[tokio::test]
+async fn large_kinds_are_limited_by_bytes_per_connection_and_relay() {
+    let h = Harness::new(|c| {
+        c.rate.large_bytes_per_minute_per_connection = 2_500_000;
+        c.rate.large_bytes_per_hour = 5_000_000;
+    });
+    let (mut a, mut b, mut c) = (h.client().await, h.client().await, h.client().await);
+    let k = Keys::generate();
+    let ev = |i| k.sign_event(big_group_event(&k, i, 1_000_000)).unwrap();
+    // Two 1 MB events fit a's 2.5 MB a minute; the third does not (the minute refills 42 KB a
+    // second). Small kinds are not counted.
+    assert!(a.publish(&ev(0)).await.0);
+    assert!(a.publish(&ev(1)).await.0);
+    let (ok, msg) = a.publish(&ev(2)).await;
+    assert_eq!(
+        (ok, msg.as_str()),
+        (false, "rate-limited: too many bytes on this connection")
+    );
+    assert!(a.publish(&note(&k, 1, "small", vec![])).await.0);
+    // b and c have their own minutes, but the relay's 5 MB an hour runs out after two more.
+    assert!(b.publish(&ev(3)).await.0);
+    assert!(b.publish(&ev(4)).await.0);
+    let (ok, msg) = c.publish(&ev(5)).await;
+    assert_eq!(
+        (ok, msg.as_str()),
+        (
+            false,
+            "rate-limited: relay is taking no more large events now"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_query_stops_at_its_byte_budget_newest_first() {
+    let h = Harness::new(|c| c.rate.large_bytes_per_minute_per_connection = 1 << 30);
+    let mut a = h.client().await;
+    let k = Keys::generate();
+    // 20 events of 1.9 MB (38 MB) over 20 seconds: one REQ returns the newest that fit 32 MiB.
+    let start = Timestamp::now().as_secs() - 100;
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        let mut unsigned = big_group_event(&k, i, 1_900_000);
+        unsigned.created_at = Timestamp::from_secs(start + i as u64);
+        let e = k.sign_event(unsigned).unwrap();
+        ids.push(e.id.to_hex());
+        assert!(a.publish(&e).await.0, "{i}");
+    }
+    let got = ids_of(&a.req("q", vec![json!({"kinds": [445]})]).await.unwrap());
+    let fit = ungov_relay::relay::QUERY_BYTES / 1_900_200;
+    assert_eq!(got.len(), fit);
+    ids.reverse();
+    assert_eq!(got, ids[..fit]);
+}
+
+#[tokio::test]
+async fn only_events_may_be_larger_than_the_old_message_limit() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let authors: Vec<String> = (0..5_000).map(|i| format!("{i:064x}")).collect();
+    c.send(json!(["REQ", "s", {"authors": authors}])).await;
+    assert_eq!(
+        c.recv().await,
+        json!(["NOTICE", "invalid: message too large"])
+    );
+}
+
+fn ids_of(events: &[Event]) -> Vec<String> {
+    events.iter().map(|e| e.id.to_hex()).collect()
 }
