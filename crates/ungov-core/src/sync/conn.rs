@@ -28,6 +28,8 @@ use crate::vault::{hex, unhex};
 pub const WAIT: Duration = Duration::from_secs(30);
 /// Most events one `fetch` collects; a relay that streams more is cut off.
 pub const MAX_FETCH: usize = 5_000;
+/// Most bytes of events one `fetch` collects.
+pub const MAX_FETCH_BYTES: usize = 32 * 1024 * 1024;
 /// Largest relay message accepted: the largest event (a 2 MiB group event or welcome) in its
 /// `["EVENT",<subscription>,…]` frame, far below the library default of 64 MiB, so a hostile
 /// relay cannot balloon memory.
@@ -209,21 +211,29 @@ impl RelayConn {
         self.ok(id, deadline).await
     }
 
-    /// Stored events matching `filters`, as raw JSON, until `EOSE` (at most [`MAX_FETCH`]).
+    /// Stored events matching `filters`, as raw JSON, until `EOSE` (at most [`MAX_FETCH`]
+    /// events and [`MAX_FETCH_BYTES`]: with 2 MiB events allowed, a hostile relay could
+    /// otherwise make one fetch hold gigabytes).
     pub async fn fetch(&mut self, filters: &[Filter]) -> Result<Vec<String>, ConnError> {
         let sub = self.sub_id();
         let mut req = vec![json!("REQ"), json!(sub)];
         req.extend(filters.iter().map(|f| json!(f)));
         self.send(Value::Array(req)).await?;
         let deadline = Instant::now() + 2 * WAIT;
-        let mut out = Vec::new();
-        while out.len() < MAX_FETCH {
+        let mut out: Vec<String> = Vec::new();
+        let mut bytes = 0usize;
+        while out.len() < MAX_FETCH && bytes < MAX_FETCH_BYTES {
             let m = self.recv_by(deadline).await?;
             if m.str(0).as_deref() != Some(sub.as_str()) {
                 continue;
             }
             match m.kind.as_str() {
-                "EVENT" => out.extend(m.rest.get(1).map(|e| e.get().to_owned())),
+                "EVENT" => {
+                    if let Some(e) = m.rest.get(1) {
+                        bytes += e.get().len();
+                        out.push(e.get().to_owned());
+                    }
+                }
                 "EOSE" => break,
                 "CLOSED" => return Err(ConnError::Refused(m.str(1).unwrap_or_default())),
                 _ => {}

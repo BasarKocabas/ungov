@@ -1085,13 +1085,16 @@ impl Core {
             })
             .await
             .map_err(|e| Error::Mls(e.to_string()))?;
-        let SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } = sent
-        else {
-            return Err(Error::Mls("unexpected invite result".into()));
+        let (msg, welcomes, pending) = match sent {
+            SendResult::GroupEvolution {
+                msg,
+                welcomes,
+                pending,
+            } => (msg, welcomes, pending),
+            // The group is settling a change: MDK makes the invite once it is stable and hands
+            // it to `group_process` (auto-publish), which checks the welcomes' size the same way.
+            SendResult::Queued { .. } => return Ok(()),
+            _ => return Err(Error::Mls("unexpected invite result".into())),
         };
         // A welcome carries the whole member tree: one that no relay would take must stop the
         // invite before its commit goes out, or the members would be added but never let in.
@@ -1917,8 +1920,22 @@ impl Core {
                 failed = failed.or(Some(e));
             }
         }
-        let mut store = sync::engine::lock(&session.store);
+        // An invite MDK held back while the group settled: refused, as `group_invite_for` refuses,
+        // when a welcome would not fit a relay, before its commit goes out.
+        let mut autos = Vec::new();
         for auto in engine.drain_auto_publish() {
+            if !auto.welcomes.is_empty()
+                && groups::welcomes_fit(&auto.welcomes, ungov_proto::MAX_BIG_EVENT).is_err()
+            {
+                if let Err(e) = engine.publish_failed(auto.pending).await {
+                    failed = failed.or(Some(Error::Mls(e.to_string())));
+                }
+                continue;
+            }
+            autos.push(auto);
+        }
+        let mut store = sync::engine::lock(&session.store);
+        for auto in autos {
             if let Some(group) = groups::group_of(&groups, &auto.msg) {
                 let staged = Some((auto.pending, auto.welcomes.as_slice()));
                 groups::publish(&mut store, identity, group, &auto.msg, staged, preset)?;

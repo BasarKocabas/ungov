@@ -307,6 +307,15 @@ pub(crate) fn ingest_wrap(
     } else {
         "received"
     };
+    // A wrap can now carry about 1.1 MiB of text; we keep at most MAX_STORED_TEXT of it.
+    let mut content = m.content;
+    if content.len() > MAX_STORED_TEXT {
+        let mut end = MAX_STORED_TEXT;
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        content.truncate(end);
+    }
     let stored = tx
         .prepare_cached(
             "INSERT OR IGNORE INTO dm_message
@@ -319,7 +328,7 @@ pub(crate) fn ingest_wrap(
             m.rumor_id.as_bytes().as_slice(),
             m.sender.as_bytes().as_slice(),
             m.created_at as i64,
-            m.content,
+            content,
             state
         ])?;
     Ok(if stored == 0 {
@@ -331,6 +340,13 @@ pub(crate) fn ingest_wrap(
         }
     })
 }
+
+/// Most invitations one identity keeps waiting for accept or decline.
+pub const MAX_INVITES: i64 = 50;
+/// Most bytes of waiting invitations per identity (a welcome to a large group is up to 2 MiB).
+pub const MAX_INVITE_BYTES: usize = 32 * 1024 * 1024;
+/// Most text kept of a received message: four times what we send ([`MAX_TEXT`]).
+pub const MAX_STORED_TEXT: usize = 4 * MAX_TEXT;
 
 /// A wrap that opened into something other than a chat message: keep it as an invitation if
 /// its rumor is a Marmot welcome (kind 444), sealed by someone not in this vault (INV-6).
@@ -351,6 +367,18 @@ fn invite(
     if gift.rumor.kind != Kind::Custom(transport_nostr_peeler::KIND_MARMOT_WELCOME_RUMOR) || ours {
         return Ok(Ingested::Dropped);
     }
+    // Anyone can send invitations, each up to 2 MiB: past the cap new ones are dropped until
+    // the user declines or accepts some, so a stranger cannot fill the disk.
+    let (count, bytes): (i64, i64) = tx
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(octet_length(raw)), 0) FROM mls_invite
+             WHERE identity_id = ?",
+        )?
+        .query_row([identity], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let raw = wrap.as_json();
+    if count >= MAX_INVITES || bytes as usize + raw.len() > MAX_INVITE_BYTES {
+        return Ok(Ingested::Dropped);
+    }
     tx.prepare_cached(
         "INSERT OR IGNORE INTO mls_invite (wrap_id, identity_id, inviter, raw, received_at)
          VALUES (?, ?, ?, ?, ?)",
@@ -359,7 +387,7 @@ fn invite(
         wrap.id.as_bytes().as_slice(),
         identity,
         gift.sender.as_bytes().as_slice(),
-        wrap.as_json(),
+        raw,
         now as i64
     ])?;
     Ok(Ingested::Invite { identity })
@@ -894,6 +922,74 @@ mod tests {
         let worst = "\u{1}".repeat(MAX_RUMOR_JSON / 6 - 100);
         let r = rumor(&a.public_key(), &b.public_key(), &worst, NOW).unwrap();
         assert!(open(&b, &wrap0(&a, &r, &b.public_key()), NOW).is_ok());
+    }
+
+    /// A rumor of `kind` from `a` to `b` with `content`, built directly (no length checks).
+    fn raw_rumor(a: &Keys, b: &Keys, kind: Kind, content: &str) -> UnsignedEvent {
+        let mut r = EventBuilder::new(kind, content)
+            .tag(Tag::public_key(b.public_key()))
+            .custom_created_at(Timestamp::from_secs(NOW))
+            .finalize_unsigned(a.public_key());
+        r.ensure_id();
+        r
+    }
+
+    #[test]
+    fn a_long_received_message_is_kept_cut() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let (_d, mut s, bob) = vault(&b);
+        // Another client's 100 KB message, with a multi-byte character across the cut.
+        let text = format!("{}é{}", "a".repeat(MAX_STORED_TEXT - 1), "b".repeat(40_000));
+        let r = raw_rumor(&a, &b, Kind::PrivateDirectMessage, &text);
+        deliver(&mut s, &wrap0(&a, &r, &b.public_key())).unwrap();
+        let stored: String = s
+            .conn
+            .query_row(
+                "SELECT content FROM dm_message WHERE identity_id = ?",
+                [bob],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "a".repeat(MAX_STORED_TEXT - 1));
+    }
+
+    #[test]
+    fn waiting_invitations_are_capped_by_count_and_bytes() {
+        let b = Keys::generate();
+        let invite = |content: &str| {
+            let a = Keys::generate();
+            let r = raw_rumor(&a, &b, Kind::Custom(444), content);
+            wrap0(&a, &r, &b.public_key())
+        };
+        let (_d, mut s, _) = vault(&b);
+        for i in 0..MAX_INVITES {
+            let got = deliver(&mut s, &invite(&i.to_string())).unwrap();
+            assert!(matches!(got, Ingested::Invite { .. }), "{i}");
+        }
+        assert!(matches!(
+            deliver(&mut s, &invite("one more")).unwrap(),
+            Ingested::Dropped
+        ));
+        // Large ones stop at the byte cap well before the count.
+        let (_d, mut s, bob) = vault(&b);
+        let big = "x".repeat(500_000);
+        let mut kept = 0;
+        while matches!(
+            deliver(&mut s, &invite(&big)).unwrap(),
+            Ingested::Invite { .. }
+        ) {
+            kept += 1;
+        }
+        let bytes: i64 = s
+            .conn
+            .query_row(
+                "SELECT sum(octet_length(raw)) FROM mls_invite WHERE identity_id = ?",
+                [bob],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(kept > 10 && kept < MAX_INVITES, "{kept}");
+        assert!(bytes as usize <= MAX_INVITE_BYTES);
     }
 
     #[test]

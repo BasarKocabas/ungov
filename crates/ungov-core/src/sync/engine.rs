@@ -524,9 +524,10 @@ const GROUP_PAGE: usize = 100;
 const MAX_GROUP_CATCHUP: usize = 100_000;
 
 /// Every stored event matching `filter`, newest first in pages of [`GROUP_PAGE`], each new
-/// one handed to `take`. A relay's `until` is inclusive, so a full page holding nothing new
-/// (many events in one second, as anyone who knows the `h` can post) moves on to the second
-/// before it instead of stopping there.
+/// one handed to `take`. Paging goes on while a page brings anything: a relay may end a page
+/// early by bytes (ours stop at 32 MiB), so a short page does not mean the end. A relay's
+/// `until` is inclusive, so a page holding nothing new (many events in one second, as anyone
+/// who knows the `h` can post) moves on to the second before it instead of stopping there.
 async fn fetch_pages(
     conn: &mut RelayConn,
     filter: &Filter,
@@ -554,7 +555,7 @@ async fn fetch_pages(
             })
             .await?;
         let next = match oldest {
-            Some(t) if got >= GROUP_PAGE && seen.len() < MAX_GROUP_CATCHUP => {
+            Some(t) if got > 0 && seen.len() < MAX_GROUP_CATCHUP => {
                 if fresh == 0 {
                     t.checked_sub(1)
                 } else {
