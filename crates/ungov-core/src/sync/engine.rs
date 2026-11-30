@@ -485,6 +485,8 @@ async fn groups_session(
     // Whether the work left belongs to a full pass (its end records the sync and schedules
     // the next full pass).
     let mut in_full = false;
+    // When that full pass began: what its end records, however many resumes it took.
+    let mut full_started = 0u64;
     // Whether this relay does NIP-77; until known, yes.
     let mut nip77 = true;
     // Refusals for being busy in a row: the wait before trying again doubles, up to 80 s.
@@ -529,10 +531,7 @@ async fn groups_session(
             resume_at = None;
             next_full = now_i;
         }
-        let leftover = !(todo.is_empty()
-            && need_left.is_empty()
-            && crowded_left.is_empty()
-            && page_cursor.is_none());
+        let leftover = left_over(&todo, &need_left, &crowded_left, &page_cursor);
         // Work left waits for its resume time (the relay's budget refills); a new full pass
         // waits for its own. Never both at once, so a cut pass cannot restart at once.
         let run = if leftover {
@@ -544,6 +543,7 @@ async fn groups_session(
         if run {
             if !leftover {
                 in_full = true;
+                full_started = started;
                 if nip77 {
                     todo.push((since, started + GROUP_FUTURE));
                 } else {
@@ -610,7 +610,7 @@ async fn groups_session(
                         relay.id,
                         Class::Groups.as_str(),
                         &hash,
-                        started,
+                        full_started,
                     );
                 }
             } else {
@@ -635,10 +635,10 @@ async fn groups_session(
             .until(nostr::types::Timestamp::from_secs(now_s))
             .limit(GROUP_PAGE);
         let sub = conn.subscribe(&[filter.clone().limit(0), gap]).await?;
-        let leftover = !(todo.is_empty()
-            && need_left.is_empty()
-            && crowded_left.is_empty()
-            && page_cursor.is_none());
+        // "Held a while" counts from now, not from a tick missed during a wait.
+        poll.reset();
+        let mut heard = false;
+        let leftover = left_over(&todo, &need_left, &crowded_left, &page_cursor);
         let wake = match resume_at {
             Some(t) if leftover => t,
             _ => next_full,
@@ -649,11 +649,16 @@ async fn groups_session(
         loop {
             tokio::select! {
                 raw = conn.next_event() => match raw {
-                    Ok(raw) => take(&raw),
+                    Ok(raw) => {
+                        heard = true;
+                        take(&raw);
+                    }
                     // The relay's request budget is spent: wait (longer each time in a row),
                     // publishing what falls due meanwhile, then go round again.
                     Err(ConnError::Refused(why)) if why.starts_with("rate-limited") => {
-                        refused_at = Some(now_ms() / 1000);
+                        // Refused before it served anything (as it opened): its gap was never
+                        // asked, so the next one starts where this one would have.
+                        refused_at = Some(if heard { now_ms() / 1000 } else { closed_at });
                         busy += 1;
                         let until = tokio::time::Instant::now()
                             + GROUP_WAIT * 2u32.pow((busy - 1).min(4));
@@ -675,6 +680,7 @@ async fn groups_session(
                 _ = poll.tick() => {
                     // The subscription held a while: the relay is not refusing us any more.
                     busy = 0;
+                    heard = true;
                     let backfill = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
                     if backfill.iter().any(|w| hs.contains(w)) {
                         break;
@@ -689,6 +695,16 @@ async fn groups_session(
         // When it really closed: a refused subscription closed before the wait.
         closed_at = refused_at.unwrap_or_else(|| now_ms() / 1000);
     }
+}
+
+/// Whether a pass left work for the next one.
+fn left_over(
+    todo: &[(u64, u64)],
+    need_left: &[EventId],
+    crowded_left: &[u64],
+    page_cursor: &Option<Option<u64>>,
+) -> bool {
+    !(todo.is_empty() && need_left.is_empty() && crowded_left.is_empty() && page_cursor.is_none())
 }
 
 /// One catch-up pass: fetch what an earlier pass left, then reconcile the windows in `todo`,

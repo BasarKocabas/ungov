@@ -1255,18 +1255,25 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u
     if churn {
         // Requests sent (REQ and NEG-OPEN filters, refused ones included) over 30 s once the
         // catch-up has spent the budget: a few dozen when passes wait, thousands if not.
+        // Group connections only (filters for kind 445): the test config resyncs the other
+        // classes every second.
         let sent = |net: &Net| {
             net.relays[0]
                 .conns()
                 .iter()
-                .map(|c| c.filters.len())
-                .sum::<usize>()
+                .flat_map(|c| c.filters.iter())
+                .filter(|f| {
+                    f.kinds
+                        .as_ref()
+                        .is_some_and(|k| k.contains(&nostr::event::Kind::Custom(445)))
+                })
+                .count()
         };
         tokio::time::sleep(Duration::from_secs(15)).await;
         let before = sent(&net);
         tokio::time::sleep(Duration::from_secs(30)).await;
         let during = sent(&net) - before;
-        assert!(during < 300, "{during} requests in 30 s");
+        assert!(during < 60, "{during} requests in 30 s");
         return;
     }
     // A relay taking few requests a minute makes the catch-up take minutes.
