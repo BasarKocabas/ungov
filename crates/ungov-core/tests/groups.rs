@@ -1111,7 +1111,7 @@ async fn a_disbanded_group_follows_its_history_rule() {
 /// so a relay lists it first, must not hide the commit from an offline member's catch-up.
 #[tokio::test(flavor = "multi_thread")]
 async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
-    junk_around_a_commit(None, 0, None).await;
+    junk_around_a_commit(None, 0, None, false).await;
 }
 
 /// The same with a relay that reconciles at most 200 records at once and 300 older junk
@@ -1119,7 +1119,7 @@ async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
 /// time (fourth review of task 7, S1).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_reconciliation_is_split_not_paged_by_time() {
-    junk_around_a_commit(Some(200), 300, None).await;
+    junk_around_a_commit(Some(200), 300, None, false).await;
 }
 
 /// The same on a relay taking 12 requests a minute per connection: the split reconciliations
@@ -1128,10 +1128,17 @@ async fn a_refused_reconciliation_is_split_not_paged_by_time() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "slow (about 3 minutes at 12 requests a minute); run with --ignored"]
 async fn a_busy_relay_is_waited_for_during_catch_up() {
-    junk_around_a_commit(Some(200), 300, Some(12)).await;
+    junk_around_a_commit(Some(200), 300, Some(12), false).await;
 }
 
-async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u32>) {
+/// On that busy relay, a pass cut short waits for its resume time instead of starting again
+/// at once (eighth review of task 7, B-1: it churned requests as fast as the relay answered).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_pass_waits_instead_of_churning() {
+    junk_around_a_commit(Some(200), 300, Some(12), true).await;
+}
+
+async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u32>, churn: bool) {
     let net = Net::with(1, move |cfg| {
         cfg.pow.kind.insert(1059, 8);
         if let Some(n) = max_neg {
@@ -1245,6 +1252,23 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u
         .unwrap();
 
     b.start_sync(net.transport.clone(), cfg()).unwrap();
+    if churn {
+        // Requests sent (REQ and NEG-OPEN filters, refused ones included) over 30 s once the
+        // catch-up has spent the budget: a few dozen when passes wait, thousands if not.
+        let sent = |net: &Net| {
+            net.relays[0]
+                .conns()
+                .iter()
+                .map(|c| c.filters.len())
+                .sum::<usize>()
+        };
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let before = sent(&net);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let during = sent(&net) - before;
+        assert!(during < 300, "{during} requests in 30 s");
+        return;
+    }
     // A relay taking few requests a minute makes the catch-up take minutes.
     let rounds = if reqs.is_some() { 12_000 } else { 1200 };
     settle_for(&mut [&mut a, &mut b], "bob catches up", rounds, |cs| {

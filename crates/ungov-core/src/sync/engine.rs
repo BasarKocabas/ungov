@@ -477,19 +477,27 @@ async fn groups_session(
     let mut pruned_at = 0u64;
     // Work a pass left because the relay's request budget ran out, resumed by the next pass
     // rather than redone: windows still to reconcile, IDs found but not fetched, crowded
-    // seconds not yet paged.
+    // seconds not yet paged; on a relay without NIP-77, where time paging stopped.
     let mut todo: Vec<(u64, u64)> = Vec::new();
     let mut need_left: Vec<EventId> = Vec::new();
     let mut crowded_left: Vec<u64> = Vec::new();
+    let mut page_cursor: Option<Option<u64>> = None;
+    // Whether the work left belongs to a full pass (its end records the sync and schedules
+    // the next full pass).
+    let mut in_full = false;
+    // Whether this relay does NIP-77; until known, yes.
+    let mut nip77 = true;
     // Refusals for being busy in a row: the wait before trying again doubles, up to 80 s.
     let mut busy = 0u32;
     // The next full catch-up (the whole kept window); the first is now.
     let mut next_full = tokio::time::Instant::now();
-    // A pass cut short resumes then.
+    // Work left resumes then (`None`: nothing left).
     let mut resume_at: Option<tokio::time::Instant> = None;
-    // When the live subscription last closed (to publish, or for a pass): its reopening asks
-    // for what was stored since then (and since a pass's start), up to now.
+    // When the live subscription last closed: its reopening asks for what was stored since.
     let mut closed_at = now_ms() / 1000;
+    let mut poll =
+        tokio::time::interval_at(tokio::time::Instant::now() + ctx.cfg.poll, ctx.cfg.poll);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Publish only while no subscription is open: `RelayConn::publish` skips anything
         // but its `OK`. A pass never waits on the relay, so nothing due waits long behind one.
@@ -517,35 +525,59 @@ async fn groups_session(
             todo.clear();
             need_left.clear();
             crowded_left.clear();
+            page_cursor = None;
+            resume_at = None;
             next_full = now_i;
         }
-        let resuming = resume_at.is_some_and(|t| now_i >= t);
-        let full_pass = now_i >= next_full;
-        if full_pass && todo.is_empty() && need_left.is_empty() && crowded_left.is_empty() {
-            todo.push((since, started + GROUP_FUTURE));
-        }
+        let leftover = !(todo.is_empty()
+            && need_left.is_empty()
+            && crowded_left.is_empty()
+            && page_cursor.is_none());
+        // Work left waits for its resume time (the relay's budget refills); a new full pass
+        // waits for its own. Never both at once, so a cut pass cannot restart at once.
+        let run = if leftover {
+            resume_at.is_none_or(|t| now_i >= t)
+        } else {
+            now_i >= next_full
+        };
         let mut gap_from = closed_at;
-        let pending = !(todo.is_empty() && need_left.is_empty() && crowded_left.is_empty());
-        if pending && (full_pass || resuming || resume_at.is_none()) {
+        if run {
+            if !leftover {
+                in_full = true;
+                if nip77 {
+                    todo.push((since, started + GROUP_FUTURE));
+                } else {
+                    page_cursor = Some(None);
+                }
+            }
             full.store(false, std::sync::atomic::Ordering::Relaxed);
-            let complete = group_pass(
-                ctx,
-                conn,
-                identity,
-                relay,
-                &filter,
-                hs,
-                &take,
-                &full,
-                (&mut todo, &mut need_left, &mut crowded_left),
-            )
-            .await?;
+            let mut complete = if nip77 {
+                group_pass(
+                    ctx,
+                    conn,
+                    identity,
+                    relay,
+                    &filter,
+                    hs,
+                    &take,
+                    &full,
+                    (&mut todo, &mut need_left, &mut crowded_left),
+                )
+                .await?
+            } else {
+                Some(true)
+            };
             if complete.is_none() {
-                // No NIP-77 here: by time. A group new on this relay: its whole history
-                // (commits before we joined included); then from an hour before the last.
+                // No NIP-77 here (or refused for good): by time from now on.
+                nip77 = false;
                 todo.clear();
                 need_left.clear();
                 crowded_left.clear();
+                page_cursor = Some(None);
+            }
+            if let Some(cursor) = page_cursor.as_mut() {
+                // A group new on this relay: its whole history (commits before we joined
+                // included); then from an hour before the last full pass.
                 let last = lock(&ctx.store)
                     .sync_state(identity, relay.id, Class::Groups.as_str(), &hash)
                     .ok()
@@ -554,24 +586,25 @@ async fn groups_session(
                     Some(t) => filter.clone().since(nostr::types::Timestamp::from_secs(t)),
                     None => filter.clone(),
                 };
-                if pages_unless_busy(conn, &page, &take).await? {
-                    next_full = now_i + ctx.cfg.resync.min(GROUP_FULL_EVERY);
-                    let _ = lock(&ctx.store).set_sync_state(
-                        identity,
-                        relay.id,
-                        Class::Groups.as_str(),
-                        &hash,
-                        started,
-                    );
-                } else {
-                    resume_at = Some(now_i + GROUP_RESUME);
-                    next_full = now_i + GROUP_RESUME;
+                let done = pages_unless_busy(conn, &page, &take, cursor).await?;
+                if done {
+                    page_cursor = None;
                 }
-            } else if complete == Some(true) {
+                complete = Some(done);
+            }
+            if complete == Some(true) {
                 resume_at = None;
                 busy = 0;
-                if full_pass {
-                    next_full = now_i + ctx.cfg.resync.min(GROUP_FULL_EVERY);
+                if in_full {
+                    in_full = false;
+                    // Full passes by ID are cheap (IDs only) and run often for groups; by
+                    // time they download events, so at the usual resync.
+                    let every = if nip77 {
+                        ctx.cfg.resync.min(GROUP_FULL_EVERY)
+                    } else {
+                        ctx.cfg.resync
+                    };
+                    next_full = now_i + every;
                     let _ = lock(&ctx.store).set_sync_state(
                         identity,
                         relay.id,
@@ -587,8 +620,6 @@ async fn groups_session(
             *failures = 0;
             let _ = lock(&ctx.store).relay_health(relay.id, true, now_ms() / 1000);
             gap_from = gap_from.min(started);
-        } else if resume_at.is_some_and(|t| t <= now_i) && !pending {
-            resume_at = None;
         }
         // Two filters: new events whatever their date (members' clocks differ), and what was
         // stored while it was closed: dated from a little before then up to now, so neither
@@ -604,16 +635,25 @@ async fn groups_session(
             .until(nostr::types::Timestamp::from_secs(now_s))
             .limit(GROUP_PAGE);
         let sub = conn.subscribe(&[filter.clone().limit(0), gap]).await?;
-        let wake = resume_at.map_or(next_full, |r| r.min(next_full));
+        let leftover = !(todo.is_empty()
+            && need_left.is_empty()
+            && crowded_left.is_empty()
+            && page_cursor.is_none());
+        let wake = match resume_at {
+            Some(t) if leftover => t,
+            _ => next_full,
+        };
         let timer = tokio::time::sleep_until(wake);
         tokio::pin!(timer);
+        let mut refused_at = None;
         loop {
             tokio::select! {
                 raw = conn.next_event() => match raw {
                     Ok(raw) => take(&raw),
                     // The relay's request budget is spent: wait (longer each time in a row),
-                    // publishing what falls due meanwhile, then reconcile the gap and reopen.
+                    // publishing what falls due meanwhile, then go round again.
                     Err(ConnError::Refused(why)) if why.starts_with("rate-limited") => {
+                        refused_at = Some(now_ms() / 1000);
                         busy += 1;
                         let until = tokio::time::Instant::now()
                             + GROUP_WAIT * 2u32.pow((busy - 1).min(4));
@@ -627,13 +667,12 @@ async fn groups_session(
                             ))
                             .await;
                         }
-                        resume_at = Some(tokio::time::Instant::now());
                         break;
                     }
                     Err(e) => return Err(e),
                 },
                 _ = &mut timer => break,
-                _ = sleep(ctx.cfg.poll) => {
+                _ = poll.tick() => {
                     // The subscription held a while: the relay is not refusing us any more.
                     busy = 0;
                     let backfill = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
@@ -647,7 +686,8 @@ async fn groups_session(
             }
         }
         conn.unsubscribe(&sub).await?;
-        closed_at = now_ms() / 1000;
+        // When it really closed: a refused subscription closed before the wait.
+        closed_at = refused_at.unwrap_or_else(|| now_ms() / 1000);
     }
 }
 
@@ -693,7 +733,8 @@ async fn group_pass(
             break;
         }
         let at = nostr::types::Timestamp::from_secs(t);
-        if !pages_unless_busy(conn, &filter.clone().since(at).until(at), take).await? {
+        let mut cursor = None;
+        if !pages_unless_busy(conn, &filter.clone().since(at).until(at), take, &mut cursor).await? {
             crowded_left.push(t);
             return Ok(Some(false));
         }
@@ -703,13 +744,16 @@ async fn group_pass(
     ))
 }
 
-/// [`fetch_pages`], but `false` instead of an error when the relay's request budget runs out.
+/// [`fetch_pages`] from `cursor` (an `until`; `None`: the newest), but `false` instead of an
+/// error when the relay's request budget runs out, with `cursor` where it stopped, so the next
+/// pass resumes there instead of starting over.
 async fn pages_unless_busy(
     conn: &mut RelayConn,
     filter: &Filter,
     take: &impl Fn(&str),
+    cursor: &mut Option<u64>,
 ) -> Result<bool, ConnError> {
-    match fetch_pages(conn, filter, take).await {
+    match fetch_pages(conn, filter, take, cursor).await {
         Err(ConnError::Refused(why)) if why.starts_with("rate-limited") => Ok(false),
         other => other.map(|()| true),
     }
@@ -856,14 +900,14 @@ async fn fetch_pages(
     conn: &mut RelayConn,
     filter: &Filter,
     take: &impl Fn(&str),
+    until: &mut Option<u64>,
 ) -> Result<(), ConnError> {
-    let mut until: Option<u64> = None;
     let mut seen: HashSet<EventId> = HashSet::new();
     let mut pages = 0usize;
     loop {
         pages += 1;
         let mut page = filter.clone().limit(GROUP_PAGE);
-        if let Some(u) = until {
+        if let Some(u) = *until {
             page = page.until(nostr::types::Timestamp::from_secs(u));
         }
         let (mut fresh, mut oldest) = (0usize, None::<u64>);
@@ -895,7 +939,7 @@ async fn fetch_pages(
             // relay ignoring `until` answers every page alike). Pages are capped as well.
             Some(n) if fresh == 0 && until.is_some_and(|u| n >= u) => return Ok(()),
             Some(_) if pages >= MAX_GROUP_PAGES => return Ok(()),
-            Some(n) => until = Some(n),
+            Some(n) => *until = Some(n),
             None => return Ok(()),
         }
     }
