@@ -985,3 +985,110 @@ async fn a_reviewed_invitation_waits_for_confirm_or_decline() {
     assert!(b.group_confirm(bob.id, &wrap_second).await.is_err());
     assert!(!b.group_joined(bob.id, &second).unwrap());
 }
+
+/// Invariant review (task 6): a member removed from a keep group and invited back is in the
+/// group again, not in Past groups, and "delete history" cannot wipe the live group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_past_group_joined_again_is_live_not_past() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let share = [b.share(bob.id).unwrap()];
+    let group = a
+        .group_create(alice.id, "record", HistoryRule::Keep, &share)
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    a.group_send(alice.id, &group, None, "first").await.unwrap();
+    settle(&mut [&mut a, &mut b], "bob reads", |cs| {
+        has(cs[1], &bob, &group, "first")
+    })
+    .await;
+    a.group_remove(alice.id, &group, &[bob.pubkey])
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b], "bob removed", |cs| {
+        !cs[1].group_joined(bob.id, &group).unwrap()
+            && cs[0].store().unwrap().mls_pending_all().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(b.group_past_list(bob.id).unwrap().len(), 1);
+
+    // Bob's key package was replaced at his first accept; wait for the new one, then invite.
+    let share = b.share(bob.id).unwrap();
+    for _ in 0..200 {
+        if a.group_invite(alice.id, &group, std::slice::from_ref(&share))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    settle(&mut [&mut a, &mut b], "bob's welcome sent", |cs| {
+        cs[0].store().unwrap().mls_pending_all().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    assert!(b.group_joined(bob.id, &group).unwrap());
+    assert!(
+        b.group_past_list(bob.id).unwrap().is_empty(),
+        "live again, not past"
+    );
+    assert!(
+        b.group_past_delete(bob.id, &group).is_err(),
+        "a live group's history is not deleted as a past one"
+    );
+    // The kept message is still there, now as the live group's history.
+    assert!(has(&b, &bob, &group, "first"));
+    a.group_send(alice.id, &group, None, "second")
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b], "bob reads again", |cs| {
+        has(cs[1], &bob, &group, "second")
+    })
+    .await;
+}
+
+/// Invariant review (task 6): MDK announces a disband, not a termination; the rule applies
+/// all the same. ungov offers no disband: the admin's side is a `dev` hook.
+#[cfg(feature = "dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disbanded_group_follows_its_history_rule() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let share = [b.share(bob.id).unwrap()];
+    let group = a
+        .group_create(alice.id, "secret", HistoryRule::Delete, &share)
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    a.group_send(alice.id, &group, None, "hush").await.unwrap();
+    settle(&mut [&mut a, &mut b], "bob reads", |cs| {
+        has(cs[1], &bob, &group, "hush")
+    })
+    .await;
+    a.group_disband(alice.id, &group).await.unwrap();
+    settle(&mut [&mut a, &mut b], "the disband lands", |cs| {
+        !cs[1].group_joined(bob.id, &group).unwrap()
+    })
+    .await;
+    assert!(b.group_past_list(bob.id).unwrap().is_empty());
+    assert!(
+        b.store()
+            .unwrap()
+            .group_messages(bob.id, &group, "", None, 10)
+            .unwrap()
+            .is_empty(),
+        "the delete rule wiped bob's copy"
+    );
+}

@@ -717,7 +717,11 @@ pub struct GroupReview {
     pub name: String,
     pub inviter: Author,
     pub members: u32,
+    /// The rule in the group's state now, which this device applies from joining on.
     pub history: HistoryRule,
+    /// `false`: the group carries no rule (another client, or older); `history` is then
+    /// keep, which deletes nothing.
+    pub rule_set: bool,
 }
 
 /// A group the identity left or was removed from under the keep rule.

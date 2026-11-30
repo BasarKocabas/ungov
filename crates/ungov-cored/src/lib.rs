@@ -810,15 +810,28 @@ impl Daemon {
                 let groups = s.core.group_list(p.identity).map_err(rpc)?;
                 // Private channels are groups too; each is linked from its workspace's
                 // directory (local reads only).
+                // Only where the linked group's members are all in the workspace: any workspace
+                // admin can name any group id in the directory, and must not be able to file
+                // an unrelated group of ours under the workspace (invariant review, task 6).
                 let mut channel_of = std::collections::HashMap::new();
-                for g in groups.iter().filter(|g| !g.broken) {
+                for w in groups.iter().filter(|g| !g.broken) {
                     let dir = s
                         .core
-                        .group_channels(p.identity, &g.group_id)
+                        .group_channels(p.identity, &w.group_id)
                         .map_err(rpc)?;
                     for c in dir.channels {
-                        if let Some(private) = c.private_group {
-                            channel_of.insert(private, hex(&g.group_id));
+                        let Some(private) = c.private_group else {
+                            continue;
+                        };
+                        let inside =
+                            groups
+                                .iter()
+                                .find(|g| g.group_id == private)
+                                .is_some_and(|g| {
+                                    !g.broken && g.members.iter().all(|m| w.members.contains(m))
+                                });
+                        if inside && private != w.group_id {
+                            channel_of.insert(private, hex(&w.group_id));
                         }
                     }
                 }
@@ -1752,6 +1765,7 @@ impl Daemon {
                     name: g.name,
                     inviter: author(&st.core.profile(&inviter).map_err(rpc)?.author),
                     history: rule_out(g.history),
+                    rule_set: g.rule_set,
                 }),
                 (Ok(_), None) => Err(err(code::INVALID, "no such invitation")),
                 (Err(e), _) => Err(rpc(e)),

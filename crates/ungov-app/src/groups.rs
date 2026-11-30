@@ -44,8 +44,9 @@ pub fn rule_line(rule: HistoryRule) -> &'static str {
 pub fn rule_limits(rule: HistoryRule) -> &'static str {
     match rule {
         HistoryRule::Delete => {
-            "Their own app does the deleting, so it can't stop anyone who already copied the \
-             messages or runs a modified app."
+            "Their own app does the deleting, once it is online to learn of the leave or \
+             removal, so it can't stop anyone who already copied the messages, runs a modified \
+             app, or keeps the device offline."
         }
         HistoryRule::Keep => {
             "Kept messages are a record, not proof: group messages aren't signed, so they can't \
@@ -210,6 +211,8 @@ pub struct ReviewedGroup {
     pub name: Option<String>,
     pub members: u32,
     pub history: HistoryRule,
+    /// The group carries a rule (else none: treated as keep).
+    pub rule_set: bool,
 }
 
 pub struct MembersPane {
@@ -322,6 +325,14 @@ impl Groups {
             .and_then(|c| self.group(c.place.workspace()))
     }
 
+    /// The group the open place reads and sends in: a private channel's own group, else the
+    /// workspace. Its rule, warnings and state are the ones that apply there.
+    fn place_group(&self) -> Option<&Group> {
+        self.chat
+            .as_ref()
+            .and_then(|c| self.group(c.place.target().0))
+    }
+
     /// Esc: close a confirmation, then a pane. `false`: nothing to close.
     pub fn back(&mut self) -> bool {
         if self.busy() {
@@ -368,7 +379,19 @@ fn msg(m: ungov_ipc::GroupMessageInfo) -> Msg {
 /// newest page now shows.
 pub fn refresh(chat: &mut Chat, page: GroupMessages) {
     chat.loading = false;
-    chat.recent = page.messages.into_iter().map(msg).collect();
+    let new: Vec<Msg> = page.messages.into_iter().map(msg).collect();
+    let old = std::mem::replace(&mut chat.recent, new);
+    if !chat.older.is_empty() {
+        // Shown before and pushed out of the newest page by new ones: they join the older
+        // part, so nothing between the pages drops out of view.
+        let now: std::collections::HashSet<&str> =
+            chat.recent.iter().map(|m| m.id.as_str()).collect();
+        let fell: Vec<Msg> = old
+            .into_iter()
+            .filter(|m| !now.contains(m.id.as_str()))
+            .collect();
+        chat.older.extend(fell);
+    }
     if chat.older.is_empty() {
         chat.more = page.more;
         chat.cursor = page.cursor;
@@ -860,6 +883,7 @@ impl App {
                             name: group_name(&v.name),
                             members: v.members,
                             history: v.history,
+                            rule_set: v.rule_set,
                         });
                     }
                     Err(e) => rv.error = Some(e.to_string()),
@@ -901,6 +925,9 @@ impl App {
                         ])
                     }
                     Err(e) => {
+                        // A refused confirm may have dropped the invitation (another identity
+                        // of this vault is in the group): nothing left to join.
+                        rv.group = None;
                         rv.error = Some(e.to_string());
                         self.groups_refresh()
                     }
@@ -1389,16 +1416,17 @@ pub fn loaded(g: &mut Groups, list: GroupList, invites: Invites, past: PastGroup
             if list.iter().any(|n| n.id == old.id) || old.channel_of.is_some() {
                 continue;
             }
+            // Quoted: the name is the admins' text, not the app's.
             let name = display(old.name.as_deref());
             g.notice = Some(if past.iter().any(|p| p.id == old.id) {
                 format!(
-                    "{name} ended on this device: you left or were removed. Its history is kept \
-                     under Past groups."
+                    "The group \u{201c}{name}\u{201d} is no longer followed on this device. Its \
+                     history is kept under Past groups."
                 )
             } else {
                 format!(
-                    "{name} ended on this device: you left or were removed, and its rule deleted \
-                     its history."
+                    "The group \u{201c}{name}\u{201d} is no longer followed on this device, and \
+                     under its rule its messages were deleted here."
                 )
             });
         }
@@ -1848,7 +1876,8 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
                 "You were removed from this group"
             }
         )));
-    } else if let Some(x) = group {
+    } else if let Some(x) = g.place_group().or(group) {
+        // A private channel's own group: its rule and state, not the workspace's.
         if x.broken {
             notes = notes.push(
                 label(
@@ -2170,11 +2199,21 @@ fn review_view<'a>(r: &'a Review, me: &'a Ident, accent: Color) -> Element<'a, M
         );
         body = body.push(
             column![
-                label(rule_line(gr.history))
-                    .size(t::BODY)
-                    .line_height(t::LEADING),
+                label(if gr.rule_set {
+                    rule_line(gr.history)
+                } else {
+                    "This group has no history rule. Members keep its messages after they leave \
+                     or are removed."
+                })
+                .size(t::BODY)
+                .line_height(t::LEADING),
                 meta(rule_limits(gr.history)),
-                meta("The group's creator chose this rule, and it can't be changed."),
+                meta(if gr.rule_set {
+                    "This is the rule in the group now. Once you join, this device applies it \
+                     for as long as you're in the group, even if an admin changes it."
+                } else {
+                    "It was made by another app, or before ungov had history rules."
+                }),
             ]
             .spacing(t::S1),
         );
@@ -2623,7 +2662,7 @@ mod tests {
                 .notice
                 .as_deref()
                 .unwrap()
-                .contains("its rule deleted its history")
+                .contains("under its rule its messages were deleted here")
         );
     }
 
@@ -2749,5 +2788,47 @@ mod tests {
         let _ = app.update(Message::Groups(GroupMsg::Confirm(Some(Confirm::Forget))));
         let _ = app.update(Message::Groups(GroupMsg::Forget));
         assert!(g(&mut app).busy());
+    }
+}
+
+#[cfg(test)]
+mod review_fixes {
+    use super::*;
+
+    fn m(id: &str) -> ungov_ipc::GroupMessageInfo {
+        ungov_ipc::GroupMessageInfo {
+            id: id.into(),
+            sender: ungov_ipc::Author {
+                npub: "npub1b".into(),
+                name: None,
+                fingerprint: "f".into(),
+            },
+            from_me: false,
+            created_at: 1,
+            text: id.into(),
+            delivery: None,
+        }
+    }
+
+    /// Invariant review (task 6): with an older page loaded, new messages pushing the newest
+    /// page along must not drop the ones in between.
+    #[test]
+    fn a_refresh_keeps_what_fell_out_of_the_newest_page() {
+        let mut chat = new_chat(Place::Past("aa".into()));
+        let page = |ids: &[&str], more| GroupMessages {
+            messages: ids.iter().map(|i| m(i)).collect(),
+            more,
+            cursor: more.then(|| "c".into()),
+        };
+        refresh(&mut chat, page(&["3", "4"], true));
+        prepend(&mut chat, page(&["1", "2"], false));
+        refresh(&mut chat, page(&["5", "6"], true));
+        let ids: Vec<_> = chat
+            .older
+            .iter()
+            .chain(&chat.recent)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["1", "2", "3", "4", "5", "6"]);
     }
 }

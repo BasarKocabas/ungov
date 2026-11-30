@@ -163,6 +163,7 @@ async fn accept(m: &Member) -> String {
     );
     let review = ok(&m.sock, "group.review", p.clone()).await;
     assert!(["delete", "keep"].contains(&review["history"].as_str().unwrap()));
+    assert_eq!(review["rule_set"], true);
     let listed = ok(&m.sock, "group.invites", json!({"identity": m.id})).await;
     assert_eq!(listed["invites"][0]["reviewed"], true);
     let joined = ok(&m.sock, "group.confirm", p).await;

@@ -132,6 +132,12 @@ CREATE TABLE IF NOT EXISTS mls_group (
 );
 -- Groups this identity left or was removed from under the 'keep' rule: their messages stay
 -- in `group_message`, read-only, until deleted. 'delete' groups leave no row.
+-- Groups whose MDK copy must still be forgotten (delete rule): a failed forget is retried
+-- on every pass rather than lost (invariant review, task 6).
+CREATE TABLE IF NOT EXISTS mls_forget (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  group_id BLOB NOT NULL, PRIMARY KEY (identity_id, group_id)
+);
 CREATE TABLE IF NOT EXISTS group_past (
   identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
   group_id BLOB NOT NULL, name TEXT NOT NULL, voluntary INTEGER NOT NULL,
@@ -865,6 +871,71 @@ impl Store {
         Ok(n as u64)
     }
 
+    /// Everything else this store links to a group that ended under the delete rule: staged
+    /// commits, our kind 445s not yet sent, 445s waiting for MDK, a backfill request. `h` is
+    /// the group's tag (its 445s carry `["h", hex]`).
+    pub fn group_purge(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        h: &[u8; 32],
+    ) -> Result<(), Error> {
+        let tag = format!("%[\"h\",\"{}\"]%", crate::vault::hex(h));
+        self.conn.execute(
+            "DELETE FROM mls_pending WHERE identity_id = ? AND group_id = ?",
+            params![identity, group_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM outbox WHERE identity_id = ? AND class = 'groups' AND state = 'pending'
+             AND event_raw LIKE ?",
+            params![identity, tag],
+        )?;
+        self.conn.execute(
+            "DELETE FROM mls_inbox WHERE identity_id = ? AND raw LIKE ?",
+            params![identity, tag],
+        )?;
+        self.conn.execute(
+            "DELETE FROM mls_backfill WHERE identity_id = ? AND nostr_group_id = ?",
+            params![identity, h.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mls_forget_add(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mls_forget (identity_id, group_id) SELECT ?1, ?2
+             WHERE EXISTS (SELECT 1 FROM identity WHERE id = ?1)",
+            params![identity, group_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mls_forget_list(&self, identity: i64) -> Result<Vec<Vec<u8>>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT group_id FROM mls_forget WHERE identity_id = ?")?;
+        let rows = stmt.query_map([identity], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn mls_forget_done(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM mls_forget WHERE identity_id = ? AND group_id = ?",
+            params![identity, group_id],
+        )?;
+        Ok(())
+    }
+
+    /// The group is ours again (re-invited and joined): no longer a past group. Its kept
+    /// messages stay, now part of the live group's history.
+    pub fn group_past_remove(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM group_past WHERE identity_id = ? AND group_id = ?",
+            params![identity, group_id],
+        )?;
+        Ok(())
+    }
+
     pub fn group_past_add(
         &mut self,
         identity: i64,
@@ -1213,9 +1284,9 @@ impl Store {
 
     /// Identities with kind 445s waiting for MDK.
     pub fn mls_inbox_identities(&self) -> Result<Vec<i64>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT DISTINCT identity_id FROM mls_inbox")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT identity_id FROM mls_inbox UNION SELECT identity_id FROM mls_forget",
+        )?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -2533,6 +2604,41 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(s.group_messages(a.id, &[2], "", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_purged_group_leaves_no_queued_work() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 1).unwrap().id;
+        let url = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([9; 32])
+        )
+        .parse()
+        .unwrap();
+        let relay = s.relay_add(a, &url, true, true, false).unwrap();
+        let (h, other) = ([3u8; 32], [4u8; 32]);
+        let ev = |h: &[u8; 32]| {
+            EventBuilder::new(Kind::Custom(445), "x")
+                .tags([Tag::custom("h", [crate::vault::hex(h)])])
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let (mine, theirs) = (ev(&h), ev(&other));
+        s.outbox_add(a, "groups", relay, &mine, 0).unwrap();
+        s.outbox_add(a, "groups", relay, &theirs, 0).unwrap();
+        s.mls_inbox_add(a, &ev(&h)).unwrap();
+        s.mls_inbox_add(a, &ev(&other)).unwrap();
+        s.mls_backfill_set(a, &h, true).unwrap();
+        s.mls_pending_add(a, 1, &[1], &mine.id, &[]).unwrap();
+        s.group_purge(a, &[1], &h).unwrap();
+        let left = s.outbox_pending(a, "groups", relay).unwrap();
+        assert_eq!(left.len(), 1, "only the other group's 445");
+        assert_eq!(s.mls_inbox_take(a, 10).unwrap().len(), 1);
+        assert!(s.mls_backfill(a).unwrap().is_empty());
+        assert!(s.mls_pending_all().unwrap().is_empty());
     }
 
     #[test]

@@ -1190,6 +1190,17 @@ impl Core {
             .await
     }
 
+    /// Disband a group as its admin (MDK `Disband`), as another Marmot client could. Tests
+    /// only (`dev`, INV-11): ungov offers no disband.
+    #[cfg(feature = "dev")]
+    pub async fn group_disband(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        self.group_intent(identity, group_id, |group_id| {
+            cgka_traits::engine::SendIntent::Disband { group_id }
+        })
+        .await
+        .map(drop)
+    }
+
     /// Send one inner app event without our own checks, as a member who skips them would
     /// (receivers never rely on them). Tests only (`dev`, INV-11).
     #[cfg(feature = "dev")]
@@ -1601,6 +1612,7 @@ impl Core {
                     admins: Vec::new(),
                     rule_changed: false,
                     broken: true,
+                    rule_set: true,
                 }),
                 Err(e) => return Err(e),
             }
@@ -1643,6 +1655,7 @@ impl Core {
             rule_changed: now.unwrap_or(groups::HistoryRule::Keep) != history,
             history,
             broken: false,
+            rule_set: now.is_some(),
         })
     }
 
@@ -1688,6 +1701,10 @@ impl Core {
     pub fn group_past_delete(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
         if !self.store()?.group_past_has(identity, group_id)? {
             return Err(Error::Invalid("no such past group"));
+        }
+        // Rejoined since: its MLS state and messages are the live group's.
+        if self.group_row(identity, group_id).is_ok() {
+            return Err(Error::Invalid("the group is joined again; leave it first"));
         }
         let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
         let session = self.session.as_mut().ok_or(Error::Locked)?;
@@ -1810,6 +1827,16 @@ impl Core {
         let preset = self.policy.preset;
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
+        // MDK copies of delete-rule groups whose forget failed before: again.
+        let pending = sync::engine::lock(&session.store).mls_forget_list(identity)?;
+        for gid in pending {
+            if engine
+                .forget_group_local(&GroupId::new(gid.clone()))
+                .is_ok()
+            {
+                sync::engine::lock(&session.store).mls_forget_done(identity, &gid)?;
+            }
+        }
         for (id, raw) in &rows {
             // Verified on arrival (INV-5); checked again, then MDK's own checks.
             let msg = nostr::event::Event::from_json(raw)
@@ -1912,38 +1939,28 @@ impl Core {
                 GroupEvent::AppMessageInvalidated { message_id, .. } => {
                     store.group_message_invalidate(identity, message_id.as_slice())?;
                 }
-                // We left, or were removed: the group's history rule decides what stays
-                // (owner, 2026-11-30). Delete: our messages and MDK's copy go, no trace kept
-                // but MDK's forget marker (the group id). Keep: read-only, as a past group.
+                // We left, were removed, or the group was disbanded: its history rule decides
+                // what stays (owner, 2026-11-30). One failure is reported, not let to drop the
+                // rest of the batch (invariant review, task 6).
                 GroupEvent::LocalGroupCopyTerminated {
                     group_id,
                     voluntary,
                 } => {
-                    let id = group_id.as_slice();
-                    match store.mls_group_history(identity, id)? {
-                        Some(groups::HistoryRule::Delete) => {
-                            store.group_history_delete(identity, id)?;
-                            engine
-                                .forget_group_local(&group_id)
-                                .map_err(|e| Error::Mls(e.to_string()))?;
-                        }
-                        Some(groups::HistoryRule::Keep) => {
-                            let name = engine
-                                .group_record(&group_id)
-                                .map(|r| r.name)
-                                .unwrap_or_default();
-                            store.group_past_add(
-                                identity,
-                                id,
-                                &name,
-                                voluntary,
-                                now_ms() / 1000,
-                            )?;
-                        }
-                        None => {}
+                    let r = group_ended(engine, &mut store, identity, &group_id, voluntary, false);
+                    match r {
+                        Ok(changed) => *resync |= changed,
+                        Err(e) => failed = failed.or(Some(e)),
                     }
-                    *resync |= store.mls_group_remove(identity, id)?;
                 }
+                // MDK announces a disband instead of a termination (`disband.rs`).
+                GroupEvent::GroupStateChanged {
+                    group_id,
+                    change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                    ..
+                } => match group_ended(engine, &mut store, identity, &group_id, false, false) {
+                    Ok(changed) => *resync |= changed,
+                    Err(e) => failed = failed.or(Some(e)),
+                },
                 _ => {}
             }
         }
@@ -1962,10 +1979,11 @@ impl Core {
                 store::Follow::Unchanged => {}
                 store::Follow::Moved => *resync = true,
                 store::Follow::LinksIdentities => {
-                    engine
-                        .forget_group_local(&gid)
-                        .map_err(|e| Error::Mls(e.to_string()))?;
-                    store.mls_group_remove(identity, &g.group_id)?;
+                    // Under the group's rule, like any other ending; MDK's copy goes either
+                    // way, as another identity of the vault now follows the group.
+                    if let Err(e) = group_ended(engine, &mut store, identity, &gid, false, true) {
+                        failed = failed.or(Some(e));
+                    }
                     *resync = true;
                     failed = failed.or(Some(Error::LinksIdentities));
                 }
@@ -2120,6 +2138,7 @@ impl Core {
             .admin_pubkeys(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
         let key = |b: &[u8]| PublicKey::from_slice(b).ok();
+        let rule = groups::history(engine, &gid)?;
         Ok(GroupSummary {
             group_id: gid.as_slice().to_vec(),
             name: record.name,
@@ -2130,9 +2149,12 @@ impl Core {
                 .filter_map(|m| key(m.id.as_slice()))
                 .collect(),
             admins: admins.iter().filter_map(|a| key(a)).collect(),
-            history: groups::history(engine, &gid)?.unwrap_or(groups::HistoryRule::Keep),
+            // The rule in the group's state now: an admin may have changed it since the
+            // group was made; this device applies it from joining on.
+            history: rule.unwrap_or(groups::HistoryRule::Keep),
             rule_changed: false,
             broken: false,
+            rule_set: rule.is_some(),
         })
     }
 
@@ -2168,6 +2190,9 @@ impl Core {
             let mut store = sync::engine::lock(&session.store);
             store.mls_group_add(identity, &group, history, now_ms() / 1000)?;
             store.mls_invite_remove(identity, wrap_id)?;
+            // Re-invited to a group we were removed from: live again, not past (its kept
+            // messages stay, as its history).
+            store.group_past_remove(identity, &group.group_id)?;
         }
         self.refresh_sync()?;
         // Post-join self-update (Marmot `protocol-core/joining.md`): replaces the leaf the
@@ -2300,6 +2325,9 @@ pub struct GroupSummary {
     /// MDK could not open the group's stored state (quarantined): nothing can be sent or
     /// read from it; name, members and admins are empty.
     pub broken: bool,
+    /// The group's state carries a history rule. `false`: none (another client, or made
+    /// before the rule existed), applied as keep.
+    pub rule_set: bool,
 }
 
 /// What one [`Core::group_process`] run left: when to run again, and the first error an
@@ -2312,6 +2340,56 @@ pub struct GroupPass {
 
 /// One convergence pass of a group (MDK `advance_convergence`), its results queued like a
 /// send's, and the sends it released retired.
+/// A group ended on this device (we left or were removed, it was disbanded, or another
+/// identity of the vault now follows it): apply its history rule (owner, 2026-11-30). Delete:
+/// our messages and everything else linked to it go in one step, then MDK's copy (retried
+/// later through `mls_forget` if that fails). Keep: a past group, readable until deleted;
+/// MDK's copy stays unless `forget`. `Ok(false)`: not a group this identity follows.
+fn group_ended(
+    engine: &mut groups::MlsEngine,
+    store: &mut Store,
+    identity: i64,
+    gid: &cgka_traits::types::GroupId,
+    voluntary: bool,
+    forget: bool,
+) -> Result<bool, Error> {
+    let id = gid.as_slice();
+    let Some(rule) = store.mls_group_history(identity, id)? else {
+        return Ok(false);
+    };
+    let h = store
+        .mls_groups(identity)?
+        .into_iter()
+        .find(|g| g.group_id == id)
+        .map(|g| g.nostr_group_id);
+    let name = engine.group_record(gid).map(|r| r.name).unwrap_or_default();
+    let forget = forget || rule == groups::HistoryRule::Delete;
+    store.atomically(|s| {
+        match rule {
+            groups::HistoryRule::Delete => {
+                s.group_history_delete(identity, id)?;
+                if let Some(h) = &h {
+                    s.group_purge(identity, id, h)?;
+                }
+            }
+            groups::HistoryRule::Keep => {
+                s.group_past_add(identity, id, &name, voluntary, now_ms() / 1000)?;
+            }
+        }
+        if forget {
+            s.mls_forget_add(identity, id)?;
+        }
+        s.mls_group_remove(identity, id)
+    })?;
+    if forget {
+        engine
+            .forget_group_local(gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        store.mls_forget_done(identity, id)?;
+    }
+    Ok(true)
+}
+
 /// Why a group joined from a welcome may not be followed: no onion relay, or another
 /// identity of the vault holds it (owner, 2026-11-28: two identities in one group would be
 /// linked by timing, INV-6).
