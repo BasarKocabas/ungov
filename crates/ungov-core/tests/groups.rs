@@ -1123,8 +1123,8 @@ async fn a_refused_reconciliation_is_split_not_paged_by_time() {
 }
 
 /// The same on a relay taking 12 requests a minute per connection: the split reconciliations
-/// and fetches outrun it, and the catch-up must wait for the relay, not give up (fifth review
-/// of task 7, S-a).
+/// and fetches outrun it: the catch-up stops and resumes where it stopped, not from scratch
+/// (fifth and sixth reviews of task 7).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "slow (about 3 minutes at 12 requests a minute); run with --ignored"]
 async fn a_busy_relay_is_waited_for_during_catch_up() {

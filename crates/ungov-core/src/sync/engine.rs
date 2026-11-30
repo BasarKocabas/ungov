@@ -475,160 +475,243 @@ async fn groups_session(
         }
     };
     let mut pruned_at = 0u64;
-    // Windows still to reconcile when a pass stopped early (the relay's request budget ran
-    // out): the next pass resumes them instead of starting over, sooner than a full resync.
+    // Work a pass left because the relay's request budget ran out, resumed by the next pass
+    // rather than redone: windows still to reconcile, IDs found but not fetched, crowded
+    // seconds not yet paged.
     let mut todo: Vec<(u64, u64)> = Vec::new();
-    // IDs found missing but not fetched yet (the budget ran out): fetched first next pass, so
-    // what a pass reconciled is never reconciled again just to find them.
     let mut need_left: Vec<EventId> = Vec::new();
-    // Refusals for being busy in a row: the wait before trying again doubles, up to a minute.
+    let mut crowded_left: Vec<u64> = Vec::new();
+    // Refusals for being busy in a row: the wait before trying again doubles, up to 80 s.
     let mut busy = 0u32;
-    // A full catch-up (NIP-77) runs at the start, at each resync, to resume one cut short, and
-    // for a backfill; publishing only reopens the live subscription, which asks from a little
-    // before it closed: a catch-up per message sent would spend the relay's request budget.
-    let mut catch_up = true;
-    let mut next_catch_up = tokio::time::Instant::now();
-    let mut live_from = 0u64;
+    // The next full catch-up (the whole kept window); the first is now.
+    let mut next_full = tokio::time::Instant::now();
+    // A pass cut short resumes then.
+    let mut resume_at: Option<tokio::time::Instant> = None;
+    // When the live subscription last closed (to publish, or for a pass): its reopening asks
+    // for what was stored since then (and since a pass's start), up to now.
+    let mut closed_at = now_ms() / 1000;
     loop {
         // Publish only while no subscription is open: `RelayConn::publish` skips anything
-        // but its `OK`; the live subscription below asks for what arrived meanwhile. A
-        // catch-up never waits on the relay, so nothing due waits long behind one.
+        // but its `OK`. A pass never waits on the relay, so nothing due waits long behind one.
         while let Some(row) = due_row(ctx, Class::Groups, identity, relay.id) {
             publish_row(ctx, conn, Class::Groups, identity, pubkey, relay, row).await?;
         }
-        if catch_up || tokio::time::Instant::now() >= next_catch_up {
-            let started = now_ms() / 1000;
-            // Reconciled and kept for the same window, so nothing pruned comes back every time.
-            let since = started.saturating_sub(GROUP_SEEN_KEEP);
-            if started >= pruned_at + 86_400 {
-                let _ = lock(&ctx.store).group_seen_prune(identity, since);
-                pruned_at = started;
+        let now_i = tokio::time::Instant::now();
+        let started = now_ms() / 1000;
+        // Reconciled and kept for the same window, so nothing pruned comes back every time.
+        let since = started.saturating_sub(GROUP_SEEN_KEEP);
+        if started >= pruned_at + 86_400 {
+            let _ = lock(&ctx.store).group_seen_prune(identity, since);
+            pruned_at = started;
+        }
+        // MDK misses an epoch: forget what every relay served for those groups, so each
+        // relay's reconciliation fetches all of it again (over several passes if need be).
+        let wanted = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
+        let backfill: Vec<_> = wanted.into_iter().filter(|w| hs.contains(w)).collect();
+        if !backfill.is_empty() {
+            let mut s = lock(&ctx.store);
+            let _ = s.group_seen_forget_groups(identity, &backfill);
+            for w in &backfill {
+                let _ = s.mls_backfill_set(identity, w, false);
             }
-            // MDK misses an epoch: forget what every relay served for those groups, so each
-            // relay's reconciliation fetches all of it again (over several passes if need be).
-            let wanted = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
-            let backfill: Vec<_> = wanted.into_iter().filter(|w| hs.contains(w)).collect();
-            if !backfill.is_empty() {
-                let mut s = lock(&ctx.store);
-                let _ = s.group_seen_forget_groups(identity, &backfill);
-                for w in &backfill {
-                    let _ = s.mls_backfill_set(identity, w, false);
-                }
+            todo.clear();
+            need_left.clear();
+            crowded_left.clear();
+            next_full = now_i;
+        }
+        let resuming = resume_at.is_some_and(|t| now_i >= t);
+        let full_pass = now_i >= next_full;
+        if full_pass && todo.is_empty() && need_left.is_empty() && crowded_left.is_empty() {
+            todo.push((since, started + GROUP_FUTURE));
+        }
+        let mut gap_from = closed_at;
+        let pending = !(todo.is_empty() && need_left.is_empty() && crowded_left.is_empty());
+        if pending && (full_pass || resuming || resume_at.is_none()) {
+            full.store(false, std::sync::atomic::Ordering::Relaxed);
+            let complete = group_pass(
+                ctx,
+                conn,
+                identity,
+                relay,
+                &filter,
+                hs,
+                &take,
+                &full,
+                (&mut todo, &mut need_left, &mut crowded_left),
+            )
+            .await?;
+            if complete.is_none() {
+                // No NIP-77 here: by time. A group new on this relay: its whole history
+                // (commits before we joined included); then from an hour before the last.
                 todo.clear();
                 need_left.clear();
-            }
-            let last = lock(&ctx.store)
-                .sync_state(identity, relay.id, Class::Groups.as_str(), &hash)
-                .ok()
-                .flatten();
-            full.store(false, std::sync::atomic::Ordering::Relaxed);
-            // NIP-77: what this relay holds for our groups and we have not received from it, by ID.
-            // A time cursor could be steered: junk dated in a commit's second with lower IDs fills
-            // every page for that second (second review of task 7).
-            let left = std::mem::take(&mut need_left);
-            let n = fetch_ids(conn, &left, &take, &full).await?;
-            need_left = left[n..].to_vec();
-            if todo.is_empty() && need_left.is_empty() {
-                todo.push((since, started + GROUP_FUTURE));
-            }
-            let reconciled = if need_left.is_empty() {
-                reconcile_groups(ctx, conn, identity, relay.id, &filter, hs, &mut todo).await?
-            } else {
-                // Still out of budget: the reconciliation waits for the next pass.
-                Some((Vec::new(), Vec::new()))
-            };
-            let complete = match reconciled {
-                Some((need, crowded)) => {
-                    let n = fetch_ids(conn, &need, &take, &full).await?;
-                    need_left.extend_from_slice(&need[n..]);
-                    let fetched = need_left.is_empty();
-                    // Seconds holding more events than the relay reconciles at once: one page by
-                    // time (the most it can give; known limit, DECISIONS).
-                    for t in crowded {
-                        if full.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let at = nostr::types::Timestamp::from_secs(t);
-                        fetch_pages(conn, &filter.clone().since(at).until(at), &take).await?;
-                    }
-                    fetched && todo.is_empty()
+                crowded_left.clear();
+                let last = lock(&ctx.store)
+                    .sync_state(identity, relay.id, Class::Groups.as_str(), &hash)
+                    .ok()
+                    .flatten();
+                let page = match last.map(|t| t.saturating_sub(GROUP_OVERLAP)) {
+                    Some(t) => filter.clone().since(nostr::types::Timestamp::from_secs(t)),
+                    None => filter.clone(),
+                };
+                if pages_unless_busy(conn, &page, &take).await? {
+                    next_full = now_i + ctx.cfg.resync.min(GROUP_FULL_EVERY);
+                    let _ = lock(&ctx.store).set_sync_state(
+                        identity,
+                        relay.id,
+                        Class::Groups.as_str(),
+                        &hash,
+                        started,
+                    );
+                } else {
+                    resume_at = Some(now_i + GROUP_RESUME);
+                    next_full = now_i + GROUP_RESUME;
                 }
-                None => {
-                    todo.clear();
-                    need_left.clear();
-                    // No NIP-77 here: by time. A group new on this relay: its whole history
-                    // (commits before we joined included); then from an hour before the last.
-                    let since = last.map(|t| t.saturating_sub(GROUP_OVERLAP));
-                    let page = match since {
-                        Some(t) => filter.clone().since(nostr::types::Timestamp::from_secs(t)),
-                        None => filter.clone(),
-                    };
-                    fetch_pages(conn, &page, &take).await?;
-                    true
-                }
-            };
-            if complete {
+            } else if complete == Some(true) {
+                resume_at = None;
                 busy = 0;
-                let _ = lock(&ctx.store).set_sync_state(
-                    identity,
-                    relay.id,
-                    Class::Groups.as_str(),
-                    &hash,
-                    started,
-                );
+                if full_pass {
+                    next_full = now_i + ctx.cfg.resync.min(GROUP_FULL_EVERY);
+                    let _ = lock(&ctx.store).set_sync_state(
+                        identity,
+                        relay.id,
+                        Class::Groups.as_str(),
+                        &hash,
+                        started,
+                    );
+                }
+            } else {
+                // Cut short by the relay's budget: resumed in a minute.
+                resume_at = Some(now_i + GROUP_RESUME);
             }
             *failures = 0;
             let _ = lock(&ctx.store).relay_health(relay.id, true, now_ms() / 1000);
-            // From a little before the catch-up's start, so nothing published meanwhile is missed
-            // (duplicates are skipped by `take`).
-            live_from = started.saturating_sub(GROUP_LIVE_MARGIN);
-            // A pass cut short resumes in a minute, not at the next full resync.
-            next_catch_up = tokio::time::Instant::now()
-                + if complete {
-                    ctx.cfg.resync
-                } else {
-                    GROUP_RESUME
-                };
-            catch_up = false;
+            gap_from = gap_from.min(started);
+        } else if resume_at.is_some_and(|t| t <= now_i) && !pending {
+            resume_at = None;
         }
-        let live = filter
+        // Two filters: new events whatever their date (members' clocks differ), and what was
+        // stored while it was closed: dated from a little before then up to now, so neither
+        // the moment after a pass nor a publish leaves a gap, and junk dated ahead (accepted up
+        // to 15 minutes) is not downloaded again with every reopening. A sender dated further
+        // back arrives by the next full pass.
+        let now_s = now_ms() / 1000;
+        let gap = filter
             .clone()
-            .since(nostr::types::Timestamp::from_secs(live_from));
-        let sub = conn.subscribe(&[live]).await?;
-        let resync = tokio::time::sleep_until(next_catch_up);
-        tokio::pin!(resync);
+            .since(nostr::types::Timestamp::from_secs(
+                gap_from.saturating_sub(GROUP_GAP_MARGIN),
+            ))
+            .until(nostr::types::Timestamp::from_secs(now_s))
+            .limit(GROUP_PAGE);
+        let sub = conn.subscribe(&[filter.clone().limit(0), gap]).await?;
+        let wake = resume_at.map_or(next_full, |r| r.min(next_full));
+        let timer = tokio::time::sleep_until(wake);
+        tokio::pin!(timer);
         loop {
             tokio::select! {
                 raw = conn.next_event() => match raw {
                     Ok(raw) => take(&raw),
                     // The relay's request budget is spent: wait (longer each time in a row),
-                    // then go round again: publish, subscribe (and resume a catch-up if due).
+                    // publishing what falls due meanwhile, then reconcile the gap and reopen.
                     Err(ConnError::Refused(why)) if why.starts_with("rate-limited") => {
                         busy += 1;
-                        sleep(GROUP_WAIT * 2u32.pow((busy - 1).min(4))).await;
+                        let until = tokio::time::Instant::now()
+                            + GROUP_WAIT * 2u32.pow((busy - 1).min(4));
+                        while tokio::time::Instant::now() < until {
+                            while let Some(row) = due_row(ctx, Class::Groups, identity, relay.id) {
+                                publish_row(ctx, conn, Class::Groups, identity, pubkey, relay, row)
+                                    .await?;
+                            }
+                            tokio::time::sleep_until(until.min(
+                                tokio::time::Instant::now() + ctx.cfg.poll,
+                            ))
+                            .await;
+                        }
+                        resume_at = Some(tokio::time::Instant::now());
                         break;
                     }
                     Err(e) => return Err(e),
                 },
-                _ = &mut resync => {
-                    catch_up = true;
-                    break;
-                }
+                _ = &mut timer => break,
                 _ = sleep(ctx.cfg.poll) => {
+                    // The subscription held a while: the relay is not refusing us any more.
+                    busy = 0;
                     let backfill = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
                     if backfill.iter().any(|w| hs.contains(w)) {
-                        catch_up = true;
                         break;
                     }
                     if due_row(ctx, Class::Groups, identity, relay.id).is_some() {
-                        // Reopened after publishing from a little before now.
-                        live_from = (now_ms() / 1000).saturating_sub(GROUP_LIVE_MARGIN);
                         break;
                     }
                 }
             }
         }
         conn.unsubscribe(&sub).await?;
+        closed_at = now_ms() / 1000;
+    }
+}
+
+/// One catch-up pass: fetch what an earlier pass left, then reconcile the windows in `todo`,
+/// fetch what they lack, and page the crowded seconds. `Some(true)` when nothing is left,
+/// `Some(false)` when the relay's request budget ran out first (the rest stays in `left` for
+/// the next pass), `None` when the relay does not do NIP-77.
+#[allow(clippy::too_many_arguments)]
+async fn group_pass(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    identity: i64,
+    relay: &RelayRow,
+    filter: &Filter,
+    hs: &[[u8; 32]],
+    take: &impl Fn(&str),
+    full: &std::sync::atomic::AtomicBool,
+    left: (&mut Vec<(u64, u64)>, &mut Vec<EventId>, &mut Vec<u64>),
+) -> Result<Option<bool>, ConnError> {
+    let (todo, need_left, crowded_left) = left;
+    let is_full = || full.load(std::sync::atomic::Ordering::Relaxed);
+    let ids = std::mem::take(need_left);
+    let n = fetch_ids(conn, &ids, take, full).await?;
+    need_left.extend_from_slice(&ids[n..]);
+    if !need_left.is_empty() {
+        return Ok(Some(false));
+    }
+    // MDK's queue is full: reconciling now would only spend the relay's budget.
+    if !is_full() {
+        let Some((need, crowded)) =
+            reconcile_groups(ctx, conn, identity, relay.id, filter, hs, todo).await?
+        else {
+            return Ok(None);
+        };
+        let n = fetch_ids(conn, &need, take, full).await?;
+        need_left.extend_from_slice(&need[n..]);
+        crowded_left.extend(crowded);
+    }
+    // Seconds holding more events than the relay reconciles at once: one page by time each
+    // (the most it can give; known limit, DECISIONS).
+    while let Some(t) = crowded_left.pop() {
+        if is_full() {
+            break;
+        }
+        let at = nostr::types::Timestamp::from_secs(t);
+        if !pages_unless_busy(conn, &filter.clone().since(at).until(at), take).await? {
+            crowded_left.push(t);
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(
+        todo.is_empty() && need_left.is_empty() && crowded_left.is_empty(),
+    ))
+}
+
+/// [`fetch_pages`], but `false` instead of an error when the relay's request budget runs out.
+async fn pages_unless_busy(
+    conn: &mut RelayConn,
+    filter: &Filter,
+    take: &impl Fn(&str),
+) -> Result<bool, ConnError> {
+    match fetch_pages(conn, filter, take).await {
+        Err(ConnError::Refused(why)) if why.starts_with("rate-limited") => Ok(false),
+        other => other.map(|()| true),
     }
 }
 
@@ -693,9 +776,13 @@ const GROUP_FUTURE: u64 = 7 * 86_400;
 /// Most reconciliations one catch-up pass runs (the relay's request budget is about 60 a
 /// minute); the windows left wait for the next pass.
 const MAX_GROUP_WINDOWS: usize = 40;
-/// How far before it reopens the live subscription asks: members' clocks differ, and what a
-/// sender dated earlier still arrives by the next catch-up.
-const GROUP_LIVE_MARGIN: u64 = 120;
+/// How far before the live subscription last closed its reopening asks for stored events: a
+/// group event is dated when written and published after the outbox delay (up to a minute in
+/// the Paranoid preset). Dated further back (held back by MDK, a member's offline backlog), it
+/// arrives by the next full pass, every [`GROUP_FULL_EVERY`].
+const GROUP_GAP_MARGIN: u64 = 120;
+/// Full passes for groups at least this often (IDs only: cheap when nothing is missing).
+const GROUP_FULL_EVERY: Duration = Duration::from_secs(120);
 /// A pass cut short resumes after this, not at the next full resync.
 const GROUP_RESUME: Duration = Duration::from_secs(60);
 /// First wait after the relay refuses us for being busy; it doubles each time in a row.
@@ -752,7 +839,9 @@ async fn reconcile_groups(
                 todo.push((lo, hi));
                 break;
             }
-            Neg::Refused(why) => return Err(ConnError::Refused(why)),
+            // Refused for another reason (`restricted:`, `error:`, …): as a relay without
+            // NIP-77, by time; retrying would never get a live subscription opened.
+            Neg::Refused(_) => return Ok(None),
         }
     }
     Ok(Some((need, crowded)))
