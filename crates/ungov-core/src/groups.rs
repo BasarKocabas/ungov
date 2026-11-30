@@ -123,7 +123,7 @@ impl Mls {
                 .supported_app_components(
                     default_group_components()
                         .into_iter()
-                        .chain([NOSTR_ROUTING_COMPONENT_ID]),
+                        .chain([NOSTR_ROUTING_COMPONENT_ID, HISTORY_COMPONENT_ID]),
                 )
                 .peeler(Box::new(Peeler::new(keys.clone())))
                 .build()
@@ -235,7 +235,8 @@ pub const MAX_PER_ACCOUNT: usize = 20;
 const MAX_LIFETIME_SECS: u64 = 7_261_200;
 
 /// The key packages to add `peer` with, from their stored kind 30443 events (one per slot):
-/// valid for `req`, bound to `peer`, current; non-last-resort first, then newest, then lower
+/// valid for `req`, bound to `peer`, current, advertising [`HISTORY_COMPONENT_ID`];
+/// non-last-resort first, then newest, then lower
 /// KeyPackageRef (`transports/nostr.md`); every fresh one up to [`MAX_PER_ACCOUNT`], else the
 /// single best stale one.
 // shortcut: kind 5 slot deletions are not fetched; a deleted slot's last package may be picked
@@ -267,6 +268,9 @@ pub fn select(
                 && meta.not_before <= now
                 && now <= meta.not_after
                 && meta.not_after - meta.not_before <= MAX_LIFETIME_SECS
+                // Only members whose app knows the history rule (MDK cannot require an
+                // app-owned component of members, so we do).
+                && meta.app_components.contains(&HISTORY_COMPONENT_ID)
                 && req.validate(&kp).is_ok();
             ok.then(|| {
                 (
@@ -445,6 +449,69 @@ pub fn routing(engine: &MlsEngine, gid: &GroupId) -> Result<GroupRow, Error> {
             .filter_map(|u| u.trim_end_matches('/').parse().ok())
             .take(MAX_GROUP_RELAYS)
             .collect(),
+    })
+}
+
+/// ungov's history rule (owner, 2026-11-30), an app-owned component (MDK: ids from
+/// `0xf000` are the host's). One byte: [`HistoryRule::Delete`] 1, [`HistoryRule::Keep`] 2.
+/// MDK refuses an app-owned id as a required component, so it is an optional one in group
+/// state, and [`select`] adds only members whose key packages advertise it.
+pub const HISTORY_COMPONENT_ID: u16 = 0xf001;
+
+/// What a member's device does with the group's messages once it leaves or is removed.
+/// Chosen by the creator, with no default, and fixed for the group's life: a later change
+/// in group state is ignored (and reported), so nobody can switch it before a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryRule {
+    /// The member's app deletes the group's messages (ours and MDK's) from the device.
+    Delete,
+    /// The member keeps the messages it had, read-only ([`crate::Core::group_past_list`]).
+    Keep,
+}
+
+impl HistoryRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryRule::Delete => "delete",
+            HistoryRule::Keep => "keep",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "delete" => Some(HistoryRule::Delete),
+            "keep" => Some(HistoryRule::Keep),
+            _ => None,
+        }
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            HistoryRule::Delete => 1,
+            HistoryRule::Keep => 2,
+        }
+    }
+}
+
+pub fn history_component(rule: HistoryRule) -> AppComponentData {
+    AppComponentData {
+        component_id: HISTORY_COMPONENT_ID,
+        data: vec![rule.byte()],
+    }
+}
+
+/// The rule the group's state carries now. `None`: none, or not one we know (a group made
+/// before the rule existed, or by another client); such a group is treated as
+/// [`HistoryRule::Keep`], which deletes nothing.
+pub fn history(engine: &MlsEngine, gid: &GroupId) -> Result<Option<HistoryRule>, Error> {
+    use cgka_traits::engine::CgkaEngine;
+    let bytes = engine
+        .app_component(gid, HISTORY_COMPONENT_ID)
+        .map_err(|e| Error::Mls(e.to_string()))?;
+    Ok(match bytes.as_deref() {
+        Some([1]) => Some(HistoryRule::Delete),
+        Some([2]) => Some(HistoryRule::Keep),
+        _ => None,
     })
 }
 

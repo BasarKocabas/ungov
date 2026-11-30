@@ -936,15 +936,17 @@ impl Core {
     /// Create a group of this identity and `contacts` (guide 11.3). The creator is its only
     /// admin and its relays are the identity's write relays; each member's welcome goes to
     /// their inbox relays on Oneshot. Current-profile creation publishes no commit (MDK:
-    /// `FoundingGroupCreated`). Yields MDK's group id.
+    /// `FoundingGroupCreated`). `history` is the group's history rule, fixed from now on
+    /// ([`groups::HistoryRule`]). Yields MDK's group id.
     pub async fn group_create(
         &mut self,
         identity: i64,
         name: &str,
+        history: groups::HistoryRule,
         contacts: &[String],
     ) -> Result<Vec<u8>, Error> {
         let peers = self.group_lookup(identity, contacts).await?;
-        self.group_create_for(identity, name, &peers).await
+        self.group_create_for(identity, name, history, &peers).await
     }
 
     /// [`Core::group_create`] for contacts already looked up ([`Core::group_fetch`]): local
@@ -953,9 +955,10 @@ impl Core {
         &mut self,
         identity: i64,
         name: &str,
+        history: groups::HistoryRule,
         peers: &[PublicKey],
     ) -> Result<Vec<u8>, Error> {
-        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
+        use cgka_traits::engine::{CreateGroupRequest, SendResult};
         if !channels::name_ok(name) {
             return Err(Error::Invalid("a group name is 1 to 64 bytes"));
         }
@@ -1001,10 +1004,17 @@ impl Core {
             now,
         )?;
         req.members = kps;
+        // The history rule is optional group state (MDK cannot require an app-owned
+        // component); members are picked by key packages that advertise it.
         let (group_id, created) = session
             .mls
             .engine(identity, &keys)?
-            .create_group(req)
+            .create_group_with_optional_app_components_and_audit_context(
+                req,
+                vec![groups::history_component(history)],
+                None,
+                None,
+            )
             .await
             .map_err(|e| Error::Mls(e.to_string()))?;
         let SendResult::FoundingGroupCreated { welcomes } = created else {
@@ -1014,7 +1024,7 @@ impl Core {
         row.group_id = group_id.as_slice().to_vec();
         {
             let mut store = sync::engine::lock(&session.store);
-            store.mls_group_add(identity, &row, now)?;
+            store.mls_group_add(identity, &row, history, now)?;
             groups::queue_welcomes(
                 &mut store,
                 identity,
@@ -1219,6 +1229,9 @@ impl Core {
         let payload = event
             .encode()
             .map_err(|_| Error::Mls("the message does not encode".into()))?;
+        let app_id = EventId::from_hex(&event.id)
+            .map_err(|_| Error::Mls("bad app event id".into()))?
+            .to_bytes();
         let (sent, id, epoch) = self
             .group_intent(identity, group_id, |group_id| SendIntent::AppMessage {
                 group_id,
@@ -1239,11 +1252,12 @@ impl Core {
         }
         .unwrap_or_default()
         .to_owned();
-        self.store()?.group_message_add(
+        let mut store = self.store()?;
+        store.group_message_add(
             identity,
             &store::GroupMessage {
                 group_id: group_id.to_vec(),
-                message_id,
+                message_id: message_id.clone(),
                 sender: me.to_bytes().to_vec(),
                 epoch,
                 kind,
@@ -1253,6 +1267,7 @@ impl Core {
                 channel,
             },
         )?;
+        store.group_message_app_id(identity, &message_id, &app_id)?;
         Ok(())
     }
 
@@ -1487,7 +1502,14 @@ impl Core {
                 ));
             }
         }
-        let private = self.group_create_for(identity, name, peers).await?;
+        // A private channel follows its workspace's rule: its members are the workspace's.
+        let history = self
+            .store()?
+            .mls_group_history(identity, workspace)?
+            .ok_or(Error::Invalid("no such group"))?;
+        let private = self
+            .group_create_for(identity, name, history, peers)
+            .await?;
         let id = self
             .channel_insert(identity, workspace, name, Some(private.clone()))
             .await?;
@@ -1566,7 +1588,20 @@ impl Core {
         for id in ids {
             match self.group_summary(identity, &id) {
                 Ok(g) => list.push(g),
-                Err(Error::Mls(_)) => {}
+                // Listed, flagged, rather than hidden (DECISIONS 2026-11-30, quarantine).
+                Err(Error::Mls(_)) => list.push(GroupSummary {
+                    history: self
+                        .store()?
+                        .mls_group_history(identity, &id)?
+                        .unwrap_or(groups::HistoryRule::Keep),
+                    group_id: id,
+                    name: String::new(),
+                    epoch: 0,
+                    members: Vec::new(),
+                    admins: Vec::new(),
+                    rule_changed: false,
+                    broken: true,
+                }),
                 Err(e) => return Err(e),
             }
         }
@@ -1576,12 +1611,20 @@ impl Core {
     /// One of the identity's groups: name, epoch, members and admins.
     pub fn group_summary(&mut self, identity: i64, group_id: &[u8]) -> Result<GroupSummary, Error> {
         let (keys, group) = self.group_row(identity, group_id)?;
+        let history = self
+            .store()?
+            .mls_group_history(identity, group_id)?
+            .ok_or(Error::Invalid("no such group"))?;
         let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
+        if engine.quarantined_groups().iter().any(|(q, _)| *q == gid) {
+            return Err(Error::Mls("the group is quarantined".into()));
+        }
         let record = engine
             .group_record(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
+        let now = groups::history(engine, &gid)?;
         let admins = engine
             .admin_pubkeys(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
@@ -1596,25 +1639,36 @@ impl Core {
                 .filter_map(|m| key(m.id.as_slice()))
                 .collect(),
             admins: admins.iter().filter_map(|a| key(a)).collect(),
+            // A group made before the rule existed carries none and was joined as keep.
+            rule_changed: now.unwrap_or(groups::HistoryRule::Keep) != history,
+            history,
+            broken: false,
         })
     }
 
-    /// A channel's newest chat messages (`None`: the default channel), oldest first (at most
-    /// `limit`, up to 500), and whether older ones were left out.
+    /// A channel's newest chat messages (`None`: the default channel) older than `before`,
+    /// oldest first (at most `limit`, up to 500), and whether older ones were left out. A past
+    /// group's kept history reads the same way.
     pub fn group_messages(
         &self,
         identity: i64,
         group_id: &[u8],
         channel: Option<&str>,
+        before: Option<&store::MessageCursor>,
         limit: usize,
     ) -> Result<(Vec<store::GroupMessage>, bool), Error> {
         // A group this identity does not hold is refused, not shown empty.
-        self.group_row(identity, group_id)?;
+        if self.group_row(identity, group_id).is_err()
+            && !self.store()?.group_past_has(identity, group_id)?
+        {
+            return Err(Error::Invalid("no such group"));
+        }
         let limit = limit.min(500);
         let mut list = self.store()?.group_messages(
             identity,
             group_id,
             channel.unwrap_or_default(),
+            before,
             limit + 1,
         )?;
         // Oldest first: the one past the limit is the oldest.
@@ -1623,6 +1677,29 @@ impl Core {
             list.remove(0);
         }
         Ok((list, more))
+    }
+
+    /// Groups this identity left or was removed from under the keep rule, newest first.
+    pub fn group_past_list(&self, identity: i64) -> Result<Vec<store::PastGroup>, Error> {
+        self.store()?.group_past(identity)
+    }
+
+    /// Delete a past group's kept history from this device: our copy and MDK's.
+    pub fn group_past_delete(&mut self, identity: i64, group_id: &[u8]) -> Result<(), Error> {
+        if !self.store()?.group_past_has(identity, group_id)? {
+            return Err(Error::Invalid("no such past group"));
+        }
+        let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let gid = cgka_traits::types::GroupId::new(group_id.to_vec());
+        // MDK keeps a read-only copy of a group it removed us from, messages included.
+        session
+            .mls
+            .engine(identity, &keys)?
+            .forget_group_local(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        sync::engine::lock(&session.store).group_history_delete(identity, group_id)?;
+        Ok(())
     }
 
     /// Whether this identity holds a copy of the group with this MLS group id (a private
@@ -1835,8 +1912,37 @@ impl Core {
                 GroupEvent::AppMessageInvalidated { message_id, .. } => {
                     store.group_message_invalidate(identity, message_id.as_slice())?;
                 }
-                GroupEvent::LocalGroupCopyTerminated { group_id, .. } => {
-                    *resync |= store.mls_group_remove(identity, group_id.as_slice())?;
+                // We left, or were removed: the group's history rule decides what stays
+                // (owner, 2026-11-30). Delete: our messages and MDK's copy go, no trace kept
+                // but MDK's forget marker (the group id). Keep: read-only, as a past group.
+                GroupEvent::LocalGroupCopyTerminated {
+                    group_id,
+                    voluntary,
+                } => {
+                    let id = group_id.as_slice();
+                    match store.mls_group_history(identity, id)? {
+                        Some(groups::HistoryRule::Delete) => {
+                            store.group_history_delete(identity, id)?;
+                            engine
+                                .forget_group_local(&group_id)
+                                .map_err(|e| Error::Mls(e.to_string()))?;
+                        }
+                        Some(groups::HistoryRule::Keep) => {
+                            let name = engine
+                                .group_record(&group_id)
+                                .map(|r| r.name)
+                                .unwrap_or_default();
+                            store.group_past_add(
+                                identity,
+                                id,
+                                &name,
+                                voluntary,
+                                now_ms() / 1000,
+                            )?;
+                        }
+                        None => {}
+                    }
+                    *resync |= store.mls_group_remove(identity, id)?;
                 }
                 _ => {}
             }
@@ -1913,84 +2019,156 @@ impl Core {
         self.store()?.mls_invites(identity)
     }
 
-    /// Join through an invitation (Marmot `protocol-core/joining.md`): MDK validates and
-    /// applies the welcome, the group's relays come from its routing component (onion URLs
-    /// only, P-7), and the consumed key package is replaced. A welcome MDK refuses is dropped.
-    /// Yields MDK's group id. Mines the replacement in place: the daemon uses
-    /// [`Core::group_join`].
+    /// Join through an invitation (Marmot `protocol-core/joining.md`): [`Core::group_review`]
+    /// then [`Core::group_confirm`], with the consumed key package replaced. Mines the
+    /// replacement in place: the daemon replaces it outside its lock.
     pub async fn group_accept(
         &mut self,
         identity: i64,
         wrap_id: &EventId,
     ) -> Result<Vec<u8>, Error> {
-        let (joined, consumed) = self.group_join(identity, wrap_id).await;
+        let (reviewed, consumed) = self.group_review(identity, wrap_id).await;
         if consumed {
             self.key_package_publish(identity, true).await?;
         }
-        joined
+        reviewed?;
+        self.group_confirm(identity, wrap_id).await
     }
 
-    /// [`Core::group_accept`] without the replacement key package: also yields whether the
-    /// welcome consumed the identity's key package, which must then be replaced
-    /// ([`Core::key_package_prepare`] with `replace`), whether or not the join stood.
-    pub async fn group_join(
+    /// Open an invitation without joining (owner, 2026-11-30): MDK validates and applies the
+    /// welcome locally, so its name, members and history rule can be shown, but the group is
+    /// not followed, subscribed or written to (no post-join self-update) until
+    /// [`Core::group_confirm`]; [`Core::group_decline`] forgets it. Nothing goes on the
+    /// network. Its relays come from the routing component (onion URLs only, P-7). A welcome
+    /// MDK refuses is dropped. Also yields whether the welcome consumed the identity's key
+    /// package, which must then be replaced ([`Core::key_package_prepare`] with `replace`),
+    /// whether or not the review stood. Reviewing again shows the same group.
+    pub async fn group_review(
         &mut self,
         identity: i64,
         wrap_id: &EventId,
-    ) -> (Result<Vec<u8>, Error>, bool) {
+    ) -> (Result<GroupSummary, Error>, bool) {
         let mut consumed = false;
-        let joined = self
-            .group_join_inner(identity, wrap_id, &mut consumed)
+        let reviewed = self
+            .group_review_inner(identity, wrap_id, &mut consumed)
             .await;
-        (joined, consumed)
+        (reviewed, consumed)
     }
 
-    async fn group_join_inner(
+    async fn group_review_inner(
         &mut self,
         identity: i64,
         wrap_id: &EventId,
         consumed: &mut bool,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GroupSummary, Error> {
         use cgka_traits::engine::CgkaEngine;
-        let (keys, raw) = {
+        let (keys, raw, reviewed) = {
             let store = self.store()?;
+            let reviewed = store
+                .mls_invite_group(identity, wrap_id)?
+                .ok_or(Error::Invalid("no such invitation"))?;
             let raw = store
                 .mls_invite_raw(identity, wrap_id)?
                 .ok_or(Error::Invalid("no such invitation"))?;
-            (nostr::key::Keys::new(store.identity_secret(identity)?), raw)
+            (
+                nostr::key::Keys::new(store.identity_secret(identity)?),
+                raw,
+                reviewed,
+            )
         };
-        let msg = nostr::event::Event::from_json(&raw)
-            .ok()
-            .and_then(|e| transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok())
-            .and_then(|e| e.to_transport_message().ok())
-            .ok_or(Error::BadDatabase)?;
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
-        let joined = engine.join_welcome(msg).await;
-        sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
-        let gid = joined.map_err(|e| Error::Mls(e.to_string()))?;
-        // The welcome consumed this identity's key package, whatever happens next.
-        *consumed = true;
-        let group = groups::routing(engine, &gid)?;
-        let refused = if group.relays.is_empty() {
-            Some(Error::Mls("the group has no onion relay".into()))
-        } else if sync::engine::lock(&session.store).mls_group_held_elsewhere(
-            identity,
-            &group.group_id,
-            &group.nostr_group_id,
-        )? {
-            // Two identities following one group would be linked by timing (INV-6).
-            Some(Error::LinksIdentities)
-        } else {
-            None
+        let gid = match reviewed {
+            Some(gid) => cgka_traits::types::GroupId::new(gid),
+            None => {
+                let msg = nostr::event::Event::from_json(&raw)
+                    .ok()
+                    .and_then(|e| {
+                        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok()
+                    })
+                    .and_then(|e| e.to_transport_message().ok())
+                    .ok_or(Error::BadDatabase)?;
+                let joined = engine.join_welcome(msg).await;
+                let gid = match joined {
+                    Ok(gid) => gid,
+                    Err(e) => {
+                        sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
+                        return Err(Error::Mls(e.to_string()));
+                    }
+                };
+                // The welcome consumed this identity's key package, whatever happens next.
+                *consumed = true;
+                if let Err(e) = review_check(engine, &session.store, identity, &gid) {
+                    engine
+                        .forget_group_local(&gid)
+                        .map_err(|e| Error::Mls(e.to_string()))?;
+                    sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
+                    return Err(e);
+                }
+                sync::engine::lock(&session.store).mls_invite_reviewed(
+                    identity,
+                    wrap_id,
+                    gid.as_slice(),
+                )?;
+                gid
+            }
         };
-        if let Some(e) = refused {
+        let record = engine
+            .group_record(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let admins = engine
+            .admin_pubkeys(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let key = |b: &[u8]| PublicKey::from_slice(b).ok();
+        Ok(GroupSummary {
+            group_id: gid.as_slice().to_vec(),
+            name: record.name,
+            epoch: record.epoch.0,
+            members: record
+                .members
+                .iter()
+                .filter_map(|m| key(m.id.as_slice()))
+                .collect(),
+            admins: admins.iter().filter_map(|a| key(a)).collect(),
+            history: groups::history(engine, &gid)?.unwrap_or(groups::HistoryRule::Keep),
+            rule_changed: false,
+            broken: false,
+        })
+    }
+
+    /// Join a reviewed invitation: the group is followed from now on with the rule it was
+    /// reviewed with, and the post-join self-update goes out. Yields MDK's group id.
+    pub async fn group_confirm(
+        &mut self,
+        identity: i64,
+        wrap_id: &EventId,
+    ) -> Result<Vec<u8>, Error> {
+        let (keys, gid) = {
+            let store = self.store()?;
+            let gid = store
+                .mls_invite_group(identity, wrap_id)?
+                .ok_or(Error::Invalid("no such invitation"))?
+                .ok_or(Error::Invalid("review the invitation first"))?;
+            (nostr::key::Keys::new(store.identity_secret(identity)?), gid)
+        };
+        let gid = cgka_traits::types::GroupId::new(gid);
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        // Checked again: another identity of the vault may have joined it since the review.
+        if let Err(e) = review_check(engine, &session.store, identity, &gid) {
             engine
                 .forget_group_local(&gid)
                 .map_err(|e| Error::Mls(e.to_string()))?;
+            sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
             return Err(e);
         }
-        sync::engine::lock(&session.store).mls_group_add(identity, &group, now_ms() / 1000)?;
+        let group = groups::routing(engine, &gid)?;
+        let history = groups::history(engine, &gid)?.unwrap_or(groups::HistoryRule::Keep);
+        {
+            let mut store = sync::engine::lock(&session.store);
+            store.mls_group_add(identity, &group, history, now_ms() / 1000)?;
+            store.mls_invite_remove(identity, wrap_id)?;
+        }
         self.refresh_sync()?;
         // Post-join self-update (Marmot `protocol-core/joining.md`): replaces the leaf the
         // inviter built from our key package. A SHOULD: the join stands if MDK refuses now.
@@ -2002,11 +2180,23 @@ impl Core {
         Ok(group.group_id)
     }
 
-    /// Forget an invitation. The inviter is not told.
-    pub fn group_decline(&self, identity: i64, wrap_id: &EventId) -> Result<(), Error> {
-        if !self.store()?.mls_invite_remove(identity, wrap_id)? {
-            return Err(Error::Invalid("no such invitation"));
+    /// Forget an invitation; a reviewed one's local MLS copy goes too. The inviter is not
+    /// told.
+    pub fn group_decline(&mut self, identity: i64, wrap_id: &EventId) -> Result<(), Error> {
+        let reviewed = self
+            .store()?
+            .mls_invite_group(identity, wrap_id)?
+            .ok_or(Error::Invalid("no such invitation"))?;
+        if let Some(gid) = reviewed {
+            let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            session
+                .mls
+                .engine(identity, &keys)?
+                .forget_group_local(&cgka_traits::types::GroupId::new(gid))
+                .map_err(|e| Error::Mls(e.to_string()))?;
         }
+        self.store()?.mls_invite_remove(identity, wrap_id)?;
         Ok(())
     }
 
@@ -2102,6 +2292,14 @@ pub struct GroupSummary {
     pub epoch: u64,
     pub members: Vec<PublicKey>,
     pub admins: Vec<PublicKey>,
+    /// The rule as founded or joined, which is the one applied.
+    pub history: groups::HistoryRule,
+    /// The group's state now carries another rule (or none): an admin changed it. Ignored,
+    /// shown as a warning.
+    pub rule_changed: bool,
+    /// MDK could not open the group's stored state (quarantined): nothing can be sent or
+    /// read from it; name, members and admins are empty.
+    pub broken: bool,
 }
 
 /// What one [`Core::group_process`] run left: when to run again, and the first error an
@@ -2114,6 +2312,29 @@ pub struct GroupPass {
 
 /// One convergence pass of a group (MDK `advance_convergence`), its results queued like a
 /// send's, and the sends it released retired.
+/// Why a group joined from a welcome may not be followed: no onion relay, or another
+/// identity of the vault holds it (owner, 2026-11-28: two identities in one group would be
+/// linked by timing, INV-6).
+fn review_check(
+    engine: &groups::MlsEngine,
+    store: &sync::engine::SharedStore,
+    identity: i64,
+    gid: &cgka_traits::types::GroupId,
+) -> Result<(), Error> {
+    let group = groups::routing(engine, gid)?;
+    if group.relays.is_empty() {
+        return Err(Error::Mls("the group has no onion relay".into()));
+    }
+    if sync::engine::lock(store).mls_group_held_elsewhere(
+        identity,
+        &group.group_id,
+        &group.nostr_group_id,
+    )? {
+        return Err(Error::LinksIdentities);
+    }
+    Ok(())
+}
+
 async fn converge(
     engine: &mut groups::MlsEngine,
     store: &sync::engine::SharedStore,
@@ -2129,6 +2350,18 @@ async fn converge(
         .map_err(|e| Error::Mls(e.to_string()))?;
     for r in &results {
         groups::publish_result(&mut sync::engine::lock(store), identity, group, r, preset)?;
+        // A send MDK held back went out: our copy takes the kind 445's id (delivery).
+        if let SendResult::ApplicationMessage {
+            msg, app_event_id, ..
+        } = r
+            && let Ok(app) = EventId::from_hex(app_event_id)
+        {
+            sync::engine::lock(store).group_message_sent(
+                identity,
+                app.as_bytes(),
+                msg.id.as_slice(),
+            )?;
+        }
         // shortcut: a released send is retired once it is in the outbox, which retries it per
         // relay; MDK's own retry (`retry_queued_outbound_intent`) is not used. Revisit if a
         // group's relays all refuse messages for long.
@@ -2273,8 +2506,13 @@ mod tests {
         b.relay_add(bob.id, &url(2), true, true, true).unwrap();
         let contact = b.share(bob.id).unwrap();
         assert!(matches!(
-            a.group_create(alice.id, "g", std::slice::from_ref(&contact))
-                .await,
+            a.group_create(
+                alice.id,
+                "g",
+                groups::HistoryRule::Keep,
+                std::slice::from_ref(&contact)
+            )
+            .await,
             Err(Error::Invalid(_))
         ));
         b.key_package_refresh(bob.id).await.unwrap().unwrap();
@@ -2294,7 +2532,10 @@ mod tests {
             .unwrap();
         }
 
-        let group = a.group_create(alice.id, "g", &[contact]).await.unwrap();
+        let group = a
+            .group_create(alice.id, "g", groups::HistoryRule::Keep, &[contact])
+            .await
+            .unwrap();
         // The welcome is released, but nothing goes out before it is mined.
         assert!(
             a.store()
@@ -2390,7 +2631,8 @@ mod tests {
         // The step after the lookup checks again: a contact that is (now) another identity of
         // this vault is refused before MDK sees it (INV-6).
         assert!(matches!(
-            b.group_create_for(bob.id, "g", &[carol.pubkey]).await,
+            b.group_create_for(bob.id, "g", groups::HistoryRule::Keep, &[carol.pubkey])
+                .await,
             Err(Error::LinksIdentities)
         ));
         for kind in [groups::KIND_KEY_PACKAGE, Kind::InboxRelays] {

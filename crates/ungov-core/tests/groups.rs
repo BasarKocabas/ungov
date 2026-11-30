@@ -9,6 +9,7 @@ use nostr::event::FinalizeEvent;
 
 use harness::{Net, wait_until};
 use secrecy::SecretString;
+use ungov_core::groups::HistoryRule;
 use ungov_core::sync::EngineConfig;
 use ungov_core::{Core, Identity, Policy, vault};
 use ungov_proto::policy::Preset;
@@ -77,7 +78,12 @@ async fn create_invite_and_join_through_the_relay() {
     let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
 
     let group = a
-        .group_create(alice.id, "g", &[b.share(bob.id).unwrap()])
+        .group_create(
+            alice.id,
+            "g",
+            HistoryRule::Keep,
+            &[b.share(bob.id).unwrap()],
+        )
         .await
         .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
@@ -173,7 +179,10 @@ async fn a_second_identity_of_the_vault_cannot_join_the_same_group() {
     .await;
 
     let members = [b.share(bob.id).unwrap(), b.share(other.id).unwrap()];
-    let group = a.group_create(alice.id, "g", &members).await.unwrap();
+    let group = a
+        .group_create(alice.id, "g", HistoryRule::Keep, &members)
+        .await
+        .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
     wait_until("bob2's invitation arrives", || {
         !b.group_invites(other.id).unwrap().is_empty()
@@ -207,7 +216,7 @@ async fn settle(cores: &mut [&mut Core], what: &str, cond: impl Fn(&[&mut Core])
 }
 
 fn texts(core: &Core, id: &Identity, group: &[u8]) -> Vec<String> {
-    core.group_messages(id.id, group, None, 100)
+    core.group_messages(id.id, group, None, None, 100)
         .unwrap()
         .0
         .into_iter()
@@ -234,7 +243,10 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
     let (mut d, dave) = member(&net, dirs[3].path(), "dave").await;
 
     let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
-    let group = a.group_create(alice.id, "g", &invited).await.unwrap();
+    let group = a
+        .group_create(alice.id, "g", HistoryRule::Keep, &invited)
+        .await
+        .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
     assert_eq!(accept_one(&a, &mut c, &carol).await, group);
 
@@ -304,7 +316,7 @@ async fn three_members_talk_a_fourth_joins_one_is_removed() {
     let kept = c
         .store()
         .unwrap()
-        .group_messages(carol.id, &group, "", 100)
+        .group_messages(carol.id, &group, "", None, 100)
         .unwrap();
     assert!(kept.iter().all(|m| m.content != "after carol"));
 
@@ -361,7 +373,10 @@ async fn competing_commits_converge_and_an_offline_member_catches_up() {
     let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
     let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
     let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
-    let group = a.group_create(alice.id, "g", &invited).await.unwrap();
+    let group = a
+        .group_create(alice.id, "g", HistoryRule::Keep, &invited)
+        .await
+        .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
     assert_eq!(accept_one(&a, &mut c, &carol).await, group);
     a.group_send(alice.id, &group, None, "ready").await.unwrap();
@@ -472,7 +487,7 @@ fn names(core: &mut Core, id: &Identity, group: &[u8]) -> Vec<String> {
 }
 
 fn in_channel(core: &Core, id: &Identity, group: &[u8], channel: Option<&str>) -> Vec<String> {
-    core.group_messages(id.id, group, channel, 100)
+    core.group_messages(id.id, group, channel, None, 100)
         .unwrap()
         .0
         .into_iter()
@@ -495,7 +510,10 @@ async fn channels_propagate_and_filter_messages() {
     let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
     let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
     let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
-    let group = a.group_create(alice.id, "w", &invited).await.unwrap();
+    let group = a
+        .group_create(alice.id, "w", HistoryRule::Keep, &invited)
+        .await
+        .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
     assert_eq!(accept_one(&a, &mut c, &carol).await, group);
 
@@ -700,7 +718,12 @@ async fn sending_works_after_a_restart() {
     let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
     let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
     let group = a
-        .group_create(alice.id, "g", &[b.share(bob.id).unwrap()])
+        .group_create(
+            alice.id,
+            "g",
+            HistoryRule::Keep,
+            &[b.share(bob.id).unwrap()],
+        )
         .await
         .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
@@ -744,7 +767,12 @@ async fn quick_messages_keep_their_order() {
     let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
     let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
     let group = a
-        .group_create(alice.id, "g", &[b.share(bob.id).unwrap()])
+        .group_create(
+            alice.id,
+            "g",
+            HistoryRule::Keep,
+            &[b.share(bob.id).unwrap()],
+        )
         .await
         .unwrap();
     assert_eq!(accept_one(&a, &mut b, &bob).await, group);
@@ -764,8 +792,196 @@ async fn quick_messages_keep_their_order() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    for m in b.group_messages(bob.id, &group, None, 100).unwrap().0 {
+    for m in b.group_messages(bob.id, &group, None, None, 100).unwrap().0 {
         assert!(m.created_at <= now, "dated ahead: {}", m.created_at);
         assert!(m.tags.iter().any(|t| t[0] == "ms"), "{:?}", m.tags);
     }
+}
+
+/// The history rule (owner, 2026-11-30): a member removed from a "delete" group keeps nothing
+/// of it; one removed from a "keep" group can still read what it had, until it deletes that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_rule_decides_what_a_removed_member_keeps() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let (mut c, carol) = member(&net, dirs[2].path(), "carol").await;
+    let invited = [b.share(bob.id).unwrap(), c.share(carol.id).unwrap()];
+
+    let gone = a
+        .group_create(alice.id, "secret", HistoryRule::Delete, &invited)
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, gone);
+    assert_eq!(accept_one(&a, &mut c, &carol).await, gone);
+    let kept = a
+        .group_create(alice.id, "record", HistoryRule::Keep, &invited)
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, kept);
+    assert_eq!(accept_one(&a, &mut c, &carol).await, kept);
+    for g in [&gone, &kept] {
+        let rules: Vec<_> = [(&mut a, &alice), (&mut b, &bob)]
+            .into_iter()
+            .map(|(core, id)| core.group_summary(id.id, g).unwrap().history)
+            .collect();
+        let want = if g == &gone {
+            HistoryRule::Delete
+        } else {
+            HistoryRule::Keep
+        };
+        assert_eq!(
+            rules,
+            [want, want],
+            "every member applies the founding rule"
+        );
+    }
+
+    for g in [&gone, &kept] {
+        a.group_send(alice.id, g, None, "before").await.unwrap();
+    }
+    settle(&mut [&mut a, &mut b, &mut c], "both groups read", |cs| {
+        [&gone, &kept]
+            .iter()
+            .all(|g| has(cs[1], &bob, g, "before") && has(cs[2], &carol, g, "before"))
+    })
+    .await;
+    // Our own copy is tied to the kind 445 that carries it: its delivery is known.
+    let mine = a
+        .group_messages(alice.id, &kept, None, None, 10)
+        .unwrap()
+        .0
+        .remove(0);
+    let id = nostr::event::EventId::from_slice(&mine.message_id).unwrap();
+    let delivery = a.store().unwrap().event_delivery(alice.id, &id, "groups");
+    assert!(delivery.unwrap().is_some(), "the message is in the outbox");
+
+    // Bob is removed from the delete group, Carol from the keep group.
+    a.group_remove(alice.id, &gone, &[bob.pubkey])
+        .await
+        .unwrap();
+    a.group_remove(alice.id, &kept, &[carol.pubkey])
+        .await
+        .unwrap();
+    settle(&mut [&mut a, &mut b, &mut c], "both removals land", |cs| {
+        !cs[1].group_joined(bob.id, &gone).unwrap() && !cs[2].group_joined(carol.id, &kept).unwrap()
+    })
+    .await;
+
+    // Delete: nothing of the group is left on Bob's device, not even a past-group entry.
+    assert!(b.group_past_list(bob.id).unwrap().is_empty());
+    assert!(b.group_messages(bob.id, &gone, None, None, 10).is_err());
+    assert!(
+        b.store()
+            .unwrap()
+            .group_messages(bob.id, &gone, "", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    // Bob is still in the keep group and still reads it.
+    assert!(has(&b, &bob, &kept, "before"));
+
+    // Keep: Carol reads what she had, read-only, and can delete it.
+    let past = c.group_past_list(carol.id).unwrap();
+    assert_eq!(past.len(), 1);
+    assert_eq!(
+        (past[0].group_id.as_slice(), past[0].name.as_str()),
+        (kept.as_slice(), "record")
+    );
+    assert!(!past[0].voluntary);
+    assert_eq!(past[0].messages, 1);
+    assert!(has(&c, &carol, &kept, "before"));
+    assert!(c.group_send(carol.id, &kept, None, "x").await.is_err());
+    c.group_past_delete(carol.id, &kept).unwrap();
+    assert!(c.group_past_list(carol.id).unwrap().is_empty());
+    assert!(c.group_messages(carol.id, &kept, None, None, 10).is_err());
+    // Carol is still in the delete group.
+    assert!(has(&c, &carol, &gone, "before"));
+}
+
+/// Reviewing an invitation joins it locally only: the rule and name show, nothing is
+/// followed or sent until it is confirmed; declining a reviewed one forgets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewed_invitation_waits_for_confirm_or_decline() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let share = [b.share(bob.id).unwrap()];
+    let first = a
+        .group_create(alice.id, "first", HistoryRule::Delete, &share)
+        .await
+        .unwrap();
+    let second = a
+        .group_create(alice.id, "second", HistoryRule::Keep, &share)
+        .await
+        .unwrap();
+    wait_until("both invitations arrive", || {
+        mine_welcomes(&a);
+        b.group_invites(bob.id).unwrap().len() == 2
+    })
+    .await;
+    let invites = b.group_invites(bob.id).unwrap();
+    let mut by_group = std::collections::HashMap::new();
+    for i in &invites {
+        let (review, consumed) = b.group_review(bob.id, &i.wrap_id).await;
+        let review = review.unwrap();
+        assert!(consumed, "the welcome used a key package");
+        by_group.insert(review.group_id.clone(), (i.wrap_id, review));
+    }
+    let (wrap_first, r) = &by_group[&first];
+    assert_eq!((r.name.as_str(), r.history), ("first", HistoryRule::Delete));
+    assert_eq!(r.members.len(), 2);
+    assert_eq!(r.admins, vec![alice.pubkey]);
+    assert_eq!(by_group[&second].1.history, HistoryRule::Keep);
+
+    // Reviewed: still invitations, not groups; nothing followed, nothing queued.
+    {
+        let store = b.store().unwrap();
+        assert!(store.mls_groups(bob.id).unwrap().is_empty());
+        let relay = store.relays(bob.id).unwrap()[0].id;
+        assert!(
+            store
+                .outbox_pending(bob.id, "groups", relay)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(b.group_list(bob.id).unwrap().is_empty());
+    assert!(
+        b.group_invites(bob.id)
+            .unwrap()
+            .iter()
+            .all(|i| i.group.is_some())
+    );
+    assert!(b.group_send(bob.id, &first, None, "x").await.is_err());
+    // Reviewing again shows the same group and uses nothing more.
+    let (again, consumed) = b.group_review(bob.id, wrap_first).await;
+    assert_eq!(again.unwrap().group_id, first);
+    assert!(!consumed);
+
+    // Confirm the first: followed, and Bob can talk in it.
+    assert_eq!(b.group_confirm(bob.id, wrap_first).await.unwrap(), first);
+    let listed = b.group_list(bob.id).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].history, HistoryRule::Delete);
+    b.group_send(bob.id, &first, None, "joined").await.unwrap();
+    settle(&mut [&mut a, &mut b], "alice reads bob", |cs| {
+        has(cs[0], &alice, &first, "joined")
+    })
+    .await;
+
+    // Decline the second after reviewing it: gone, and it cannot be confirmed.
+    let wrap_second = by_group[&second].0;
+    b.group_decline(bob.id, &wrap_second).unwrap();
+    assert!(b.group_invites(bob.id).unwrap().is_empty());
+    assert!(b.group_confirm(bob.id, &wrap_second).await.is_err());
+    assert!(!b.group_joined(bob.id, &second).unwrap());
 }

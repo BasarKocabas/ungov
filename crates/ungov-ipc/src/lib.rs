@@ -571,13 +571,26 @@ pub struct GroupRef {
     pub group: String,
 }
 
-/// `group.create`: a new group of the identity and `members` (1 to 20).
+/// A group's history rule (owner, 2026-11-30): what a member's device does with the group's
+/// messages once it leaves or is removed. Chosen at creation, never changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryRule {
+    /// The member's app deletes them.
+    Delete,
+    /// The member keeps them, read-only (`group.past`).
+    Keep,
+}
+
+/// `group.create`: a new group of the identity and `members` (0 to 20). `history` has no
+/// default: the creator must choose.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupCreate {
     pub identity: i64,
     /// 1 to 64 bytes, no control characters.
     pub name: String,
+    pub history: HistoryRule,
     pub members: Vec<String>,
 }
 
@@ -590,7 +603,8 @@ pub struct GroupMembers {
     pub members: Vec<String>,
 }
 
-/// `group.accept`, `group.decline`: an invitation's id (`InviteInfo::id`).
+/// `group.review`, `group.confirm`, `group.accept`, `group.decline`: an invitation's id
+/// (`InviteInfo::id`).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InviteRef {
@@ -629,6 +643,9 @@ pub struct GroupPage {
     pub channel: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
+    /// `GroupMessages::cursor` of the previous page: older messages than those.
+    #[serde(default)]
+    pub before: Option<String>,
 }
 
 /// `channel.add` (admins only).
@@ -680,6 +697,40 @@ pub struct GroupInfo {
     pub members: u32,
     /// The identity is an admin of the group.
     pub admin: bool,
+    /// The rule as founded or joined; the one this device applies.
+    pub history: HistoryRule,
+    /// An admin changed the rule in the group's state since; ignored here, worth a warning.
+    pub rule_changed: bool,
+    /// This device cannot open the group's stored state: nothing can be read or sent, and
+    /// name and members are empty.
+    pub broken: bool,
+}
+
+/// `group.review`: an invitation opened locally, not joined. `name` is the admins' choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupReview {
+    pub group: String,
+    pub name: String,
+    pub inviter: Author,
+    pub members: u32,
+    pub history: HistoryRule,
+}
+
+/// A group the identity left or was removed from under the keep rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastGroupInfo {
+    pub id: String,
+    pub name: String,
+    /// It left; otherwise it was removed.
+    pub voluntary: bool,
+    pub ended_at: u64,
+    pub messages: u64,
+}
+
+/// `group.past`: newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastGroups {
+    pub groups: Vec<PastGroupInfo>,
 }
 
 /// `group.list`.
@@ -706,6 +757,8 @@ pub struct InviteInfo {
     pub id: String,
     pub inviter: Author,
     pub received_at: u64,
+    /// Opened with `group.review` (joined locally, not yet confirmed).
+    pub reviewed: bool,
 }
 
 /// `group.invites`.
@@ -730,6 +783,9 @@ pub struct GroupMessageInfo {
     pub from_me: bool,
     pub created_at: u64,
     pub text: String,
+    /// Ours: the kind 445 over the group's relays. `None` for received messages, and for
+    /// ours while MDK holds the send back (the group is settling a change).
+    pub delivery: Option<Delivery>,
 }
 
 impl std::fmt::Debug for GroupMessageInfo {
@@ -738,6 +794,7 @@ impl std::fmt::Debug for GroupMessageInfo {
             .field("id", &self.id)
             .field("from_me", &self.from_me)
             .field("created_at", &self.created_at)
+            .field("delivery", &self.delivery)
             .finish_non_exhaustive()
     }
 }
@@ -748,6 +805,8 @@ pub struct GroupMessages {
     pub messages: Vec<GroupMessageInfo>,
     /// Older messages were left out.
     pub more: bool,
+    /// With `more`: `GroupPage::before` for the next older page.
+    pub cursor: Option<String>,
 }
 
 /// A channel of a workspace. A private one is a separate group: `group` names it, and
@@ -1205,9 +1264,22 @@ mod tests {
             assert!(serde_json::from_str::<GroupSend>(bad).is_err(), "{bad}");
         }
         assert!(
-            serde_json::from_str::<GroupCreate>(r#"{"identity":1,"name":"g","members":[],"x":0}"#)
-                .is_err()
+            serde_json::from_str::<GroupCreate>(
+                r#"{"identity":1,"name":"g","history":"keep","members":[],"x":0}"#
+            )
+            .is_err()
         );
+        // The history rule has no default, and only the two rules parse.
+        for bad in [
+            r#"{"identity":1,"name":"g","members":[]}"#,
+            r#"{"identity":1,"name":"g","history":"maybe","members":[]}"#,
+        ] {
+            assert!(serde_json::from_str::<GroupCreate>(bad).is_err(), "{bad}");
+        }
+        let create: GroupCreate =
+            serde_json::from_str(r#"{"identity":1,"name":"g","history":"delete","members":[]}"#)
+                .unwrap();
+        assert_eq!(create.history, HistoryRule::Delete);
         let m = GroupMessageInfo {
             id: "00".into(),
             sender: Author {
@@ -1218,11 +1290,13 @@ mod tests {
             from_me: true,
             created_at: 5,
             text: "secret words".into(),
+            delivery: None,
         };
         assert!(!format!("{m:?}").contains("secret"));
         let page = GroupMessages {
             messages: vec![m],
-            more: false,
+            more: true,
+            cursor: Some("5.0.00".into()),
         };
         let back: GroupMessages =
             serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();

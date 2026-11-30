@@ -154,12 +154,19 @@ async fn accept(m: &Member) -> String {
     )
     .await;
     let invite = invites["invites"][0]["id"].as_str().unwrap().to_owned();
-    let joined = ok(
-        &m.sock,
-        "group.accept",
-        json!({"identity": m.id, "invite": invite}),
-    )
-    .await;
+    assert_eq!(invites["invites"][0]["reviewed"], false);
+    let p = json!({"identity": m.id, "invite": invite});
+    // Confirming first is refused: the rule must have been shown.
+    assert_eq!(
+        code_of(&m.sock, "group.confirm", p.clone()).await,
+        code::INVALID
+    );
+    let review = ok(&m.sock, "group.review", p.clone()).await;
+    assert!(["delete", "keep"].contains(&review["history"].as_str().unwrap()));
+    let listed = ok(&m.sock, "group.invites", json!({"identity": m.id})).await;
+    assert_eq!(listed["invites"][0]["reviewed"], true);
+    let joined = ok(&m.sock, "group.confirm", p).await;
+    assert_eq!(joined["group"], review["group"]);
     joined["group"].as_str().unwrap().to_owned()
 }
 
@@ -206,23 +213,26 @@ async fn groups_and_channels_over_ipc() {
     let c = member(&transport, &url).await;
 
     // Refused before anything reaches a relay.
-    let bad_name = json!({"identity": a.id, "name": "", "members": [b.npub]});
+    let bad_name = json!({"identity": a.id, "name": "", "history": "keep", "members": [b.npub]});
     assert_eq!(
         code_of(&a.sock, "group.create", bad_name).await,
         code::INVALID
     );
     let many: Vec<_> = (0..21).map(|_| b.npub.clone()).collect();
-    let too_many = json!({"identity": a.id, "name": "g", "members": many});
+    let too_many = json!({"identity": a.id, "name": "g", "history": "keep", "members": many});
     assert_eq!(
         code_of(&a.sock, "group.create", too_many).await,
         code::INVALID
     );
+    // The history rule has no default (owner, 2026-11-30).
+    let no_rule = json!({"identity": a.id, "name": "g", "members": [b.npub]});
+    assert_ne!(code_of(&a.sock, "group.create", no_rule).await, 0);
 
     // Create with Bob; Bob joins and they talk.
     let created = until_invited(
         &a,
         "group.create",
-        json!({"identity": a.id, "name": "team", "members": [b.npub]}),
+        json!({"identity": a.id, "name": "team", "history": "delete", "members": [b.npub]}),
     )
     .await;
     let group = created["group"].as_str().unwrap().to_owned();
@@ -231,6 +241,9 @@ async fn groups_and_channels_over_ipc() {
     assert_eq!(listed["groups"][0]["id"], group.as_str());
     assert_eq!(listed["groups"][0]["name"], "team");
     assert_eq!(listed["groups"][0]["admin"], false);
+    assert_eq!(listed["groups"][0]["history"], "delete");
+    assert_eq!(listed["groups"][0]["rule_changed"], false);
+    assert_eq!(listed["groups"][0]["broken"], false);
     let send = |m: &Member, channel: Option<&str>, text: &str| {
         let mut p = json!({"identity": m.id, "group": group, "text": text});
         if let Some(c) = channel {
@@ -245,7 +258,37 @@ async fn groups_and_channels_over_ipc() {
     assert_eq!(got["messages"][0]["from_me"], false);
     let (s, p) = send(&b, None, "hi alice");
     ok(&s, "group.send", p).await;
-    until_text(&a, &group, None, "hi alice").await;
+    let got = until_text(&a, &group, None, "hi alice").await;
+    // Our own message carries its delivery over the group's relays; others' none.
+    let mine = &got["messages"][0];
+    assert_eq!(
+        (mine["text"].as_str(), mine["from_me"].as_bool()),
+        (Some("hi bob"), Some(true))
+    );
+    assert!(mine["delivery"].is_object(), "{mine}");
+    assert!(got["messages"][1]["delivery"].is_null());
+    // Pages of one: the cursor leads to the older message, then no further.
+    let newest = ok(
+        &a.sock,
+        "group.messages",
+        json!({"identity": a.id, "group": group, "limit": 1}),
+    )
+    .await;
+    assert_eq!(texts(&newest), ["hi alice"]);
+    assert_eq!(newest["more"], true);
+    let older = ok(
+        &a.sock,
+        "group.messages",
+        json!({"identity": a.id, "group": group, "limit": 1, "before": newest["cursor"]}),
+    )
+    .await;
+    assert_eq!(texts(&older), ["hi bob"]);
+    assert_eq!(
+        (older["more"].as_bool(), older["cursor"].is_null()),
+        (Some(false), true)
+    );
+    let bad = json!({"identity": a.id, "group": group, "before": "x"});
+    assert_eq!(code_of(&a.sock, "group.messages", bad).await, code::INVALID);
 
     // Carol is invited by the admin; Bob may not.
     let by_bob = json!({"identity": b.id, "group": group, "members": [c.npub]});
@@ -392,6 +435,14 @@ async fn groups_and_channels_over_ipc() {
         },
     )
     .await;
+    // The group's rule is delete: nothing of it stays on Carol's device.
+    let past = ok(&c.sock, "group.past", json!({"identity": c.id})).await;
+    assert!(past["groups"].as_array().unwrap().is_empty());
+    let read = json!({"identity": c.id, "group": group});
+    assert_eq!(
+        code_of(&c.sock, "group.messages", read).await,
+        code::INVALID
+    );
     ok(
         &b.sock,
         "group.leave",
@@ -471,7 +522,7 @@ async fn lock_does_not_wait_for_group_create() {
         call(
             &s,
             "group.create",
-            json!({"identity": id, "name": "g", "members": [someone]}),
+            json!({"identity": id, "name": "g", "history": "keep", "members": [someone]}),
         )
         .await
     });

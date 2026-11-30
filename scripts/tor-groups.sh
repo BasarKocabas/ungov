@@ -142,20 +142,27 @@ C=$(c identity share 1 | jq -r .nprofile)
 ok "three identities, network ready"
 
 h "1: create and join"
-refused "empty name" a group create 1 "" "$B"
-refused "21 members" a group create 1 team $(for _ in $(seq 21); do printf '%s ' "$B"; done)
+refused "empty name" a group create 1 "" --history delete "$B"
+refused "21 members" a group create 1 team --history delete $(for _ in $(seq 21); do printf '%s ' "$B"; done)
+refused "no history rule" a group create 1 team "$B"
 G=
 for attempt in 1 2 3; do
   s=$SECONDS
-  if out=$(a group create 1 team "$B" 2>&1); then
+  if out=$(a group create 1 team --history delete "$B" 2>&1); then
     G=$(hexid "$(jq -r .group <<<"$out")"); echo "  created on attempt $attempt after $(( SECONDS - s ))s"; break
   fi
   echo "  attempt $attempt failed after $(( SECONDS - s ))s: $out"
 done
 [ -n "$G" ] || { bad "group create"; exit 1; }
-a group list 1 | jq -c '.groups[]|{name,epoch,members,admin}'
+a group list 1 | jq -c '.groups[]|{name,epoch,members,admin,history}'
 waitfor "b group invites 1" "inviter" 300
-check "B accepts" b group accept 1 "$(b group invites 1 | jq -r '.invites[0].id')"
+INV=$(b group invites 1 | jq -r '.invites[0].id')
+refused_with "B cannot join before reviewing" "review the invitation first" b group confirm 1 "$INV"
+s=$SECONDS; review=$(b group review 1 "$INV")
+echo "  review after $(( SECONDS - s ))s: $(jq -c '{name,members,history}' <<<"$review")"
+[[ $(jq -r .history <<<"$review") == delete ]] && ok "B sees the delete rule" || bad "review: $review"
+[[ $(b group list 1 | jq '.groups|length') == 0 ]] && ok "reviewed, not joined" || bad "joined on review"
+check "B confirms" timed b group confirm 1 "$INV"
 b group list 1 | jq -c '.groups[]|{name,admin}'
 echo "hello B" | a group send 1 "$G"
 waitfor "b group show 1 $G" "hello B" 200
@@ -226,7 +233,7 @@ order=$(texts b "$G" | grep -x 'offline [a-z]*' | tr '\n' ' ')
 [[ $order == "offline one offline two " ]] && ok "B has them in order" || bad "B's order: '$order'"
 
 h "5c: lock during group create"
-( s=$SECONDS; out=$(a group create 1 g2 "$B" 2>&1); echo "  create answered after $(( SECONDS - s ))s: $out" ) &
+( s=$SECONDS; out=$(a group create 1 g2 --history keep "$B" 2>&1); echo "  create answered after $(( SECONDS - s ))s: $out" ) &
 creating=$!
 sleep 2
 s=$SECONDS
@@ -252,10 +259,26 @@ echo "after carol left" | a group send 1 "$G"
 waitfor "b group show 1 $G" "after carol left" 200
 # Removed, C no longer holds the group at all: refused, so 'after carol left' cannot be shown.
 refused_with "C cannot read the group after removal" "no such group" c group show 1 "$G"
+[[ $(c group past 1 | jq '.groups|length') == 0 ]] && ok "delete rule: no past group on C" || bad "C kept a past group"
 check "B leaves" timed b group leave 1 "$G"
 waitfor "a group members 1 $G | jq '.members|length'" '^1$' 180
 waitgone "b group list 1" '"team"' 120
 b group list 1 | jq -c '.groups[]|{name,members}'
+
+h "7: keep rule"
+K=$(hexid "$(a group create 1 record --history keep "$B" | jq -r .group)")
+waitfor "b group invites 1" "inviter" 300
+check "B accepts record" b group accept 1 "$(b group invites 1 | jq -r '.invites[0].id')"
+echo "kept message" | a group send 1 "$K"
+waitfor "b group show 1 $K" "kept message" 200
+check "A removes B" timed a group remove 1 "$K" "$B"
+waitfor "b group past 1" '"record"' 120
+b group past 1 | jq -c '.groups[]|{name,voluntary,messages}'
+waitfor "b group show 1 $K" "kept message" 10
+refused "B cannot send to a past group" b group send 1 "$K" <<<"x"
+check "B deletes the kept history" b group forget 1 "$K"
+[[ $(b group past 1 | jq '.groups|length') == 0 ]] && ok "past group gone" || bad "past group still listed"
+refused_with "B's kept history is gone" "no such group" b group show 1 "$K"
 
 if (( ${#LATE[@]} )); then
   h "timed-out waits, again"

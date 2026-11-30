@@ -17,9 +17,9 @@ use serde_json::Value;
 use ungov_ipc::{
     AuthorPage, ChangePassphrase, ChannelAdd, ChannelPrivate, ChannelRef, ChannelRename, Client,
     Contact, DmRef, DmSend, EventRef, FeedPage, GroupCreate, GroupMembers, GroupPage, GroupRef,
-    GroupSend, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityRef,
-    InviteRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet,
-    RelayAdd, RelayRef,
+    GroupSend, HistoryRule, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport,
+    IdentityRef, InviteRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet,
+    ReactionSet, RelayAdd, RelayRef,
 };
 use zeroize::Zeroizing;
 
@@ -186,6 +186,10 @@ enum Group {
     Create {
         identity: i64,
         name: String,
+        /// What a member's device does with the group's messages once it leaves or is
+        /// removed. Required, and fixed for the group's life.
+        #[arg(long, value_enum)]
+        history: Rule,
         members: Vec<String>,
     },
     /// Add members (admins only).
@@ -210,9 +214,30 @@ enum Group {
     Invites {
         identity: i64,
     },
+    /// Review then join in one step.
     Accept {
         identity: i64,
         invite: String,
+    },
+    /// Open an invitation without joining: its name, members and history rule. Nothing is
+    /// sent but the replacement of the key package it used.
+    Review {
+        identity: i64,
+        invite: String,
+    },
+    /// Join a reviewed invitation.
+    Confirm {
+        identity: i64,
+        invite: String,
+    },
+    /// Groups left or removed from whose history this device kept (keep rule).
+    Past {
+        identity: i64,
+    },
+    /// Delete a past group's kept history from this device.
+    Forget {
+        identity: i64,
+        group: String,
     },
     /// Forget an invitation; the inviter is not told.
     Decline {
@@ -238,7 +263,18 @@ enum Group {
         channel: Option<String>,
         #[arg(long)]
         limit: Option<u32>,
+        /// The `cursor` a previous page gave: older messages.
+        #[arg(long)]
+        before: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Rule {
+    /// Delete it from their device.
+    Delete,
+    /// They keep it, read-only.
+    Keep,
 }
 
 /// Changing channels is for the group's admins.
@@ -578,15 +614,30 @@ fn group(c: &mut Client, cmd: Group) -> Result<Value, Box<dyn std::error::Error>
         Group::Create {
             identity,
             name,
+            history,
             members,
         } => c.call(
             "group.create",
             &GroupCreate {
                 identity,
                 name,
+                history: match history {
+                    Rule::Delete => HistoryRule::Delete,
+                    Rule::Keep => HistoryRule::Keep,
+                },
                 members,
             },
         )?,
+        Group::Review { identity, invite } => {
+            c.call("group.review", &InviteRef { identity, invite })?
+        }
+        Group::Confirm { identity, invite } => {
+            c.call("group.confirm", &InviteRef { identity, invite })?
+        }
+        Group::Past { identity } => c.call("group.past", &IdentityRef { identity })?,
+        Group::Forget { identity, group } => {
+            c.call("group.past_delete", &GroupRef { identity, group })?
+        }
         Group::Invite {
             identity,
             group,
@@ -643,6 +694,7 @@ fn group(c: &mut Client, cmd: Group) -> Result<Value, Box<dyn std::error::Error>
             group,
             channel,
             limit,
+            before,
         } => c.call(
             "group.messages",
             &GroupPage {
@@ -650,6 +702,7 @@ fn group(c: &mut Client, cmd: Group) -> Result<Value, Box<dyn std::error::Error>
                 group,
                 channel,
                 limit,
+                before,
             },
         )?,
     })
@@ -750,11 +803,36 @@ mod tests {
 
     #[test]
     fn group_and_channel_commands_parse() {
-        let a = parse(&["group", "create", "1", "team", "npub1a", "npub1b"]).unwrap();
+        let a = parse(&[
+            "group",
+            "create",
+            "1",
+            "team",
+            "--history",
+            "delete",
+            "npub1a",
+            "npub1b",
+        ])
+        .unwrap();
         assert!(matches!(
             a.cmd,
-            Cmd::Group(Group::Create { identity: 1, ref name, ref members })
+            Cmd::Group(Group::Create { identity: 1, ref name, history: Rule::Delete, ref members })
                 if name == "team" && members.len() == 2
+        ));
+        assert!(
+            parse(&["group", "create", "1", "team", "npub1a"]).is_err(),
+            "the history rule has no default"
+        );
+        assert!(parse(&["group", "create", "1", "t", "--history", "maybe"]).is_err());
+        let a = parse(&["group", "review", "1", "ab"]).unwrap();
+        assert!(matches!(
+            a.cmd,
+            Cmd::Group(Group::Review { identity: 1, .. })
+        ));
+        let a = parse(&["group", "show", "1", "ab", "--before", "5.0.00"]).unwrap();
+        assert!(matches!(
+            a.cmd,
+            Cmd::Group(Group::Show { ref before, .. }) if before.as_deref() == Some("5.0.00")
         ));
         let a = parse(&["group", "send", "1", "ab", "--channel", "cd"]).unwrap();
         assert!(matches!(

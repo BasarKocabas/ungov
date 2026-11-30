@@ -32,12 +32,12 @@ use ungov_ipc::{
     Author, AuthorPage, ChangePassphrase, ChannelAdd, ChannelInfo, ChannelPrivate, ChannelRef,
     ChannelRename, Channels, Contact, Conversation, ConversationInfo, Conversations, Delivery,
     DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, GroupCreate, GroupCreated, GroupInfo,
-    GroupMember, GroupMembers, GroupMessageInfo, GroupMessages, GroupPage, GroupRef, GroupSend,
-    Groups, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityInfo,
-    IdentityRef, InviteInfo, InviteRef, Invites, KeyRef, MAX_LINE, Members, Network, Note,
-    NotePublish, Page, PassParams, ProfileInfo, ProfileSet, Published, RETENTION_DAYS, ReactionSet,
-    RelayAdd, RelayInfo, RelayRef, Request, RpcError, Settings, Shared, Status, ThreadView,
-    VaultState, code,
+    GroupMember, GroupMembers, GroupMessageInfo, GroupMessages, GroupPage, GroupRef, GroupReview,
+    GroupSend, Groups, HistoryRule, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport,
+    IdentityInfo, IdentityRef, InviteInfo, InviteRef, Invites, KeyRef, MAX_LINE, Members, Network,
+    Note, NotePublish, Page, PassParams, PastGroupInfo, PastGroups, ProfileInfo, ProfileSet,
+    Published, RETENTION_DAYS, ReactionSet, RelayAdd, RelayInfo, RelayRef, Request, RpcError,
+    Settings, Shared, Status, ThreadView, VaultState, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -817,6 +817,9 @@ impl Daemon {
                             members: g.members.len() as u32,
                             name: g.name,
                             epoch: g.epoch,
+                            history: rule_out(g.history),
+                            rule_changed: g.rule_changed,
+                            broken: g.broken,
                         })
                         .collect(),
                 })
@@ -849,6 +852,7 @@ impl Daemon {
                             id: i.wrap_id.to_hex(),
                             inviter: author(&s.core.profile(&i.inviter).map_err(rpc)?.author),
                             received_at: i.received_at,
+                            reviewed: i.group.is_some(),
                         })
                     })
                     .collect::<Result<_, RpcError>>()?;
@@ -866,25 +870,85 @@ impl Daemon {
                 let me = s.core.store().map_err(rpc)?.identity_pubkey(p.identity);
                 let me = me.map_err(rpc)?;
                 let limit = p.limit.unwrap_or(100) as usize;
+                let before = p.before.as_deref().map(cursor_parse).transpose()?;
                 let (list, more) = s
                     .core
-                    .group_messages(p.identity, &gid, p.channel.as_deref(), limit)
+                    .group_messages(
+                        p.identity,
+                        &gid,
+                        p.channel.as_deref(),
+                        before.as_ref(),
+                        limit,
+                    )
                     .map_err(rpc)?;
+                let cursor = list
+                    .first()
+                    .filter(|_| more)
+                    .map(|m| cursor_format(&m.cursor()));
                 let messages = list
                     .into_iter()
                     .map(|m| {
                         let sender = PublicKey::from_slice(&m.sender)
                             .map_err(|_| err(code::INTERNAL, "internal error"))?;
+                        let from_me = sender == me;
+                        // A held-back send has MDK's intent id, which no outbox row names.
+                        let delivery = match EventId::from_slice(&m.message_id) {
+                            Ok(id) if from_me => s
+                                .core
+                                .store()
+                                .map_err(rpc)?
+                                .event_delivery(p.identity, &id, "groups")
+                                .map_err(rpc)?
+                                .map(delivery),
+                            _ => None,
+                        };
                         Ok(GroupMessageInfo {
                             id: hex(&m.message_id),
                             sender: author(&s.core.profile(&sender).map_err(rpc)?.author),
-                            from_me: sender == me,
+                            from_me,
                             created_at: m.created_at,
                             text: m.content,
+                            delivery,
                         })
                     })
                     .collect::<Result<_, RpcError>>()?;
-                json(GroupMessages { messages, more })
+                json(GroupMessages {
+                    messages,
+                    more,
+                    cursor,
+                })
+            }
+            "group.confirm" => {
+                let p: InviteRef = params(p)?;
+                let wrap = event_id(&p.invite)?;
+                let gid = s.core.group_confirm(p.identity, &wrap).await.map_err(rpc)?;
+                json(GroupCreated {
+                    group: hex(&gid),
+                    channel: None,
+                })
+            }
+            "group.past" => {
+                let p: IdentityRef = params(p)?;
+                let groups = s
+                    .core
+                    .group_past_list(p.identity)
+                    .map_err(rpc)?
+                    .into_iter()
+                    .map(|g| PastGroupInfo {
+                        id: hex(&g.group_id),
+                        name: g.name,
+                        voluntary: g.voluntary,
+                        ended_at: g.ended_at,
+                        messages: g.messages,
+                    })
+                    .collect();
+                json(PastGroups { groups })
+            }
+            "group.past_delete" => {
+                let p: GroupRef = params(p)?;
+                let gid = group_id(&p.group)?;
+                s.core.group_past_delete(p.identity, &gid).map_err(rpc)?;
+                json(())
             }
             "group.send" => {
                 let p: GroupSend = params(p)?;
@@ -1046,6 +1110,7 @@ impl Daemon {
             "group.create" => self.group_create(p).await,
             "group.invite" => self.group_invite(p).await,
             "group.accept" => self.group_accept(p).await,
+            "group.review" => self.group_review(p).await,
             "channel.create_private" => self.channel_private(p).await,
             "feed.relay" => self.relay_view(p).await,
             "thread.get" => self.thread(p).await,
@@ -1543,7 +1608,7 @@ impl Daemon {
             .lock()
             .await
             .core
-            .group_create_for(p.identity, &p.name, &peers)
+            .group_create_for(p.identity, &p.name, rule_in(p.history), &peers)
             .await
             .map_err(rpc)?;
         self.wake_welcomes();
@@ -1634,7 +1699,11 @@ impl Daemon {
         let wrap = event_id(&p.invite)?;
         let (joined, consumed, round) = {
             let mut st = self.state.lock().await;
-            let (joined, consumed) = st.core.group_join(p.identity, &wrap).await;
+            let (reviewed, consumed) = st.core.group_review(p.identity, &wrap).await;
+            let joined = match reviewed {
+                Ok(_) => st.core.group_confirm(p.identity, &wrap).await,
+                Err(e) => Err(e),
+            };
             (joined, consumed, st.round)
         };
         if consumed && let Err(e) = self.key_package(p.identity, true, round).await {
@@ -1644,6 +1713,40 @@ impl Daemon {
             group: hex(&joined.map_err(rpc)?),
             channel: None,
         })
+    }
+
+    /// `group.review`: open an invitation locally (nothing on the network but the
+    /// replacement of the key package it used, mined without the lock).
+    async fn group_review(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: InviteRef = params(p)?;
+        let wrap = event_id(&p.invite)?;
+        let (reviewed, consumed, round) = {
+            let mut st = self.state.lock().await;
+            let inviter = st
+                .core
+                .group_invites(p.identity)
+                .map_err(rpc)?
+                .into_iter()
+                .find(|i| i.wrap_id == wrap)
+                .map(|i| i.inviter);
+            let (reviewed, consumed) = st.core.group_review(p.identity, &wrap).await;
+            let reviewed = match (reviewed, inviter) {
+                (Ok(g), Some(inviter)) => Ok(GroupReview {
+                    group: hex(&g.group_id),
+                    members: g.members.len() as u32,
+                    name: g.name,
+                    inviter: author(&st.core.profile(&inviter).map_err(rpc)?.author),
+                    history: rule_out(g.history),
+                }),
+                (Ok(_), None) => Err(err(code::INVALID, "no such invitation")),
+                (Err(e), _) => Err(rpc(e)),
+            };
+            (reviewed, consumed, st.round)
+        };
+        if consumed && let Err(e) = self.key_package(p.identity, true, round).await {
+            tracing::warn!(error = %e, "key package not replaced");
+        }
+        json(reviewed?)
     }
 }
 
@@ -1795,6 +1898,38 @@ fn notes(core: &Core, identity: i64, list: &[social::NoteView]) -> Result<Vec<No
             Ok(out)
         })
         .collect()
+}
+
+fn rule_in(h: HistoryRule) -> ungov_core::groups::HistoryRule {
+    match h {
+        HistoryRule::Delete => ungov_core::groups::HistoryRule::Delete,
+        HistoryRule::Keep => ungov_core::groups::HistoryRule::Keep,
+    }
+}
+
+fn rule_out(h: ungov_core::groups::HistoryRule) -> HistoryRule {
+    match h {
+        ungov_core::groups::HistoryRule::Delete => HistoryRule::Delete,
+        ungov_core::groups::HistoryRule::Keep => HistoryRule::Keep,
+    }
+}
+
+/// `created_at.ms.message_id` (hex): opaque to clients.
+fn cursor_format(c: &ungov_core::store::MessageCursor) -> String {
+    format!("{}.{}.{}", c.created_at, c.ms, hex(&c.message_id))
+}
+
+fn cursor_parse(s: &str) -> Result<ungov_core::store::MessageCursor, RpcError> {
+    let bad = || err(code::INVALID, "bad cursor");
+    let mut parts = s.splitn(3, '.');
+    let (Some(at), Some(ms), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(bad());
+    };
+    Ok(ungov_core::store::MessageCursor {
+        created_at: at.parse().map_err(|_| bad())?,
+        ms: ms.parse().map_err(|_| bad())?,
+        message_id: group_id(id).map_err(|_| bad())?,
+    })
 }
 
 fn delivery(d: ungov_core::store::Delivery) -> Delivery {
