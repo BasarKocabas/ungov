@@ -146,12 +146,14 @@ refused "empty name" a group create 1 "" --history delete "$B"
 refused "21 members" a group create 1 team --history delete $(for _ in $(seq 21); do printf '%s ' "$B"; done)
 refused "no history rule" a group create 1 team "$B"
 G=
-for attempt in 1 2 3; do
+# B's key package may not be on the relay yet right after setup (DECISIONS, Tor run findings).
+for attempt in 1 2 3 4 5 6; do
   s=$SECONDS
   if out=$(a group create 1 team --history delete "$B" 2>&1); then
     G=$(hexid "$(jq -r .group <<<"$out")"); echo "  created on attempt $attempt after $(( SECONDS - s ))s"; break
   fi
   echo "  attempt $attempt failed after $(( SECONDS - s ))s: $out"
+  sleep 10
 done
 [ -n "$G" ] || { bad "group create"; exit 1; }
 a group list 1 | jq -c '.groups[]|{name,epoch,members,admin,history}'
