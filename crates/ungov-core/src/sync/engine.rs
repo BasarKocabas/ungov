@@ -488,13 +488,13 @@ async fn groups_session(
             let _ = lock(&ctx.store).group_seen_prune(identity, since);
             pruned_at = started;
         }
-        // MDK misses an epoch: forget what this relay served for those groups, so the
-        // reconciliation below fetches all of it again (over several passes if need be).
+        // MDK misses an epoch: forget what every relay served for those groups, so each
+        // relay's reconciliation fetches all of it again (over several passes if need be).
         let wanted = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
         let backfill: Vec<_> = wanted.into_iter().filter(|w| hs.contains(w)).collect();
         if !backfill.is_empty() {
             let mut s = lock(&ctx.store);
-            let _ = s.group_seen_forget_groups(identity, relay.id, &backfill);
+            let _ = s.group_seen_forget_groups(identity, &backfill);
             for w in &backfill {
                 let _ = s.mls_backfill_set(identity, w, false);
             }
@@ -507,12 +507,17 @@ async fn groups_session(
         // NIP-77: what this relay holds for our groups and we have not received from it, by ID.
         // A time cursor could be steered: junk dated in a commit's second with lower IDs fills
         // every page for that second (second review of task 7).
+        // No real upper bound: a slow local clock must not hide the newest events.
         let until = started + GROUP_FUTURE;
         match reconcile_groups(ctx, conn, identity, relay.id, &filter, hs, since, until).await? {
             Some((need, crowded)) => {
                 fetch_ids(conn, &need, &take, &full).await?;
-                // Seconds holding more events than the relay reconciles at once: by time.
+                // Seconds holding more events than the relay reconciles at once: one page by
+                // time (the most it can give; known limit, DECISIONS).
                 for t in crowded {
+                    if full.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let at = nostr::types::Timestamp::from_secs(t);
                     fetch_pages(conn, &filter.clone().since(at).until(at), &take).await?;
                 }
@@ -537,12 +542,24 @@ async fn groups_session(
         );
         *failures = 0;
         let _ = lock(&ctx.store).relay_health(relay.id, true, now_ms() / 1000);
-        let sub = conn.subscribe(&[filter.clone().limit(0)]).await?;
+        let mut sub = conn.subscribe(&[filter.clone().limit(0)]).await?;
         let resync = sleep(ctx.cfg.resync);
         tokio::pin!(resync);
+        let mut waits = 0;
         loop {
             tokio::select! {
-                raw = conn.next_event() => take(&raw?),
+                raw = conn.next_event() => match raw {
+                    Ok(raw) => take(&raw),
+                    // The catch-up spent the relay's request budget: wait, then subscribe again.
+                    Err(ConnError::Refused(why))
+                        if why.starts_with("rate-limited") && waits < MAX_GROUP_WAITS =>
+                    {
+                        waits += 1;
+                        sleep(GROUP_WAIT).await;
+                        sub = conn.subscribe(&[filter.clone().limit(0)]).await?;
+                    }
+                    Err(e) => return Err(e),
+                },
                 _ = &mut resync => break,
                 _ = sleep(ctx.cfg.poll) => {
                     let backfill = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
@@ -599,21 +616,46 @@ async fn fetch_ids(
             .kind(KIND_GROUP_EVENT)
             .ids(batch.iter().copied())
             .limit(batch.len());
-        conn.fetch_each(&[ids], batch.len(), take).await?;
+        // The relay's request budget is shared with the reconciliations before: wait for it.
+        let mut waits = 0;
+        loop {
+            match conn
+                .fetch_each(std::slice::from_ref(&ids), batch.len(), take)
+                .await
+            {
+                Err(ConnError::Refused(why))
+                    if why.starts_with("rate-limited") && waits < MAX_GROUP_WAITS =>
+                {
+                    waits += 1;
+                    sleep(GROUP_WAIT).await;
+                }
+                other => {
+                    other?;
+                    break;
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// How far ahead of now a group event may be dated (the relays' own limit).
-const GROUP_FUTURE: u64 = 900;
+/// How far ahead of now reconciliation looks: far past the relays' own 15 minutes, so a
+/// local clock running slow does not leave the newest events out.
+const GROUP_FUTURE: u64 = 365 * 86_400;
 /// Most reconciliations one catch-up runs while splitting windows a relay refused as too big.
 const MAX_GROUP_WINDOWS: usize = 256;
+/// A relay busy with our requests: how long to wait, and how often, in one catch-up.
+const GROUP_WAIT: Duration = Duration::from_secs(5);
+const MAX_GROUP_WAITS: usize = 60;
 
 /// NIP-77 over `filter` dated `since..=until`: the IDs this relay holds and we did not receive
 /// from it, and the seconds it would not reconcile even alone (`blocked:`, more records than
-/// it takes; fetched by time). A window refused as too big is split in halves; a relay that is
-/// busy (`rate-limited:`) makes the session retry later; never time pages for the whole
-/// range, which could be steered. `None`: the relay does not speak NIP-77.
+/// it takes; one page by time). A window refused as too big is split in halves, newest half
+/// first, so a budget spent on old junk never leaves the recent past unchecked; at most
+/// [`MAX_GROUP_WINDOWS`] reconciliations, and what was found is kept when the budget runs out.
+/// A busy relay (`rate-limited:`, its request budget is about one a second) is waited for, not
+/// given up on. Never time pages for the whole range, which could be steered. `None`: the
+/// relay does not speak NIP-77.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_groups(
     ctx: &Ctx,
@@ -628,12 +670,12 @@ async fn reconcile_groups(
     use crate::sync::conn::Neg;
     let (mut need, mut crowded) = (Vec::new(), Vec::new());
     let mut windows = vec![(since, until)];
-    let mut runs = 0;
+    let (mut runs, mut waits) = (0, 0);
     while let Some((lo, hi)) = windows.pop() {
-        runs += 1;
-        if runs > MAX_GROUP_WINDOWS || need.len() >= MAX_GROUP_NEED {
+        if runs >= MAX_GROUP_WINDOWS || need.len() >= MAX_GROUP_NEED {
             break;
         }
+        runs += 1;
         let items = lock(&ctx.store)
             .group_seen_items(identity, relay, hs, lo, hi)
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
@@ -647,14 +689,21 @@ async fn reconcile_groups(
             Neg::Refused(why) if why.starts_with("blocked") => {
                 if lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    // Older half first.
-                    windows.push((mid + 1, hi));
+                    // Popped next: the newer half.
                     windows.push((lo, mid));
+                    windows.push((mid + 1, hi));
                 } else {
                     crowded.push(lo);
                 }
             }
-            Neg::Refused(why) => return Err(ConnError::Refused(why)),
+            Neg::Refused(why) if why.starts_with("rate-limited") && waits < MAX_GROUP_WAITS => {
+                waits += 1;
+                runs -= 1;
+                windows.push((lo, hi));
+                sleep(GROUP_WAIT).await;
+            }
+            // Busy for too long, or another refusal: keep what was found; the rest next time.
+            Neg::Refused(_) => break,
         }
     }
     Ok(Some((need, crowded)))

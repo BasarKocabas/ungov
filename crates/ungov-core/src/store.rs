@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS group_seen (
   h BLOB NOT NULL, id BLOB NOT NULL, created_at INTEGER NOT NULL,
   PRIMARY KEY (identity_id, relay_id, id)
 );
-CREATE INDEX IF NOT EXISTS group_seen_h ON group_seen (identity_id, relay_id, h);
+CREATE INDEX IF NOT EXISTS group_seen_h ON group_seen (identity_id, relay_id, h, created_at);
 CREATE INDEX IF NOT EXISTS group_seen_at ON group_seen (identity_id, created_at);
 -- Kind 445s MDK failed to ingest: forgotten as received so reconciliation fetches them again,
 -- at most `GROUP_RETRIES` times.
@@ -190,6 +190,14 @@ CREATE TABLE IF NOT EXISTS group_retry (
 CREATE TABLE IF NOT EXISTS mls_backfill (
   identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
   nostr_group_id BLOB NOT NULL, PRIMARY KEY (identity_id, nostr_group_id)
+);
+-- The epoch each group's last backfill was asked at: one per epoch, so an event that can never
+-- be read (junk under a known `h`, which MDK defers for up to 30 days) cannot make every member
+-- download the group's history again and again.
+CREATE TABLE IF NOT EXISTS mls_backfill_epoch (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  nostr_group_id BLOB NOT NULL, epoch INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, nostr_group_id)
 );
 -- Decrypted application messages (MDK's inner app events). `message_id` is the transport
 -- event's; `invalid` is set when MDK withdraws one (it was on a losing branch). `channel` is
@@ -1408,19 +1416,19 @@ impl Store {
         Ok(out)
     }
 
-    /// Forget what `relay` served for groups `hs`: a backfill (MDK missing an epoch) then gets
-    /// everything again through the normal reconciliation, over as many passes as it takes.
+    /// Forget what every relay served for groups `hs`: a backfill (MDK missing an epoch) then
+    /// gets everything again through each relay's reconciliation, over as many passes as it
+    /// takes.
     pub fn group_seen_forget_groups(
         &mut self,
         identity: i64,
-        relay: i64,
         hs: &[[u8; 32]],
     ) -> Result<(), Error> {
-        let mut stmt = self.conn.prepare_cached(
-            "DELETE FROM group_seen WHERE identity_id = ? AND relay_id = ? AND h = ?",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM group_seen WHERE identity_id = ? AND h = ?")?;
         for h in hs {
-            stmt.execute(params![identity, relay, h.as_slice()])?;
+            stmt.execute(params![identity, h.as_slice()])?;
         }
         Ok(())
     }
@@ -1522,6 +1530,29 @@ impl Store {
         };
         self.conn.execute(sql, params![identity, h.as_slice()])?;
         Ok(())
+    }
+
+    /// Ask for a group's history (MDK misses an epoch), once per epoch: `false` if a backfill
+    /// was already asked at `epoch`.
+    pub fn mls_backfill_request(
+        &mut self,
+        identity: i64,
+        h: &[u8; 32],
+        epoch: u64,
+    ) -> Result<bool, Error> {
+        self.atomically(|s| {
+            let asked = s.conn.execute(
+                "INSERT INTO mls_backfill_epoch (identity_id, nostr_group_id, epoch)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (identity_id, nostr_group_id) DO UPDATE SET epoch = ?3
+                 WHERE epoch != ?3",
+                params![identity, h.as_slice(), epoch as i64],
+            )? > 0;
+            if asked {
+                s.mls_backfill_set(identity, h, true)?;
+            }
+            Ok(asked)
+        })
     }
 
     pub fn mls_backfill(&self, identity: i64) -> Result<Vec<[u8; 32]>, Error> {
@@ -2500,9 +2531,16 @@ mod tests {
         }
         assert!(!s.group_ingest_failed(me, &new.id, 5).unwrap());
         assert!(s.group_seen(me, relay, &new.id).unwrap());
-        // A backfill forgets what the relay served for the group.
-        s.group_seen_forget_groups(me, relay, &[h]).unwrap();
+        // A backfill forgets what every relay served for the group.
+        s.group_seen_forget_groups(me, &[h]).unwrap();
         assert_eq!(items(&s, 0, 1000), 0);
+        // One backfill per epoch.
+        assert!(s.mls_backfill_request(me, &h, 4).unwrap());
+        s.mls_backfill_set(me, &h, false).unwrap();
+        assert!(!s.mls_backfill_request(me, &h, 4).unwrap(), "same epoch");
+        assert!(s.mls_backfill(me).unwrap().is_empty());
+        assert!(s.mls_backfill_request(me, &h, 5).unwrap());
+        assert_eq!(s.mls_backfill(me).unwrap(), [h]);
     }
 
     #[test]

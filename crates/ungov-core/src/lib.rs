@@ -1874,18 +1874,23 @@ impl Core {
                 store.group_ingest_failed(identity, id, now_ms() / 1000)?;
             }
             let missing = match outcome {
-                // An epoch is missing: fetch the history. A refused one must come again.
+                // An epoch is missing: fetch the history (once per epoch).
                 Some(IngestOutcome::TransportDeferred {
                     group_id,
                     lineage: DeferralLineage::Uncontested,
-                })
-                | Some(IngestOutcome::ResourceRefused { group_id, .. }) => Some(group_id),
+                }) => Some(group_id),
+                // A refused one must come again: fetched again like a failed one.
+                Some(IngestOutcome::ResourceRefused { group_id, .. }) => {
+                    store.group_ingest_failed(identity, id, now_ms() / 1000)?;
+                    Some(group_id)
+                }
                 _ => None,
             };
             if let Some(gid) = missing {
+                let epoch = engine.epoch(&gid).map(|e| e.0).unwrap_or(0);
                 let group = store.mls_groups(identity)?.into_iter();
                 if let Some(g) = group.into_iter().find(|g| g.group_id == gid.as_slice()) {
-                    store.mls_backfill_set(identity, &g.nostr_group_id, true)?;
+                    store.mls_backfill_request(identity, &g.nostr_group_id, epoch)?;
                 }
             }
             store.mls_inbox_remove(identity, id)?;

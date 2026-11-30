@@ -201,7 +201,17 @@ async fn a_second_identity_of_the_vault_cannot_join_the_same_group() {
 /// What the daemon does after store changes: settle staged commits, hand received events to
 /// MDK. Runs on every member until `cond` holds.
 async fn settle(cores: &mut [&mut Core], what: &str, cond: impl Fn(&[&mut Core]) -> bool) {
-    for _ in 0..1200 {
+    settle_for(cores, what, 1200, cond).await;
+}
+
+/// [`settle`] with `rounds` of about 50 ms.
+async fn settle_for(
+    cores: &mut [&mut Core],
+    what: &str,
+    rounds: usize,
+    cond: impl Fn(&[&mut Core]) -> bool,
+) {
+    for _ in 0..rounds {
         for c in cores.iter_mut() {
             c.group_publish_check().await.unwrap();
             let pass = c.group_process().await.unwrap();
@@ -1097,7 +1107,7 @@ async fn a_disbanded_group_follows_its_history_rule() {
 /// so a relay lists it first, must not hide the commit from an offline member's catch-up.
 #[tokio::test(flavor = "multi_thread")]
 async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
-    junk_around_a_commit(None, 0).await;
+    junk_around_a_commit(None, 0, None).await;
 }
 
 /// The same with a relay that reconciles at most 200 records at once and 300 older junk
@@ -1105,10 +1115,19 @@ async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
 /// time (fourth review of task 7, S1).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_reconciliation_is_split_not_paged_by_time() {
-    junk_around_a_commit(Some(200), 300).await;
+    junk_around_a_commit(Some(200), 300, None).await;
 }
 
-async fn junk_around_a_commit(max_neg: Option<usize>, older: u64) {
+/// The same on a relay taking 12 requests a minute per connection: the split reconciliations
+/// and fetches outrun it, and the catch-up must wait for the relay, not give up (fifth review
+/// of task 7, S-a).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "slow (about 8 minutes at 12 requests a minute); run with --ignored"]
+async fn a_busy_relay_is_waited_for_during_catch_up() {
+    junk_around_a_commit(Some(200), 300, Some(12)).await;
+}
+
+async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u32>) {
     let net = Net::with(1, move |cfg| {
         cfg.pow.kind.insert(1059, 8);
         if let Some(n) = max_neg {
@@ -1117,6 +1136,9 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64) {
         cfg.rate.events_burst = 10_000;
         cfg.rate.events_per_minute_per_connection = 100_000;
         cfg.rate.events_per_hour_per_key = 100_000;
+        if let Some(r) = reqs {
+            cfg.rate.reqs_per_minute_per_connection = r;
+        }
     })
     .await;
     let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
@@ -1162,10 +1184,12 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64) {
     for _ in 0..600 {
         a.group_publish_check().await.unwrap();
         a.group_process().await.unwrap();
-        commit = conn
-            .fetch(std::slice::from_ref(&all))
-            .await
-            .unwrap()
+        // The relay may be rate-limiting this connection too (the busy-relay case).
+        let Ok(raws) = conn.fetch(std::slice::from_ref(&all)).await else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        };
+        commit = raws
             .into_iter()
             .find(|raw| !before.contains(raw))
             .map(|raw| nostr::event::Event::from_json(raw).unwrap());
@@ -1212,7 +1236,9 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64) {
         .unwrap();
 
     b.start_sync(net.transport.clone(), cfg()).unwrap();
-    settle(&mut [&mut a, &mut b], "bob catches up", |cs| {
+    // A relay taking few requests a minute makes the catch-up take minutes.
+    let rounds = if reqs.is_some() { 12_000 } else { 1200 };
+    settle_for(&mut [&mut a, &mut b], "bob catches up", rounds, |cs| {
         has(cs[1], &bob, &group, "after the commit")
     })
     .await;
