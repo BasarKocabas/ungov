@@ -559,12 +559,16 @@ async fn channels_propagate_and_filter_messages() {
     settle(
         &mut [&mut a, &mut b, &mut c],
         "the channel messages",
+        // Every member's every channel, as asserted below (the wait checked only some, so a
+        // member slower than the others could fail the assertions).
         |cs| {
-            in_channel(cs[2], &carol, &group, Some(&design)).len() == 2
-                && in_channel(cs[2], &carol, &group, Some(&ops)).len() == 1
-                && in_channel(cs[2], &carol, &group, None).len() == 1
-                && in_channel(cs[1], &bob, &group, Some(&ops)).len() == 1
-                && in_channel(cs[0], &alice, &group, Some(&design)).len() == 2
+            [(0, &alice), (1, &bob), (2, &carol)]
+                .iter()
+                .all(|&(i, id)| {
+                    in_channel(cs[i], id, &group, Some(&design)).len() == 2
+                        && in_channel(cs[i], id, &group, Some(&ops)).len() == 1
+                        && in_channel(cs[i], id, &group, None).len() == 1
+                })
         },
     )
     .await;
@@ -1122,7 +1126,7 @@ async fn a_refused_reconciliation_is_split_not_paged_by_time() {
 /// and fetches outrun it, and the catch-up must wait for the relay, not give up (fifth review
 /// of task 7, S-a).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "slow (about 8 minutes at 12 requests a minute); run with --ignored"]
+#[ignore = "slow (about 3 minutes at 12 requests a minute); run with --ignored"]
 async fn a_busy_relay_is_waited_for_during_catch_up() {
     junk_around_a_commit(Some(200), 300, Some(12)).await;
 }
@@ -1184,10 +1188,15 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u
     for _ in 0..600 {
         a.group_publish_check().await.unwrap();
         a.group_process().await.unwrap();
-        // The relay may be rate-limiting this connection too (the busy-relay case).
-        let Ok(raws) = conn.fetch(std::slice::from_ref(&all)).await else {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            continue;
+        // The relay may be rate-limiting this connection too (the busy-relay case only).
+        let raws = match conn.fetch(std::slice::from_ref(&all)).await {
+            Err(ungov_core::sync::conn::ConnError::Refused(why))
+                if reqs.is_some() && why.starts_with("rate-limited") =>
+            {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            other => other.unwrap(),
         };
         commit = raws
             .into_iter()

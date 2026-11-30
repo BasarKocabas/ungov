@@ -176,7 +176,9 @@ CREATE TABLE IF NOT EXISTS group_seen (
   h BLOB NOT NULL, id BLOB NOT NULL, created_at INTEGER NOT NULL,
   PRIMARY KEY (identity_id, relay_id, id)
 );
-CREATE INDEX IF NOT EXISTS group_seen_h ON group_seen (identity_id, relay_id, h, created_at);
+-- Replaces `group_seen_h` (without the date), which `IF NOT EXISTS` would have kept.
+DROP INDEX IF EXISTS group_seen_h;
+CREATE INDEX IF NOT EXISTS group_seen_window ON group_seen (identity_id, relay_id, h, created_at);
 CREATE INDEX IF NOT EXISTS group_seen_at ON group_seen (identity_id, created_at);
 -- Kind 445s MDK failed to ingest: forgotten as received so reconciliation fetches them again,
 -- at most `GROUP_RETRIES` times.
