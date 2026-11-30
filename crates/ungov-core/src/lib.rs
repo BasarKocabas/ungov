@@ -1860,11 +1860,19 @@ impl Core {
                     transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&e).ok()
                 })
                 .and_then(|e| e.to_transport_message().ok());
-            let outcome = match msg {
-                Some(m) => engine.ingest(m).await.ok(),
-                None => None,
+            let (outcome, failed_ingest) = match msg {
+                Some(m) => match engine.ingest(m).await {
+                    Ok(o) => (Some(o), false),
+                    Err(_) => (None, true),
+                },
+                None => (None, false),
             };
             let mut store = sync::engine::lock(&session.store);
+            // A well-formed event MDK failed on (a passing storage error, say): forgotten as
+            // received, so reconciliation fetches it again, a bounded number of times.
+            if failed_ingest {
+                store.group_ingest_failed(identity, id, now_ms() / 1000)?;
+            }
             let missing = match outcome {
                 // An epoch is missing: fetch the history. A refused one must come again.
                 Some(IngestOutcome::TransportDeferred {

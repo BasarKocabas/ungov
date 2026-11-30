@@ -56,6 +56,19 @@ pub enum ConnError {
 /// `(created_at, id)` items on the client side of a reconciliation.
 pub type Items = Vec<(u64, [u8; 32])>;
 
+/// Most IDs one reconciliation may yield (our relays cap a session at 100,000 records).
+pub const MAX_NEG_IDS: usize = 200_000;
+
+/// The outcome of [`RelayConn::negentropy`].
+pub enum Neg {
+    /// `(have, need)`: IDs only we hold, IDs only the relay holds.
+    Done(Vec<EventId>, Vec<EventId>),
+    /// The relay does not speak NIP-77 (it answered `NEG-OPEN` with a `NOTICE`).
+    Unsupported,
+    /// The relay refused this request (`NEG-ERR`), with its reason.
+    Refused(String),
+}
+
 pub struct RelayConn {
     ws: WebSocketStream<Box<dyn AnonStream>>,
     next_sub: u64,
@@ -288,6 +301,16 @@ impl RelayConn {
         filter: &Filter,
         items: Items,
     ) -> Result<Option<(Vec<EventId>, Vec<EventId>)>, ConnError> {
+        Ok(match self.negentropy(filter, items).await? {
+            Neg::Done(have, need) => Some((have, need)),
+            Neg::Unsupported | Neg::Refused(_) => None,
+        })
+    }
+
+    /// [`Self::reconcile`], telling a relay without NIP-77 from one refusing this request
+    /// (`NEG-ERR`: too many records, busy): a caller that must not fall back to time cursors
+    /// (Groups) handles them apart. At most [`MAX_NEG_IDS`] IDs come back.
+    pub async fn negentropy(&mut self, filter: &Filter, items: Items) -> Result<Neg, ConnError> {
         let mut storage = NegentropyStorageVector::with_capacity(items.len());
         for (at, id) in items {
             storage
@@ -312,10 +335,10 @@ impl RelayConn {
             let m = self.recv_by(deadline).await?;
             match m.kind.as_str() {
                 // A relay without NIP-77 answers the unknown NEG-OPEN with a NOTICE.
-                "NOTICE" if rounds == 0 => return Ok(None),
+                "NOTICE" if rounds == 0 => return Ok(Neg::Unsupported),
                 "NOTICE" => return Err(ConnError::Protocol(m.str(0).unwrap_or_default())),
                 _ if m.str(0).as_deref() != Some(sub.as_str()) => continue,
-                "NEG-ERR" => return Ok(None),
+                "NEG-ERR" => return Ok(Neg::Refused(m.str(1).unwrap_or_default())),
                 "NEG-MSG" => {
                     rounds += 1;
                     let msg = m
@@ -325,6 +348,10 @@ impl RelayConn {
                     let next = neg
                         .reconcile_with_ids(&msg, &mut have, &mut need)
                         .map_err(|e| ConnError::Protocol(e.to_string()))?;
+                    // A hostile relay must not make us hold millions of IDs.
+                    if have.len() + need.len() > MAX_NEG_IDS {
+                        return Err(ConnError::Protocol("too many IDs in reconciliation".into()));
+                    }
                     match next {
                         Some(next) => self.send(json!(["NEG-MSG", sub, hex(&next)])).await?,
                         None => break,
@@ -339,7 +366,7 @@ impl RelayConn {
                 .map(|i| EventId::from_byte_array(i.to_bytes()))
                 .collect()
         };
-        Ok(Some((ids(have), ids(need))))
+        Ok(Neg::Done(ids(have), ids(need)))
     }
 
     /// Open a live subscription; events arrive through [`Self::next_event`].

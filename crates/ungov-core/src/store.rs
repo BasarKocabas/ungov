@@ -177,6 +177,14 @@ CREATE TABLE IF NOT EXISTS group_seen (
   PRIMARY KEY (identity_id, relay_id, id)
 );
 CREATE INDEX IF NOT EXISTS group_seen_h ON group_seen (identity_id, relay_id, h);
+CREATE INDEX IF NOT EXISTS group_seen_at ON group_seen (identity_id, created_at);
+-- Kind 445s MDK failed to ingest: forgotten as received so reconciliation fetches them again,
+-- at most `GROUP_RETRIES` times.
+CREATE TABLE IF NOT EXISTS group_retry (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  id BLOB NOT NULL, tries INTEGER NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, id)
+);
 -- Groups whose whole relay history is wanted: MDK could not read an event because an epoch is
 -- missing (`TransportDeferred`, uncontested). The Groups sessions fetch it, then clear the row.
 CREATE TABLE IF NOT EXISTS mls_backfill (
@@ -536,6 +544,8 @@ pub enum Follow {
 
 /// Most bytes of kind 445 waiting for MDK per identity (events are up to 2 MiB each).
 pub const MAX_MLS_INBOX_BYTES: i64 = 64 << 20;
+/// Times a kind 445 MDK failed to ingest is fetched again ([`Store::group_ingest_failed`]).
+pub const GROUP_RETRIES: i64 = 3;
 
 /// How a relay is doing for one identity, from local records only (no probes).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1370,22 +1380,26 @@ impl Store {
             })?)
     }
 
-    /// `(created_at, id)` of the kind 445s of groups `hs` received from `relay` (NIP-77 items).
+    /// `(created_at, id)` of the kind 445s of groups `hs` received from `relay` and dated
+    /// `since..=until` (the NIP-77 items of that window).
     pub fn group_seen_items(
         &self,
         identity: i64,
         relay: i64,
         hs: &[[u8; 32]],
+        since: u64,
+        until: u64,
     ) -> Result<Vec<(u64, [u8; 32])>, Error> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT created_at, id FROM group_seen
-             WHERE identity_id = ? AND relay_id = ? AND h = ?",
+             WHERE identity_id = ? AND relay_id = ? AND h = ? AND created_at BETWEEN ? AND ?",
         )?;
         let mut out = Vec::new();
         for h in hs {
-            let rows = stmt.query_map(params![identity, relay, h.as_slice()], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
-            })?;
+            let rows = stmt.query_map(
+                params![identity, relay, h.as_slice(), since as i64, until as i64],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
+            )?;
             for row in rows {
                 let (at, id) = row?;
                 out.push((at, id.try_into().map_err(|_| Error::BadDatabase)?));
@@ -1394,12 +1408,69 @@ impl Store {
         Ok(out)
     }
 
+    /// Forget what `relay` served for groups `hs`: a backfill (MDK missing an epoch) then gets
+    /// everything again through the normal reconciliation, over as many passes as it takes.
+    pub fn group_seen_forget_groups(
+        &mut self,
+        identity: i64,
+        relay: i64,
+        hs: &[[u8; 32]],
+    ) -> Result<(), Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM group_seen WHERE identity_id = ? AND relay_id = ? AND h = ?",
+        )?;
+        for h in hs {
+            stmt.execute(params![identity, relay, h.as_slice()])?;
+        }
+        Ok(())
+    }
+
+    /// MDK failed to ingest this kind 445 (not a malformed one): forget it as received from
+    /// every relay, so reconciliation fetches it again, unless it failed [`GROUP_RETRIES`]
+    /// times already. `true` if it will be fetched again.
+    pub fn group_ingest_failed(
+        &mut self,
+        identity: i64,
+        id: &EventId,
+        now: u64,
+    ) -> Result<bool, Error> {
+        let tries: i64 = self.conn.query_row(
+            "INSERT INTO group_retry (identity_id, id, tries, at) VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT (identity_id, id) DO UPDATE SET tries = tries + 1, at = ?3
+             RETURNING tries",
+            params![identity, id.as_bytes().as_slice(), now as i64],
+            |r| r.get(0),
+        )?;
+        if tries > GROUP_RETRIES {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "DELETE FROM group_seen WHERE identity_id = ? AND id = ?",
+            params![identity, id.as_bytes().as_slice()],
+        )?;
+        Ok(true)
+    }
+
+    /// Whether this kind 445 is waiting in MDK's queue.
+    pub fn mls_inbox_has(&self, identity: i64, id: &EventId) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM mls_inbox WHERE identity_id = ? AND event_id = ?)",
+            )?
+            .query_row(params![identity, id.as_bytes().as_slice()], |r| r.get(0))?)
+    }
+
     /// Forget received-445 records of groups the identity no longer follows and older than
     /// `before` (relays keep kind 445 for 90 days).
     pub fn group_seen_prune(&mut self, identity: i64, before: u64) -> Result<(), Error> {
         self.conn.execute(
             "DELETE FROM group_seen WHERE identity_id = ?1 AND (created_at < ?2 OR h NOT IN
                (SELECT nostr_group_id FROM mls_group WHERE identity_id = ?1))",
+            params![identity, before as i64],
+        )?;
+        self.conn.execute(
+            "DELETE FROM group_retry WHERE identity_id = ? AND at < ?",
             params![identity, before as i64],
         )?;
         Ok(())
@@ -2393,6 +2464,45 @@ mod tests {
 
     fn key(b: u8) -> SecretBox<[u8; 32]> {
         SecretBox::new(Box::new([b; 32]))
+    }
+
+    #[test]
+    fn received_group_events_are_windowed_retried_and_forgotten() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let me = s.identity_create(None, 1).unwrap().id;
+        let url: OnionUrl = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([5; 32])
+        )
+        .parse()
+        .unwrap();
+        let relay = s.relay_row(&url).unwrap().id;
+        let h = [7u8; 32];
+        let ev = |at: u64| {
+            EventBuilder::new(Kind::Custom(445), at.to_string())
+                .custom_created_at(nostr::types::Timestamp::from_secs(at))
+                .finalize(&nostr::key::Keys::generate())
+                .unwrap()
+        };
+        let (old, new) = (ev(100), ev(200));
+        assert!(s.group_seen_add(me, relay, &h, &old).unwrap());
+        assert!(!s.group_seen_add(me, relay, &h, &old).unwrap(), "once");
+        s.group_seen_add(me, relay, &h, &new).unwrap();
+        let items = |s: &Store, lo, hi| s.group_seen_items(me, relay, &[h], lo, hi).unwrap().len();
+        assert_eq!((items(&s, 0, 1000), items(&s, 150, 1000)), (2, 1));
+        // A failed ingest is fetched again GROUP_RETRIES times, then left.
+        for _ in 0..GROUP_RETRIES {
+            assert!(s.group_ingest_failed(me, &new.id, 5).unwrap());
+            assert!(!s.group_seen(me, relay, &new.id).unwrap());
+            s.group_seen_add(me, relay, &h, &new).unwrap();
+        }
+        assert!(!s.group_ingest_failed(me, &new.id, 5).unwrap());
+        assert!(s.group_seen(me, relay, &new.id).unwrap());
+        // A backfill forgets what the relay served for the group.
+        s.group_seen_forget_groups(me, relay, &[h]).unwrap();
+        assert_eq!(items(&s, 0, 1000), 0);
     }
 
     #[test]

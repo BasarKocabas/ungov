@@ -1097,8 +1097,26 @@ async fn a_disbanded_group_follows_its_history_rule() {
 /// so a relay lists it first, must not hide the commit from an offline member's catch-up.
 #[tokio::test(flavor = "multi_thread")]
 async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
-    let net = Net::with(1, |cfg| {
+    junk_around_a_commit(None, 0).await;
+}
+
+/// The same with a relay that reconciles at most 200 records at once and 300 older junk
+/// events: the whole range is refused, and must be split into windows rather than paged by
+/// time (fourth review of task 7, S1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reconciliation_is_split_not_paged_by_time() {
+    junk_around_a_commit(Some(200), 300).await;
+}
+
+async fn junk_around_a_commit(max_neg: Option<usize>, older: u64) {
+    let net = Net::with(1, move |cfg| {
         cfg.pow.kind.insert(1059, 8);
+        if let Some(n) = max_neg {
+            cfg.limits.max_negentropy_records = n;
+        }
+        cfg.rate.events_burst = 10_000;
+        cfg.rate.events_per_minute_per_connection = 100_000;
+        cfg.rate.events_per_hour_per_key = 100_000;
     })
     .await;
     let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
@@ -1158,6 +1176,19 @@ async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
     }
     let commit = commit.expect("the commit reached the relay");
     // 150 junk events in the commit's second, each with an ID below the commit's.
+    for k in 0..older {
+        let junk = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(445), k.to_string())
+            .tag(nostr::event::Tag::parse(["h", &h]).unwrap())
+            .custom_created_at(nostr::types::Timestamp::from_secs(
+                commit.created_at.as_secs() - 1_000 - k,
+            ))
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        assert_eq!(
+            conn.publish(&junk.as_json(), &junk.id).await.unwrap(),
+            Ok(())
+        );
+    }
     let mut posted = 0;
     let mut i = 0u64;
     while posted < 150 {

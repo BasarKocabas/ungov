@@ -452,25 +452,29 @@ async fn groups_session(
         .kind(KIND_GROUP_EVENT)
         .custom_tags(h, hs.iter().map(|x| crate::vault::hex(x)));
     let hash = filter_hash(&filter);
-    // Queue a group event for MDK and record it as received from this relay (the NIP-77 set).
-    // `again`: a backfill hands MDK what it may have seen before; otherwise those are skipped.
-    let queue = |raw: &str, again: bool| {
+    // Queue a group event for MDK and record it as received from this relay (the NIP-77 set);
+    // one received already is skipped. `full`: MDK's queue refused it for room, so it is not
+    // recorded (the next reconciliation asks again) and fetching stops for this pass.
+    let full = std::sync::atomic::AtomicBool::new(false);
+    let take = |raw: &str| {
         let Some(event) = group_event(raw, pubkey, hs) else {
             return;
         };
         let mut s = lock(&ctx.store);
-        if !again && s.group_seen(identity, relay.id, &event.id).unwrap_or(false) {
+        if s.group_seen(identity, relay.id, &event.id).unwrap_or(false) {
             return;
         }
-        // Not recorded when the queue is full, so the next reconciliation asks for it again.
-        if s.mls_inbox_add(identity, &event).unwrap_or(false)
-            && let Some(h) = h_of(&event, hs)
-        {
+        let queued = s.mls_inbox_add(identity, &event).unwrap_or(false)
+            || s.mls_inbox_has(identity, &event.id).unwrap_or(false);
+        if !queued {
+            full.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if let Some(h) = h_of(&event, hs) {
             let _ = s.group_seen_add(identity, relay.id, &h, &event);
         }
     };
-    let take = |raw: &str| queue(raw, false);
-    let take_again = |raw: &str| queue(raw, true);
+    let mut pruned_at = 0u64;
     loop {
         // Publish only while no subscription is open: `RelayConn::publish` skips anything
         // but its `OK`, and the catch-up below fetches what arrived meanwhile.
@@ -478,18 +482,19 @@ async fn groups_session(
             publish_row(ctx, conn, Class::Groups, identity, pubkey, relay, row).await?;
         }
         let started = now_ms() / 1000;
+        // Reconciled and kept for the same window, so nothing pruned comes back every time.
+        let since = started.saturating_sub(GROUP_SEEN_KEEP);
+        if started >= pruned_at + 86_400 {
+            let _ = lock(&ctx.store).group_seen_prune(identity, since);
+            pruned_at = started;
+        }
+        // MDK misses an epoch: forget what this relay served for those groups, so the
+        // reconciliation below fetches all of it again (over several passes if need be).
         let wanted = lock(&ctx.store).mls_backfill(identity).unwrap_or_default();
         let backfill: Vec<_> = wanted.into_iter().filter(|w| hs.contains(w)).collect();
         if !backfill.is_empty() {
-            let all = Filter::new()
-                .kind(KIND_GROUP_EVENT)
-                .custom_tags(h, backfill.iter().map(|x| crate::vault::hex(x)));
-            // Everything the relay holds for these groups: reconciled as if we held nothing.
-            match conn.reconcile(&all, Vec::new()).await? {
-                Some((_, need)) => fetch_ids(conn, &need, &take_again).await?,
-                None => fetch_pages(conn, &all, &take_again).await?,
-            }
             let mut s = lock(&ctx.store);
+            let _ = s.group_seen_forget_groups(identity, relay.id, &backfill);
             for w in &backfill {
                 let _ = s.mls_backfill_set(identity, w, false);
             }
@@ -498,17 +503,20 @@ async fn groups_session(
             .sync_state(identity, relay.id, Class::Groups.as_str(), &hash)
             .ok()
             .flatten();
+        full.store(false, std::sync::atomic::Ordering::Relaxed);
         // NIP-77: what this relay holds for our groups and we have not received from it, by ID.
         // A time cursor could be steered: junk dated in a commit's second with lower IDs fills
         // every page for that second (second review of task 7).
-        let items = {
-            let mut st = lock(&ctx.store);
-            let _ = st.group_seen_prune(identity, started.saturating_sub(GROUP_SEEN_KEEP));
-            st.group_seen_items(identity, relay.id, hs)
-                .map_err(|e| ConnError::Protocol(e.to_string()))?
-        };
-        match conn.reconcile(&filter, items).await? {
-            Some((_, need)) => fetch_ids(conn, &need, &take).await?,
+        let until = started + GROUP_FUTURE;
+        match reconcile_groups(ctx, conn, identity, relay.id, &filter, hs, since, until).await? {
+            Some((need, crowded)) => {
+                fetch_ids(conn, &need, &take, &full).await?;
+                // Seconds holding more events than the relay reconciles at once: by time.
+                for t in crowded {
+                    let at = nostr::types::Timestamp::from_secs(t);
+                    fetch_pages(conn, &filter.clone().since(at).until(at), &take).await?;
+                }
+            }
             None => {
                 // No NIP-77 here: by time. A group new on this relay: its whole history
                 // (commits before we joined included); then from an hour before the last.
@@ -575,13 +583,18 @@ fn h_of(event: &Event, hs: &[[u8; 32]]) -> Option<[u8; 32]> {
     hs.iter().copied().find(|x| crate::vault::hex(x) == one)
 }
 
-/// Fetch group events by ID (what NIP-77 found missing), a few at a time.
+/// Fetch group events by ID (what NIP-77 found missing), a few at a time, until MDK's queue is
+/// `full`.
 async fn fetch_ids(
     conn: &mut RelayConn,
     need: &[EventId],
     take: &impl Fn(&str),
+    full: &std::sync::atomic::AtomicBool,
 ) -> Result<(), ConnError> {
     for batch in need[..need.len().min(MAX_GROUP_NEED)].chunks(GROUP_FETCH_BATCH) {
+        if full.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let ids = Filter::new()
             .kind(KIND_GROUP_EVENT)
             .ids(batch.iter().copied())
@@ -589,6 +602,62 @@ async fn fetch_ids(
         conn.fetch_each(&[ids], batch.len(), take).await?;
     }
     Ok(())
+}
+
+/// How far ahead of now a group event may be dated (the relays' own limit).
+const GROUP_FUTURE: u64 = 900;
+/// Most reconciliations one catch-up runs while splitting windows a relay refused as too big.
+const MAX_GROUP_WINDOWS: usize = 256;
+
+/// NIP-77 over `filter` dated `since..=until`: the IDs this relay holds and we did not receive
+/// from it, and the seconds it would not reconcile even alone (`blocked:`, more records than
+/// it takes; fetched by time). A window refused as too big is split in halves; a relay that is
+/// busy (`rate-limited:`) makes the session retry later; never time pages for the whole
+/// range, which could be steered. `None`: the relay does not speak NIP-77.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_groups(
+    ctx: &Ctx,
+    conn: &mut RelayConn,
+    identity: i64,
+    relay: i64,
+    filter: &Filter,
+    hs: &[[u8; 32]],
+    since: u64,
+    until: u64,
+) -> Result<Option<(Vec<EventId>, Vec<u64>)>, ConnError> {
+    use crate::sync::conn::Neg;
+    let (mut need, mut crowded) = (Vec::new(), Vec::new());
+    let mut windows = vec![(since, until)];
+    let mut runs = 0;
+    while let Some((lo, hi)) = windows.pop() {
+        runs += 1;
+        if runs > MAX_GROUP_WINDOWS || need.len() >= MAX_GROUP_NEED {
+            break;
+        }
+        let items = lock(&ctx.store)
+            .group_seen_items(identity, relay, hs, lo, hi)
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        let window = filter
+            .clone()
+            .since(nostr::types::Timestamp::from_secs(lo))
+            .until(nostr::types::Timestamp::from_secs(hi));
+        match conn.negentropy(&window, items).await? {
+            Neg::Done(_, n) => need.extend(n),
+            Neg::Unsupported => return Ok(None),
+            Neg::Refused(why) if why.starts_with("blocked") => {
+                if lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    // Older half first.
+                    windows.push((mid + 1, hi));
+                    windows.push((lo, mid));
+                } else {
+                    crowded.push(lo);
+                }
+            }
+            Neg::Refused(why) => return Err(ConnError::Refused(why)),
+        }
+    }
+    Ok(Some((need, crowded)))
 }
 
 /// Every stored event matching `filter`, newest first in pages of [`GROUP_PAGE`], each new
