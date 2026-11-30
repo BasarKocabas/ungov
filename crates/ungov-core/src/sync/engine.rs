@@ -452,11 +452,25 @@ async fn groups_session(
         .kind(KIND_GROUP_EVENT)
         .custom_tags(h, hs.iter().map(|x| crate::vault::hex(x)));
     let hash = filter_hash(&filter);
-    let take = |raw: &str| {
-        if let Some(event) = group_event(raw, pubkey, hs) {
-            let _ = lock(&ctx.store).mls_inbox_add(identity, &event);
+    // Queue a group event for MDK and record it as received from this relay (the NIP-77 set).
+    // `again`: a backfill hands MDK what it may have seen before; otherwise those are skipped.
+    let queue = |raw: &str, again: bool| {
+        let Some(event) = group_event(raw, pubkey, hs) else {
+            return;
+        };
+        let mut s = lock(&ctx.store);
+        if !again && s.group_seen(identity, relay.id, &event.id).unwrap_or(false) {
+            return;
+        }
+        // Not recorded when the queue is full, so the next reconciliation asks for it again.
+        if s.mls_inbox_add(identity, &event).unwrap_or(false)
+            && let Some(h) = h_of(&event, hs)
+        {
+            let _ = s.group_seen_add(identity, relay.id, &h, &event);
         }
     };
+    let take = |raw: &str| queue(raw, false);
+    let take_again = |raw: &str| queue(raw, true);
     loop {
         // Publish only while no subscription is open: `RelayConn::publish` skips anything
         // but its `OK`, and the catch-up below fetches what arrived meanwhile.
@@ -470,7 +484,11 @@ async fn groups_session(
             let all = Filter::new()
                 .kind(KIND_GROUP_EVENT)
                 .custom_tags(h, backfill.iter().map(|x| crate::vault::hex(x)));
-            fetch_pages(conn, &all, &take).await?;
+            // Everything the relay holds for these groups: reconciled as if we held nothing.
+            match conn.reconcile(&all, Vec::new()).await? {
+                Some((_, need)) => fetch_ids(conn, &need, &take_again).await?,
+                None => fetch_pages(conn, &all, &take_again).await?,
+            }
             let mut s = lock(&ctx.store);
             for w in &backfill {
                 let _ = s.mls_backfill_set(identity, w, false);
@@ -480,13 +498,28 @@ async fn groups_session(
             .sync_state(identity, relay.id, Class::Groups.as_str(), &hash)
             .ok()
             .flatten();
-        // A group new on this relay: its whole history (commits before we joined included).
-        let since = last.map(|t| t.saturating_sub(GROUP_OVERLAP));
-        let page = match since {
-            Some(t) => filter.clone().since(nostr::types::Timestamp::from_secs(t)),
-            None => filter.clone(),
+        // NIP-77: what this relay holds for our groups and we have not received from it, by ID.
+        // A time cursor could be steered: junk dated in a commit's second with lower IDs fills
+        // every page for that second (second review of task 7).
+        let items = {
+            let mut st = lock(&ctx.store);
+            let _ = st.group_seen_prune(identity, started.saturating_sub(GROUP_SEEN_KEEP));
+            st.group_seen_items(identity, relay.id, hs)
+                .map_err(|e| ConnError::Protocol(e.to_string()))?
         };
-        fetch_pages(conn, &page, &take).await?;
+        match conn.reconcile(&filter, items).await? {
+            Some((_, need)) => fetch_ids(conn, &need, &take).await?,
+            None => {
+                // No NIP-77 here: by time. A group new on this relay: its whole history
+                // (commits before we joined included); then from an hour before the last.
+                let since = last.map(|t| t.saturating_sub(GROUP_OVERLAP));
+                let page = match since {
+                    Some(t) => filter.clone().since(nostr::types::Timestamp::from_secs(t)),
+                    None => filter.clone(),
+                };
+                fetch_pages(conn, &page, &take).await?;
+            }
+        }
         let _ = lock(&ctx.store).set_sync_state(
             identity,
             relay.id,
@@ -524,6 +557,39 @@ const GROUP_PAGE: usize = 100;
 const MAX_GROUP_CATCHUP: usize = 100_000;
 /// Most pages one Groups catch-up asks for (each moves `until` back or brings something new).
 const MAX_GROUP_PAGES: usize = 10_000;
+
+/// Kind 445s fetched by ID per request: at 2 MiB each, what a relay answers at once (32 MiB).
+const GROUP_FETCH_BATCH: usize = 16;
+/// Most missing group events one reconciliation fetches; the rest come with the next resync
+/// (MDK's queue holds [`crate::store::MAX_MLS_INBOX`]).
+const MAX_GROUP_NEED: usize = 10_000;
+/// How long a received kind 445 stays in the reconciled set: past the relays' 90-day retention.
+const GROUP_SEEN_KEEP: u64 = 100 * 86_400;
+
+/// The group `h` of a kind 445 that [`group_event`] accepted.
+fn h_of(event: &Event, hs: &[[u8; 32]]) -> Option<[u8; 32]> {
+    let one = event.tags.iter().find_map(|t| match t.as_slice() {
+        [name, value, ..] if name == "h" => Some(value.as_str()),
+        _ => None,
+    })?;
+    hs.iter().copied().find(|x| crate::vault::hex(x) == one)
+}
+
+/// Fetch group events by ID (what NIP-77 found missing), a few at a time.
+async fn fetch_ids(
+    conn: &mut RelayConn,
+    need: &[EventId],
+    take: &impl Fn(&str),
+) -> Result<(), ConnError> {
+    for batch in need[..need.len().min(MAX_GROUP_NEED)].chunks(GROUP_FETCH_BATCH) {
+        let ids = Filter::new()
+            .kind(KIND_GROUP_EVENT)
+            .ids(batch.iter().copied())
+            .limit(batch.len());
+        conn.fetch_each(&[ids], batch.len(), take).await?;
+    }
+    Ok(())
+}
 
 /// Every stored event matching `filter`, newest first in pages of [`GROUP_PAGE`], each new
 /// one handed to `take`. Paging goes on while a page brings anything: a relay may end a page

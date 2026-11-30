@@ -1092,3 +1092,101 @@ async fn a_disbanded_group_follows_its_history_rule() {
         "the delete rule wiped bob's copy"
     );
 }
+
+/// Second review of task 7 (S-D): junk dated the same second as a real commit, with lower IDs
+/// so a relay lists it first, must not hide the commit from an offline member's catch-up.
+#[tokio::test(flavor = "multi_thread")]
+async fn junk_in_a_commits_second_does_not_hide_it_from_catch_up() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let (mut a, alice) = member(&net, dirs[0].path(), "alice").await;
+    let (mut b, bob) = member(&net, dirs[1].path(), "bob").await;
+    let invited = [b.share(bob.id).unwrap()];
+    let group = a
+        .group_create(alice.id, "g", HistoryRule::Keep, &invited)
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, group);
+    a.group_send(alice.id, &group, None, "ready").await.unwrap();
+    settle(&mut [&mut a, &mut b], "bob ready", |cs| {
+        has(cs[1], &bob, &group, "ready")
+            && cs
+                .iter()
+                .all(|c| c.store().unwrap().mls_pending_all().unwrap().is_empty())
+    })
+    .await;
+
+    b.stop_sync().await;
+    let h = a.store().unwrap().mls_groups(alice.id).unwrap()[0].nostr_group_id;
+    let h: String = h.iter().map(|x| format!("{x:02x}")).collect();
+    let key = ungov_transport::IsolationKey::from_bytes([44; 32]);
+    let mut conn =
+        ungov_core::sync::conn::RelayConn::open(net.transport.as_ref(), &net.relays[0].url, &key)
+            .await
+            .unwrap();
+    let all = nostr::filter::Filter::new()
+        .kind(nostr::event::Kind::Custom(445))
+        .custom_tag(
+            nostr::filter::SingleLetterTag::from_char('h').unwrap(),
+            h.clone(),
+        );
+    let before: std::collections::HashSet<String> = conn
+        .fetch(std::slice::from_ref(&all))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    a.group_rotate(alice.id, &group).await.unwrap();
+    let mut commit = None;
+    for _ in 0..600 {
+        a.group_publish_check().await.unwrap();
+        a.group_process().await.unwrap();
+        commit = conn
+            .fetch(std::slice::from_ref(&all))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|raw| !before.contains(raw))
+            .map(|raw| nostr::event::Event::from_json(raw).unwrap());
+        if commit.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let commit = commit.expect("the commit reached the relay");
+    // 150 junk events in the commit's second, each with an ID below the commit's.
+    let mut posted = 0;
+    let mut i = 0u64;
+    while posted < 150 {
+        i += 1;
+        let junk = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(445), i.to_string())
+            .tag(nostr::event::Tag::parse(["h", &h]).unwrap())
+            .custom_created_at(commit.created_at)
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        if junk.id.as_bytes() < commit.id.as_bytes() {
+            assert_eq!(
+                conn.publish(&junk.as_json(), &junk.id).await.unwrap(),
+                Ok(())
+            );
+            posted += 1;
+        }
+    }
+    conn.close().await;
+    a.group_send(alice.id, &group, None, "after the commit")
+        .await
+        .unwrap();
+
+    b.start_sync(net.transport.clone(), cfg()).unwrap();
+    settle(&mut [&mut a, &mut b], "bob catches up", |cs| {
+        has(cs[1], &bob, &group, "after the commit")
+    })
+    .await;
+    assert_eq!(
+        b.group_epoch(bob.id, &group).unwrap(),
+        a.group_epoch(alice.id, &group).unwrap()
+    );
+}

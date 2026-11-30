@@ -166,6 +166,17 @@ CREATE TABLE IF NOT EXISTS mls_inbox (
   event_id BLOB NOT NULL, raw TEXT NOT NULL, created_at INTEGER NOT NULL,
   PRIMARY KEY (identity_id, event_id)
 );
+-- Kind 445s a Groups session received from a relay, by group `h`: the set NIP-77 reconciles
+-- with that relay, so catch-up asks for what it lacks by ID, not by time (junk dated in a
+-- commit's second could hide it from a `since`/`until` page). Per relay, as `dm_wrap_relay`:
+-- a relay is only ever offered what it served. Pruned past the relays' 445 retention.
+CREATE TABLE IF NOT EXISTS group_seen (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  relay_id INTEGER NOT NULL REFERENCES relay(id) ON DELETE CASCADE,
+  h BLOB NOT NULL, id BLOB NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, relay_id, id)
+);
+CREATE INDEX IF NOT EXISTS group_seen_h ON group_seen (identity_id, relay_id, h);
 -- Groups whose whole relay history is wanted: MDK could not read an event because an epoch is
 -- missing (`TransportDeferred`, uncontested). The Groups sessions fetch it, then clear the row.
 CREATE TABLE IF NOT EXISTS mls_backfill (
@@ -1320,6 +1331,78 @@ impl Store {
                 MAX_MLS_INBOX_BYTES
             ],
         )? > 0)
+    }
+
+    /// Record a kind 445 of group `h` as received from `relay`. `false` if it was already.
+    pub fn group_seen_add(
+        &mut self,
+        identity: i64,
+        relay: i64,
+        h: &[u8; 32],
+        event: &Event,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO group_seen (identity_id, relay_id, h, id, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )?
+            .execute(params![
+                identity,
+                relay,
+                h.as_slice(),
+                event.id.as_bytes().as_slice(),
+                event.created_at.as_secs() as i64
+            ])?
+            > 0)
+    }
+
+    /// Whether this kind 445 was received from `relay` already.
+    pub fn group_seen(&self, identity: i64, relay: i64, id: &EventId) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM group_seen
+                 WHERE identity_id = ? AND relay_id = ? AND id = ?)",
+            )?
+            .query_row(params![identity, relay, id.as_bytes().as_slice()], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// `(created_at, id)` of the kind 445s of groups `hs` received from `relay` (NIP-77 items).
+    pub fn group_seen_items(
+        &self,
+        identity: i64,
+        relay: i64,
+        hs: &[[u8; 32]],
+    ) -> Result<Vec<(u64, [u8; 32])>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT created_at, id FROM group_seen
+             WHERE identity_id = ? AND relay_id = ? AND h = ?",
+        )?;
+        let mut out = Vec::new();
+        for h in hs {
+            let rows = stmt.query_map(params![identity, relay, h.as_slice()], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (at, id) = row?;
+                out.push((at, id.try_into().map_err(|_| Error::BadDatabase)?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forget received-445 records of groups the identity no longer follows and older than
+    /// `before` (relays keep kind 445 for 90 days).
+    pub fn group_seen_prune(&mut self, identity: i64, before: u64) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM group_seen WHERE identity_id = ?1 AND (created_at < ?2 OR h NOT IN
+               (SELECT nostr_group_id FROM mls_group WHERE identity_id = ?1))",
+            params![identity, before as i64],
+        )?;
+        Ok(())
     }
 
     /// Identities with kind 445s waiting for MDK.
