@@ -58,6 +58,9 @@ pub struct Limits {
     pub created_at_future_secs: u64,
     pub max_connections: usize,
     pub idle_timeout_secs: u64,
+    /// How long a send waits for a client that does not read before closing it (and how long
+    /// a closing connection may take to flush).
+    pub send_wait_secs: u64,
     /// NIP-77: most events one negentropy session may cover.
     pub max_negentropy_records: usize,
     /// NIP-77: open sessions per connection (separate from `max_subscriptions`).
@@ -165,6 +168,7 @@ impl Default for Limits {
             created_at_future_secs: 900,
             max_connections: 2000,
             idle_timeout_secs: 600,
+            send_wait_secs: 60,
             max_negentropy_records: 100_000,
             max_negentropy_sessions: 2,
             max_negentropy_items_total: 2_000_000,

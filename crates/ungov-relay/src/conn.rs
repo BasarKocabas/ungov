@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,7 +24,7 @@ use ungov_proto::OnionUrl;
 
 use crate::config::Config;
 use crate::message::{self, ClientMessage, ParseError};
-use crate::relay::{ConnLimits, Relay};
+use crate::relay::{ConnLimits, READ_BATCH_BYTES, Relay};
 
 const MAX_HEAD: usize = 8192;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,8 +34,6 @@ const OUT_QUEUE: usize = 256;
 /// queued messages could hold 512 MiB for one slow reader. At least two of the largest
 /// messages, so any accepted event can be delivered.
 const OUT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-/// How long a send waits for the reader to make room before the connection closes.
-const DRAIN_WAIT: Duration = Duration::from_secs(60);
 /// How far an `AUTH` event's `created_at` may be from the relay clock (NIP-42: ~10 minutes).
 const AUTH_WINDOW_SECS: u64 = 600;
 /// Keys one connection may authenticate as; our client uses one.
@@ -242,8 +240,12 @@ struct Session {
     queued: Arc<AtomicUsize>,
     /// Most bytes live delivery may leave in `out`; stored events wait for room.
     queue_budget: usize,
-    /// Woken by the writer after each message it sends.
+    /// Woken by the writer after each message it sends, and when it stops.
     drained: Arc<Notify>,
+    /// Set when the writer has stopped (the client went away or stopped reading for good).
+    closed: Arc<AtomicBool>,
+    /// `limits.send_wait_secs`.
+    send_wait: Duration,
     subs: HashMap<String, Vec<Filter>>,
     /// Open NIP-77 sessions (at most `max_negentropy_sessions`).
     negs: HashMap<String, NegSession>,
@@ -266,16 +268,25 @@ where
     let written = queued.clone();
     let drained = Arc::new(Notify::new());
     let wake = drained.clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let gone = closed.clone();
     let writer = tokio::spawn(async move {
+        let mut ok = true;
         while let Some(m) = out_rx.recv().await {
             let n = m.len();
             if sink.send(m).await.is_err() {
-                return;
+                ok = false;
+                break;
             }
             written.fetch_sub(n, Ordering::Relaxed);
             wake.notify_one();
         }
-        let _ = sink.close().await;
+        // A send waiting for room learns at once that none will come.
+        gone.store(true, Ordering::Relaxed);
+        wake.notify_one();
+        if ok {
+            let _ = sink.close().await;
+        }
     });
 
     let cfg = relay.config();
@@ -288,6 +299,8 @@ where
         queued,
         queue_budget: OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes),
         drained,
+        closed,
+        send_wait: Duration::from_secs(cfg.limits.send_wait_secs),
         subs: HashMap::new(),
         negs: HashMap::new(),
         limits: ConnLimits::new(&cfg),
@@ -295,9 +308,10 @@ where
         challenge: challenge(),
         authed: HashSet::new(),
     };
+    let grace = s.send_wait;
     if !s.send(text(json!(["AUTH", s.challenge]))).await {
         drop(s);
-        let _ = writer.await;
+        finish(writer, grace).await;
         return;
     }
 
@@ -329,7 +343,15 @@ where
         }
     }
     drop(s);
-    let _ = writer.await;
+    finish(writer, grace).await;
+}
+
+/// Let the writer flush what is queued, but not forever: a client that stopped reading would
+/// otherwise keep its connection slot and buffers for good.
+async fn finish(mut writer: tokio::task::JoinHandle<()>, grace: Duration) {
+    if timeout(grace, &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 
 impl Session {
@@ -520,17 +542,45 @@ impl Session {
         };
         // Register first so nothing accepted during the query is missed (it may arrive twice).
         self.subs.insert(sub.clone(), filters.clone());
-        let events = match self.relay.query(filters).await {
-            Ok(e) => e,
+        let refs = match self.relay.query_refs(filters).await {
+            Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "query failed");
                 self.subs.remove(&sub);
                 return self.send(closed(&sub, "error: query failed")).await;
             }
         };
-        for e in &events {
-            if !self.send(event_msg(&sub, e)).await {
-                return false;
+        // Read and send in batches of about READ_BATCH_BYTES: what this connection holds is
+        // one batch and its queue, however slowly it reads.
+        let mut rest = refs.as_slice();
+        while !rest.is_empty() {
+            let mut size = 0;
+            let n = rest
+                .iter()
+                .take_while(|(_, len)| {
+                    let first = size == 0;
+                    size += len;
+                    first || size <= READ_BATCH_BYTES
+                })
+                .count();
+            let (batch, more) = rest.split_at(n);
+            rest = more;
+            let events = match self
+                .relay
+                .events(batch.iter().map(|(id, _)| *id).collect())
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!(error = %e, "query failed");
+                    self.subs.remove(&sub);
+                    return self.send(closed(&sub, "error: query failed")).await;
+                }
+            };
+            for e in &events {
+                if !self.send(event_msg(&sub, e)).await {
+                    return false;
+                }
             }
         }
         self.send(text(json!(["EOSE", sub]))).await
@@ -639,23 +689,29 @@ impl Session {
         true
     }
 
-    /// Queue a message, first waiting (up to [`DRAIN_WAIT`]) while the bytes queued are over
-    /// the budget, so stored events from a `REQ` to a reader that does not read stay bounded
-    /// too. False if the connection should close.
+    /// Queue a message, first waiting while the bytes queued are over the budget, so stored
+    /// events from a `REQ` to a reader that does not read stay bounded too. The wait ends
+    /// after `send_wait` without the reader taking a message (each message it takes restarts
+    /// it), or when the writer stops. False if the connection should close.
     async fn send(&self, msg: Message) -> bool {
         let n = msg.len();
-        let deadline = Instant::now() + DRAIN_WAIT;
+        let mut deadline = Instant::now() + self.send_wait;
         loop {
+            if self.closed.load(Ordering::Relaxed) {
+                return false;
+            }
             let q = self.queued.load(Ordering::Relaxed);
             if q == 0 || q + n <= self.queue_budget {
                 break;
             }
-            if timeout_at(deadline, self.drained.notified()).await.is_err() {
-                return false;
+            match timeout_at(deadline, self.drained.notified()).await {
+                Ok(()) => deadline = Instant::now() + self.send_wait,
+                Err(_) => return false,
             }
         }
         self.queued.fetch_add(n, Ordering::Relaxed);
-        let ok = self.out.send(msg).await.is_ok();
+        // The channel may also be full by count (256 small replies): bounded by the same wait.
+        let ok = matches!(timeout_at(deadline, self.out.send(msg)).await, Ok(Ok(())));
         if !ok {
             self.queued.fetch_sub(n, Ordering::Relaxed);
         }

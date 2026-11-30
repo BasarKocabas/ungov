@@ -246,15 +246,31 @@ pub fn query(conn: &Connection, filters: &[Filter], now: Timestamp) -> Result<Ve
     query_bounded(conn, filters, now, usize::MAX)
 }
 
-/// [`query`], stopping before the events' raw text passes `max_bytes` (at least one event is
-/// always returned): matches are picked by `(created_at, id, size)` alone, and only the ones
-/// kept are read, so a request for thousands of 2 MiB events never loads them all.
+/// [`query`], stopping before the events' raw text passes `max_bytes`: [`query_refs`], then
+/// [`events_by_id`].
 pub fn query_bounded(
     conn: &Connection,
     filters: &[Filter],
     now: Timestamp,
     max_bytes: usize,
 ) -> Result<Vec<Event>, DbError> {
+    let ids: Vec<[u8; 32]> = query_refs(conn, filters, now, max_bytes)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    events_by_id(conn, &ids)
+}
+
+/// `(id, size of its raw text)` of the events [`query`] would return, newest first, stopping
+/// before the sizes pass `max_bytes` (at least one is always returned). Matches are picked by
+/// `(created_at, id, octet_length(raw))` alone, so no event text is read: a request for
+/// thousands of 2 MiB events costs a list of IDs.
+pub fn query_refs(
+    conn: &Connection,
+    filters: &[Filter],
+    now: Timestamp,
+    max_bytes: usize,
+) -> Result<Vec<([u8; 32], usize)>, DbError> {
     let mut out: Vec<(i64, [u8; 32], usize)> = Vec::new();
     let mut seen = BTreeSet::new();
     for filter in filters {
@@ -279,15 +295,22 @@ pub fn query_bounded(
     }
     out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut total = 0usize;
-    let kept = out.into_iter().take_while(|(_, _, len)| {
-        let first = total == 0;
-        total = total.saturating_add(*len);
-        first || total <= max_bytes
-    });
+    Ok(out
+        .into_iter()
+        .take_while(|(_, _, len)| {
+            let first = total == 0;
+            total = total.saturating_add(*len);
+            first || total <= max_bytes
+        })
+        .map(|(_, id, len)| (id, len))
+        .collect())
+}
+
+/// The stored events with these IDs, in this order; ones deleted meanwhile are skipped.
+pub fn events_by_id(conn: &Connection, ids: &[[u8; 32]]) -> Result<Vec<Event>, DbError> {
     let mut raw_of = conn.prepare_cached("SELECT raw FROM event WHERE id = ?")?;
-    let mut events = Vec::new();
-    for (_, id, _) in kept {
-        // Deleted between the two reads: skipped.
+    let mut events = Vec::with_capacity(ids.len());
+    for id in ids {
         let Some(raw) = raw_of
             .query_row([&id[..]], |r| r.get::<_, String>(0))
             .optional()?

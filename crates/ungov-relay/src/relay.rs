@@ -24,6 +24,8 @@ const SEEN_CAP: usize = 100_000;
 pub const QUERY_BYTES: usize = 32 * 1024 * 1024;
 /// `REQ` queries the relay runs at once; the rest wait.
 const QUERIES: usize = 8;
+/// Most event text a `REQ` reads from the store at a time while sending its answer.
+pub const READ_BATCH_BYTES: usize = 1024 * 1024;
 
 fn cfg_large_hour(cfg: &Config) -> f64 {
     cfg.rate.large_bytes_per_hour as f64
@@ -89,6 +91,11 @@ impl Bucket {
         } else {
             false
         }
+    }
+
+    /// Give back `n` tokens taken for something that did not happen.
+    pub fn give(&mut self, n: f64, cap: f64) {
+        self.tokens = (self.tokens + n).min(cap);
     }
 
     fn full_of(cap: f64) -> Self {
@@ -336,11 +343,14 @@ impl Relay {
         rx.await.map_err(|_| "relay is shutting down".to_string())?
     }
 
-    /// Stored events matching `filters`, with limits clamped (guide 9.4).
-    pub async fn query(
+    /// `(id, size)` of the stored events matching `filters`, newest first, with limits clamped
+    /// (guide 9.4) and the answer bounded by [`QUERY_BYTES`]. Only IDs: the caller reads the
+    /// events in small batches ([`Self::events`]) as it sends them, so a reader that does not
+    /// read holds at most one batch and its queue, not a whole answer.
+    pub async fn query_refs(
         self: &Arc<Self>,
         mut filters: Vec<Filter>,
-    ) -> Result<Vec<Event>, RelayError> {
+    ) -> Result<Vec<([u8; 32], usize)>, RelayError> {
         let cfg = self.config();
         for f in &mut filters {
             f.limit = Some(
@@ -349,15 +359,18 @@ impl Relay {
                     .min(cfg.limits.max_limit),
             );
         }
-        // Few queries at once, each bounded by bytes: memory stays bounded however many
-        // large events match (with 2 MiB events, 10 filters × 500 could be 10 GiB).
         let _permit = self
             .queries
             .acquire()
             .await
             .map_err(|_| RelayError::Closed)?;
-        self.read(move |c| store::query_bounded(c, &filters, Timestamp::now(), QUERY_BYTES))
+        self.read(move |c| store::query_refs(c, &filters, Timestamp::now(), QUERY_BYTES))
             .await
+    }
+
+    /// The stored events with these IDs, in order (deleted ones skipped).
+    pub async fn events(self: &Arc<Self>, ids: Vec<[u8; 32]>) -> Result<Vec<Event>, RelayError> {
+        self.read(move |c| store::events_by_id(c, &ids)).await
     }
 
     /// The acceptance pipeline of guide 9.3. `raw` is the event object as received.
@@ -502,11 +515,13 @@ impl Relay {
             return remember(EventReply::reject(id, "invalid: bad signature"));
         }
         // The relay-wide byte budget, charged only for verified events so forgeries cannot
-        // drain it.
+        // drain it, and given back unless the event is stored (a replayed deleted event must
+        // not drain it either).
         let per_hour = cfg_large_hour(&cfg);
+        let charged = if large { text.len() as f64 } else { 0.0 };
         if large
             && !self.large.lock().unwrap_or_else(|e| e.into_inner()).take_n(
-                text.len() as f64,
+                charged,
                 per_hour / 3600.0,
                 per_hour,
             )
@@ -522,7 +537,14 @@ impl Relay {
             let _ = self.live.send(event);
             return EventReply::ok(id, "");
         }
-        match self.insert((*event).clone()).await {
+        let inserted = self.insert((*event).clone()).await;
+        if charged > 0.0 && !matches!(inserted, Ok(Inserted::Stored)) {
+            self.large
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(charged, per_hour);
+        }
+        match inserted {
             Ok(Inserted::Stored) => {
                 self.note_stored(&event);
                 self.stats.events_stored.fetch_add(1, Ordering::Relaxed);
@@ -531,7 +553,11 @@ impl Relay {
             }
             Ok(Inserted::Duplicate) => EventReply::ok(id, "duplicate: already have this event"),
             Ok(Inserted::Superseded) => EventReply::ok(id, "duplicate: a newer version is stored"),
-            Ok(Inserted::Deleted) => EventReply::reject(id, "blocked: deleted by its author"),
+            // Remembered, so replaying a deleted event is refused at step 8, before another
+            // signature check (its budget charge is given back above).
+            Ok(Inserted::Deleted) => {
+                remember(EventReply::reject(id, "blocked: deleted by its author"))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "insert failed");
                 EventReply::reject(id, "error: could not store event")

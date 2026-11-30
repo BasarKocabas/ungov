@@ -23,6 +23,7 @@ max_limit = 500
 created_at_future_secs = 900
 max_connections = 2000
 idle_timeout_secs = 600
+send_wait_secs = 60
 max_negentropy_records = 100000
 max_negentropy_sessions = 2
 max_negentropy_items_total = 2000000

@@ -1100,3 +1100,60 @@ async fn only_events_may_be_larger_than_the_old_message_limit() {
 fn ids_of(events: &[Event]) -> Vec<String> {
     events.iter().map(|e| e.id.to_hex()).collect()
 }
+
+#[tokio::test]
+async fn a_client_that_never_reads_is_closed_and_frees_its_slot() {
+    let h = Harness::new(|c| c.limits.send_wait_secs = 1);
+    let k = Keys::generate();
+    {
+        let mut a = h.client().await;
+        for i in 0..6 {
+            let e = k.sign_event(big_group_event(&k, i, 1_500_000)).unwrap();
+            let publisher_ok = a.publish(&e).await.0;
+            assert!(publisher_ok, "{i}");
+            if i == 4 {
+                // A fresh connection for the last one: a's byte minute is spent.
+                a = h.client().await;
+            }
+        }
+    }
+    let mut c = h.client().await;
+    // 9 MB of stored answer to a client that reads nothing more.
+    c.send(json!(["REQ", "all", {"kinds": [445]}])).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let open = h
+            .relay
+            .stats
+            .connections
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if open == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{open} connections still open"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(c);
+}
+
+#[tokio::test]
+async fn replaying_a_deleted_event_does_not_drain_the_relay_budget() {
+    let h = Harness::new(|c| c.rate.large_bytes_per_hour = 2_500_000);
+    let mut a = h.client().await;
+    let k = Keys::generate();
+    let e = k.sign_event(big_group_event(&k, 0, 1_000_000)).unwrap();
+    assert!(a.publish(&e).await.0);
+    let delete = note(&k, 5, "", vec![Tag::event(e.id)]);
+    assert!(a.publish(&delete).await.0);
+    for _ in 0..3 {
+        let (ok, msg) = a.publish(&e).await;
+        assert!(!ok, "{msg}");
+    }
+    // 1 MB stored, the replays given back or refused before charging: another 1 MB fits.
+    let f = k.sign_event(big_group_event(&k, 1, 1_000_000)).unwrap();
+    let (ok, msg) = a.publish(&f).await;
+    assert!(ok, "{msg}");
+}
