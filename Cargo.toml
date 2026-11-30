@@ -24,7 +24,7 @@ ungov-ipc = { path = "crates/ungov-ipc" }
 # Never "all-nips".
 # Git revisions, not crates.io (owner, 2026-11-27): the revisions MDK pins (tag marmotkit-v0.20.0-rc.2).
 # The URLs must match MDK's spelling exactly so the workspace resolves one `nostr`.
-nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["std", "os-rng", "nip44", "nip49", "nip59"] }
+nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["std", "os-rng", "nip44", "nip49", "nip59", "pow-multi-thread"] }
 cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
 cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
 storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }

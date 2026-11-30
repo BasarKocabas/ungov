@@ -1093,6 +1093,15 @@ impl Core {
         else {
             return Err(Error::Mls("unexpected invite result".into()));
         };
+        // A welcome carries the whole member tree: one that no relay would take must stop the
+        // invite before its commit goes out, or the members would be added but never let in.
+        if let Err(e) = groups::welcomes_fit(&welcomes, ungov_proto::MAX_BIG_EVENT) {
+            engine
+                .publish_failed(pending)
+                .await
+                .map_err(|e| Error::Mls(e.to_string()))?;
+            return Err(e);
+        }
         groups::publish(
             &mut sync::engine::lock(&session.store),
             identity,

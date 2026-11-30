@@ -491,8 +491,8 @@ All configurable in `relay.toml` and advertised through NIP-11 where the spec ha
 
 | Setting | Default |
 |---|---|
-| `max_message_bytes` | 262144 |
-| `max_event_bytes` | 65536; for kinds 445, 1059, 30443: 262144 |
+| `max_message_bytes` | 2098176 (the largest event and its frame) |
+| `max_event_bytes` | 65536; kinds 445 and 1059: 2097152 (Marmot: a welcome carries the group's member tree); kind 30443: 262144 |
 | `max_content_bytes` | kind 0: 8192; kinds 1 and 1111: 16384; kind 7: 1024 |
 | `max_event_tags` | 2000 |
 | `max_subscriptions` per connection | 20 |
@@ -501,7 +501,7 @@ All configurable in `relay.toml` and advertised through NIP-11 where the spec ha
 | `created_at_future_secs` | 900 |
 | `max_negentropy_records` per NIP-77 session | 100000 |
 | `max_negentropy_sessions` per connection / `max_negentropy_items_total` per relay | 2 / 2000000 |
-| `min_pow` | 16 bits; kind 1059: 20 bits; kind 445: 0 (P-10) |
+| `min_pow` | 16 bits; kind 1059: 20 bits; kind 445: 0 (P-10). Above 64 KiB of content, one bit less per fourfold size (`ungov_proto::pow::required_bits`; owner, 2026-11-30) |
 | Events per connection | 30 per minute, burst 10 |
 | `REQ` per connection | 60 per minute |
 | Events per author key | 120 per hour |
@@ -1125,7 +1125,7 @@ description = ""
 # onion = "<56 characters>.onion"   # this relay's address; needed for NIP-42 (9.5)
 
 [limits]
-max_message_bytes = 262144
+max_message_bytes = 2098176
 max_event_bytes = 65536
 max_event_tags = 2000
 max_subscriptions = 20
@@ -1140,9 +1140,9 @@ max_negentropy_sessions = 2
 max_negentropy_items_total = 2000000
 
 [limits.kind.445]
-max_event_bytes = 262144
+max_event_bytes = 2097152
 [limits.kind.1059]
-max_event_bytes = 262144
+max_event_bytes = 2097152
 [limits.kind.30443]
 max_event_bytes = 262144
 

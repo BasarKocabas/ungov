@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -30,6 +30,10 @@ const MAX_HEAD: usize = 8192;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded outbound queue per connection (guide 9.7).
 const OUT_QUEUE: usize = 256;
+/// Bytes of live events one connection may have waiting (guide 9.7): with 2 MiB events, 256
+/// queued messages could hold 512 MiB for one slow reader. At least two of the largest
+/// messages, so any accepted event can be delivered.
+const OUT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// How far an `AUTH` event's `created_at` may be from the relay clock (NIP-42: ~10 minutes).
 const AUTH_WINDOW_SECS: u64 = 600;
 /// Keys one connection may authenticate as; our client uses one.
@@ -229,6 +233,10 @@ fn event_msg(sub: &str, event: &Event) -> Message {
 struct Session {
     relay: Arc<Relay>,
     out: mpsc::Sender<Message>,
+    /// Bytes in `out` not yet written; the writer takes off what it sends.
+    queued: Arc<AtomicUsize>,
+    /// Most bytes live delivery may leave in `out`.
+    queue_budget: usize,
     subs: HashMap<String, Vec<Filter>>,
     /// Open NIP-77 sessions (at most `max_negentropy_sessions`).
     negs: HashMap<String, NegSession>,
@@ -247,11 +255,15 @@ where
 {
     let (mut sink, mut source) = ws.split();
     let (out, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let written = queued.clone();
     let writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
+            let n = m.len();
             if sink.send(m).await.is_err() {
                 return;
             }
+            written.fetch_sub(n, Ordering::Relaxed);
         }
         let _ = sink.close().await;
     });
@@ -263,6 +275,8 @@ where
     let mut s = Session {
         relay: relay.clone(),
         out,
+        queued,
+        queue_budget: OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes),
         subs: HashMap::new(),
         negs: HashMap::new(),
         limits: ConnLimits::new(&cfg),
@@ -283,7 +297,7 @@ where
                 deadline = Instant::now() + idle;
                 let keep = match msg {
                     Message::Text(t) => s.handle(t.as_str()).await,
-                    Message::Binary(_) => s.out.send(notice("invalid: binary frames are not supported")).await.is_ok(),
+                    Message::Binary(_) => s.send(notice("invalid: binary frames are not supported")).await,
                     Message::Close(_) => false,
                     _ => true,
                 };
@@ -295,7 +309,7 @@ where
                 Ok(ev) => if !s.deliver(&ev) { break },
                 // The client could not keep up with live events: it is the slow consumer.
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let _ = s.out.try_send(notice("rate-limited: too slow, closing"));
+                    let _ = s.queue(notice("rate-limited: too slow, closing"), false);
                     break;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -600,15 +614,12 @@ impl Session {
             .map(|(id, _)| id.clone())
             .collect();
         for sub in matching {
-            if self.out.try_send(event_msg(&sub, event)).is_err() {
+            if !self.queue(event_msg(&sub, event), true) {
                 // Queue full: drop this subscription; a second overflow drops the connection.
                 self.subs.remove(&sub);
                 self.overflows += 1;
                 if self.overflows >= 2
-                    || self
-                        .out
-                        .try_send(closed(&sub, "rate-limited: client too slow"))
-                        .is_err()
+                    || !self.queue(closed(&sub, "rate-limited: client too slow"), false)
                 {
                     return false;
                 }
@@ -618,7 +629,28 @@ impl Session {
     }
 
     async fn send(&self, msg: Message) -> bool {
-        self.out.send(msg).await.is_ok()
+        let n = msg.len();
+        self.queued.fetch_add(n, Ordering::Relaxed);
+        let ok = self.out.send(msg).await.is_ok();
+        if !ok {
+            self.queued.fetch_sub(n, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// Queue a message without waiting; false if the queue is full by count, or by bytes when
+    /// `budgeted` (live events; a short notice may still go after them).
+    fn queue(&self, msg: Message, budgeted: bool) -> bool {
+        let n = msg.len();
+        if budgeted && self.queued.load(Ordering::Relaxed) + n > self.queue_budget {
+            return false;
+        }
+        self.queued.fetch_add(n, Ordering::Relaxed);
+        let ok = self.out.try_send(msg).is_ok();
+        if !ok {
+            self.queued.fetch_sub(n, Ordering::Relaxed);
+        }
+        ok
     }
 }
 

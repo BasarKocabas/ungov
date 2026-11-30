@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use ungov_proto::OnionV3Addr;
 use ungov_proto::policy::ALLOWED_KINDS;
+use ungov_proto::{MAX_BIG_EVENT, OnionV3Addr};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -136,8 +136,8 @@ impl Default for Info {
 
 impl Default for Limits {
     fn default() -> Self {
-        let big = KindLimits {
-            max_event_bytes: Some(262_144),
+        let sized = |n| KindLimits {
+            max_event_bytes: Some(n),
             max_content_bytes: None,
         };
         let content = |n| KindLimits {
@@ -145,7 +145,8 @@ impl Default for Limits {
             max_content_bytes: Some(n),
         };
         Self {
-            max_message_bytes: 262_144,
+            // The largest event plus its `["EVENT",…]` frame.
+            max_message_bytes: MAX_BIG_EVENT + 1024,
             max_event_bytes: 65_536,
             max_event_tags: 2000,
             max_subscriptions: 20,
@@ -164,10 +165,11 @@ impl Default for Limits {
                 (0, content(8192)),
                 (1, content(16_384)),
                 (7, content(1024)),
-                (445, big.clone()),
-                (1059, big.clone()),
+                // Group events and gift wraps (welcomes grow with the group): Marmot's 2 MiB.
+                (445, sized(MAX_BIG_EVENT)),
+                (1059, sized(MAX_BIG_EVENT)),
                 (1111, content(16_384)),
-                (30443, big),
+                (30443, sized(262_144)),
             ]),
         }
     }
@@ -265,7 +267,9 @@ mod tests {
     #[test]
     fn guide_example_parses_and_matches_defaults() {
         let cfg: Config = toml::from_str(include_str!("../relay.example.toml")).unwrap();
-        assert_eq!(cfg.max_event_bytes(1059), 262_144);
+        assert_eq!(cfg.max_event_bytes(1059), MAX_BIG_EVENT);
+        assert_eq!(cfg.max_event_bytes(445), MAX_BIG_EVENT);
+        assert_eq!(cfg.max_event_bytes(30443), 262_144);
         assert_eq!(cfg.max_event_bytes(1), 65_536);
         assert_eq!(cfg.min_pow(1059), 20);
         assert_eq!(cfg.min_pow(445), 0);

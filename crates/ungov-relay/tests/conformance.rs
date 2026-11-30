@@ -540,6 +540,82 @@ async fn limit_min_pow_including_committed_target() {
     let (ok, msg) = c.publish(&mined(1059, 8)).await;
     assert_eq!((ok, prefix(&msg)), (false, "pow"));
     assert!(c.publish(&mined(1059, 12)).await.0);
+
+    // Past 64 KiB of content the minimum drops a bit per fourfold size: 12 becomes 11.
+    let big = |bits: u8| {
+        let content = "x".repeat(ungov_proto::pow::RELIEF_ABOVE + 1);
+        let unsigned =
+            EventBuilder::new(Kind::from_u16(1059), content).finalize_unsigned(k.public_key());
+        k.sign_event(ungov_proto::pow::mine(unsigned, bits))
+            .unwrap()
+    };
+    let (ok, msg) = c.publish(&big(10)).await;
+    assert_eq!((ok, prefix(&msg)), (false, "pow"));
+    assert!(c.publish(&big(11)).await.0);
+}
+
+#[tokio::test]
+async fn a_two_mib_group_event_is_accepted_and_served() {
+    // Default limits (Marmot's 2 MiB for kinds 445 and 1059).
+    let h = Harness::new(|_| {});
+    let (mut a, mut b) = (h.client().await, h.client().await);
+    let k = Keys::generate();
+    let event = |len: usize| {
+        let unsigned = EventBuilder::new(Kind::from_u16(445), "x".repeat(len))
+            .tags([Tag::parse(["h", "ab"]).unwrap()])
+            .finalize_unsigned(k.public_key());
+        k.sign_event(unsigned).unwrap()
+    };
+    let fits = event(ungov_proto::MAX_BIG_EVENT - 400);
+    assert!(fits.as_json().len() <= ungov_proto::MAX_BIG_EVENT);
+    b.send(json!(["REQ", "live", {"kinds": [445]}])).await;
+    assert_eq!(b.recv().await[0], "EOSE");
+    assert!(a.publish(&fits).await.0);
+    let got = b.recv().await;
+    assert_eq!(
+        (got[0].as_str(), got[2]["id"].as_str()),
+        (Some("EVENT"), Some(fits.id.to_hex().as_str()))
+    );
+    assert_eq!(
+        ids(&a.req("q", vec![json!({"kinds": [445]})]).await.unwrap()),
+        [fits.id.to_hex()]
+    );
+    let (ok, msg) = a.publish(&event(ungov_proto::MAX_BIG_EVENT)).await;
+    assert_eq!((ok, prefix(&msg)), (false, "invalid"));
+}
+
+#[tokio::test]
+async fn a_slow_reader_of_big_events_is_cut_off_by_bytes() {
+    let h = Harness::new(|_| {});
+    let (mut a, mut b) = (h.client().await, h.client().await);
+    let k = Keys::generate();
+    b.send(json!(["REQ", "live", {"kinds": [445]}])).await;
+    assert_eq!(b.recv().await[0], "EOSE");
+    // b reads nothing while six 1.5 MB events arrive: far below the 256-message bound, but
+    // past the byte budget, so its subscription is closed instead of holding 9 MB.
+    for i in 0..6 {
+        let unsigned =
+            EventBuilder::new(Kind::from_u16(445), format!("{i}{}", "x".repeat(1_500_000)))
+                .tags([Tag::parse(["h", "ab"]).unwrap()])
+                .finalize_unsigned(k.public_key());
+        assert!(a.publish(&k.sign_event(unsigned).unwrap()).await.0);
+    }
+    let mut events = 0;
+    loop {
+        let got = b
+            .try_recv(Duration::from_secs(5))
+            .await
+            .expect("CLOSED arrives");
+        match got[0].as_str() {
+            Some("EVENT") => events += 1,
+            Some("CLOSED") => {
+                assert_eq!(got[2], "rate-limited: client too slow");
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(events < 6, "{events}");
 }
 
 #[tokio::test]

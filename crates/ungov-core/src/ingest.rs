@@ -9,8 +9,10 @@ use ungov_proto::pow;
 use crate::Error;
 use crate::store::{self, Inserted, Store};
 
-/// The relay's largest per-kind event size (guide Appendix A).
+/// The relay's largest event size for kinds other than gift wraps (guide Appendix A).
 pub const MAX_EVENT_BYTES: usize = 262_144;
+/// Gift wraps carry group welcomes, which grow with the group: Marmot's 2 MiB.
+pub const MAX_WRAP_BYTES: usize = ungov_proto::MAX_BIG_EVENT;
 pub const MAX_TAGS: usize = 2_000;
 /// How far ahead of the local clock `created_at` may be (the relay's default).
 pub const FUTURE_SECS: u64 = 900;
@@ -97,11 +99,14 @@ fn ingest_as(
     inbox: Option<(i64, u8)>,
     now: u64,
 ) -> Result<Ingested, Error> {
-    // 1. Size and shape.
-    if raw.len() > MAX_EVENT_BYTES {
+    // 1. Size and shape: the largest any kind may be before parsing, then per kind.
+    if raw.len() > MAX_WRAP_BYTES {
         return Err(Rejected::TooLarge.into());
     }
     let event = Event::from_json(raw).map_err(|_| Rejected::Malformed)?;
+    if event.kind != Kind::GiftWrap && raw.len() > MAX_EVENT_BYTES {
+        return Err(Rejected::TooLarge.into());
+    }
     if event.tags.len() > MAX_TAGS {
         return Err(Rejected::Malformed.into());
     }
@@ -145,7 +150,8 @@ fn ingest_as(
         if from.is_some() && inbox.is_none() {
             return Ok(Ingested::Unsupported);
         }
-        if inbox.is_some_and(|(_, min)| !pow::meets(&event, min)) {
+        // The relays' rule: the minimum relaxes for a large wrap (a welcome).
+        if inbox.is_some_and(|(_, min)| !pow::meets_for_size(&event, min)) {
             return Ok(Ingested::Unsupported);
         }
         let r = crate::dm::ingest_wrap(&tx, &event, inbox.map(|(i, _)| i).zip(from), now)?;
@@ -357,9 +363,22 @@ mod tests {
             rejected(ingest(&mut s, "{", None, NOW)),
             Rejected::Malformed
         );
-        let big = "x".repeat(MAX_EVENT_BYTES + 1);
+        let big = "x".repeat(MAX_WRAP_BYTES + 1);
         assert_eq!(
             rejected(ingest(&mut s, &big, None, NOW)),
+            Rejected::TooLarge
+        );
+        // Past the general limit only a gift wrap may go.
+        let long = ev(
+            &k,
+            Kind::TextNote,
+            &"x".repeat(MAX_EVENT_BYTES),
+            vec![],
+            NOW,
+            0,
+        );
+        assert_eq!(
+            rejected(ingest(&mut s, &long.as_json(), None, NOW)),
             Rejected::TooLarge
         );
         let dm = ev(&k, Kind::from(4), "x", vec![], NOW, 0);

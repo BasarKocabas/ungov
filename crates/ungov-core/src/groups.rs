@@ -617,6 +617,30 @@ pub fn addressed(
         .collect()
 }
 
+/// Room for the `nonce` tag mining adds to a wrap (a u128 and the target, quoted).
+const NONCE_ROOM: usize = 128;
+
+/// Refuse if any welcome's gift wrap would be larger than `max` bytes (what relays accept,
+/// [`ungov_proto::MAX_BIG_EVENT`]). A welcome carries the group's ratchet tree, so it grows
+/// with the group (about 1 KB per member); the wrap's size depends only on the seal's length,
+/// so a trial wrap without PoW gives it. Run before an invite's commit is published.
+pub fn welcomes_fit(welcomes: &[TransportMessage], max: usize) -> Result<(), Error> {
+    const TOO_LARGE: Error =
+        Error::Invalid("the group is too large for a welcome to reach new members");
+    let now = crate::sync::engine::now_ms() / 1000;
+    for w in welcomes {
+        let (seal, to) = std::str::from_utf8(&w.payload)
+            .ok()
+            .and_then(unplaceholder)
+            .ok_or(Error::Mls("a welcome is not one of ours".into()))?;
+        let wrap = crate::dm::gift_wrap(&seal, &to, 0, now, &mut || 0).map_err(|_| TOO_LARGE)?;
+        if wrap.as_json().len() + NONCE_ROOM > max {
+            return Err(TOO_LARGE);
+        }
+    }
+    Ok(())
+}
+
 /// Release welcomes for sending: each waits in `group_welcome` until it is mined outside the
 /// daemon's lock ([`WelcomePending`]), then goes to its recipient's inbox relays on Oneshot.
 pub fn queue_welcomes(
@@ -1038,6 +1062,13 @@ mod tests {
         );
         // A mined wrap, or anything else, is not taken for a placeholder.
         assert!(unplaceholder(&wrap.as_json()).is_none());
+        // It fits a relay's limit, not one smaller than itself.
+        let size = wrap.as_json().len();
+        assert!(welcomes_fit(std::slice::from_ref(&welcome), ungov_proto::MAX_BIG_EVENT).is_ok());
+        assert!(matches!(
+            welcomes_fit(std::slice::from_ref(&welcome), size),
+            Err(Error::Invalid(_))
+        ));
         let welcome = NostrTransportEvent::from_nostr_event(&wrap)
             .unwrap()
             .to_transport_message()

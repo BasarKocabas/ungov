@@ -28,9 +28,10 @@ use crate::vault::{hex, unhex};
 pub const WAIT: Duration = Duration::from_secs(30);
 /// Most events one `fetch` collects; a relay that streams more is cut off.
 pub const MAX_FETCH: usize = 5_000;
-/// Largest relay message accepted: above our relays' `max_message_bytes`, far below the
-/// library default of 64 MiB, so a hostile relay cannot balloon memory.
-pub const MAX_MESSAGE: usize = 1 << 20;
+/// Largest relay message accepted: the largest event (a 2 MiB group event or welcome) in its
+/// `["EVENT",<subscription>,…]` frame, far below the library default of 64 MiB, so a hostile
+/// relay cannot balloon memory.
+pub const MAX_MESSAGE: usize = ungov_proto::MAX_BIG_EVENT + 4096;
 /// Negentropy frame limit, so our `NEG-MSG`s stay inside a relay's message limit.
 const NEG_FRAME: u64 = 60_000;
 

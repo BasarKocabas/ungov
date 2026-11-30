@@ -403,9 +403,8 @@ async fn publish_row(
 /// Seconds a Groups catch-up reaches back before the last one started (clock skew between
 /// group members; kind 445 carries the sender's own time).
 const GROUP_OVERLAP: u64 = 3_600;
-/// Largest kind 445 queued for MDK: the largest relay message a connection accepts. Marmot
-/// asks group relays to take 2 MiB events; ours stop at 1 MiB (DECISIONS, 11.3).
-const MAX_GROUP_EVENT: usize = crate::sync::conn::MAX_MESSAGE;
+/// Largest kind 445 queued for MDK: Marmot's 2 MiB, what our relays accept (owner, 2026-11-30).
+const MAX_GROUP_EVENT: usize = ungov_proto::MAX_BIG_EVENT;
 
 /// One identity's Groups session on one relay (guide 11.3, section 7): publishes its queued
 /// kind 445 events and follows `kinds:[445] #h:[its groups on this relay]`, handing what

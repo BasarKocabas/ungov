@@ -26,12 +26,14 @@ use crate::sync::outbox::{os_rng, uniform_ms};
 
 /// The only NIP-44 version (`0x02`).
 const VERSION: u8 = 2;
-/// Largest plaintext we encrypt: the 2-byte-prefix range, which every NIP-44 implementation
-/// reads (the spec lets implementations set their own maximum). Larger payloads from others,
-/// using the extended 6-byte prefix, still decrypt.
-pub const MAX_PLAINTEXT: usize = 65_535;
-/// Largest base64 payload we try to decrypt: more than any relay accepts (256 KiB events).
-const MAX_PAYLOAD: usize = 262_144;
+/// Largest plaintext we encrypt. Above 65,535 bytes NIP-44 uses its extended 6-byte length
+/// prefix, which Marmot requires for welcomes (`transports/nostr.md`, "NIP-44 and event
+/// size"): a welcome carries the group's ratchet tree. DMs stay far below it
+/// ([`MAX_RUMOR_JSON`]), so every NIP-44 reader takes them. Whether a welcome's wrap fits a
+/// relay is checked on the whole event (`groups::welcomes_fit`).
+pub const MAX_PLAINTEXT: usize = 1536 * 1024;
+/// Largest base64 payload we try to decrypt: the largest gift wrap relays accept.
+const MAX_PAYLOAD: usize = ungov_proto::MAX_BIG_EVENT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Nip44Error {
@@ -160,7 +162,8 @@ pub fn seal(sender: &Keys, rumor: &UnsignedEvent, receiver: &PublicKey) -> Resul
 }
 
 /// Gift-wrap a seal with a fresh one-time key, a random `created_at` up to [`BACKDATE`] back
-/// and `pow_bits` of PoW. Blocking and slow at high `pow_bits`; needs no lock.
+/// and `pow_bits` of PoW, relaxed for a large wrap as relays relax it
+/// ([`pow::required_bits`]: a welcome to a big group). Blocking and slow; needs no lock.
 pub fn gift_wrap(
     seal: &Event,
     receiver: &PublicKey,
@@ -172,6 +175,7 @@ pub fn gift_wrap(
     let content = encrypt(one_time.secret_key(), receiver, seal.as_json().as_bytes())
         .map_err(|_| Error::Sign)?;
     let at = now.saturating_sub(rng() % (BACKDATE + 1));
+    let pow_bits = pow::required_bits(pow_bits, content.len());
     let unsigned = EventBuilder::new(Kind::GiftWrap, content)
         .tag(Tag::public_key(*receiver))
         .custom_created_at(Timestamp::from_secs(at))
@@ -589,21 +593,24 @@ mod tests {
                 s(v, "note")
             );
         }
-        // The official file predates the extended prefix: these lengths now fail by our own
-        // limit (MAX_PLAINTEXT), not by the protocol's. 0 is invalid everywhere.
+        // The official file predates the extended prefix, which makes 65,536 and 100,000
+        // valid (`44.md`); they round-trip, and longer ones fail by our own limit
+        // (MAX_PLAINTEXT). 0 is invalid everywhere.
         let key = ConversationKey::new([1; 32]);
         for n in invalid["encrypt_msg_lengths"].as_array().unwrap() {
             let n = n.as_u64().unwrap() as usize;
-            assert_eq!(
-                encrypt_with(&key, &vec![b'a'; n], [1; 32]),
-                Err(Nip44Error::Length),
-                "{n}"
-            );
+            let plain = vec![b'a'; n];
+            let payload = encrypt_with(&key, &plain, [1; 32]);
+            if n == 0 || n > MAX_PLAINTEXT {
+                assert_eq!(payload, Err(Nip44Error::Length), "{n}");
+            } else {
+                assert_eq!(decrypt_with(&key, &payload.unwrap()).unwrap(), plain, "{n}");
+            }
         }
     }
 
-    /// The extended-prefix rows of `44.md` (lengths ≥ 65536): we never encrypt them, but must
-    /// read them. Payloads come from the library's encryption; our decryption reads them.
+    /// The extended-prefix rows of `44.md` (lengths ≥ 65536), which welcomes need: our
+    /// encryption gives the spec's payloads and our decryption reads them.
     #[test]
     fn nip44_extended_prefix_rows() {
         let key = ConversationKey::new(
@@ -633,14 +640,9 @@ mod tests {
         ] {
             let plain = vec![b'a'; len];
             assert_eq!(sha(&plain), plain_sha);
-            let payload =
-                STANDARD.encode(v2::encrypt_to_bytes_with_nonce(&key, &plain, nonce).unwrap());
+            let payload = encrypt_with(&key, &plain, nonce).unwrap();
             assert_eq!(sha(payload.as_bytes()), payload_sha, "{len}");
             assert_eq!(decrypt_with(&key, &payload).unwrap(), plain, "{len}");
-            assert_eq!(
-                encrypt_with(&key, &plain, nonce).is_ok(),
-                len <= MAX_PLAINTEXT
-            );
         }
     }
 

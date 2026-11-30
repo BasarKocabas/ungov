@@ -76,6 +76,20 @@ else
   echo "none"
 fi
 
+step "size limits below relay.example.toml"
+# Raised for group welcomes (2 MiB, 2026-11-30); an older relay.toml keeps the old values.
+vals() { awk '/^[[:space:]]*\[/ { gsub(/[][[:space:]]/, ""); sub(/#.*/, ""); sec = $0; next }
+  /^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*=/ { k = $0; sub(/[[:space:]]*=.*/, "", k); gsub(/[[:space:]]/, "", k);
+    v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*#.*/, "", v); print sec "." k " " v }'; }
+low=$(join <(vals < crates/ungov-relay/relay.example.toml | sort) <(sudo cat "$cfg" | vals | sort) |
+  awk '$1 ~ /bytes$/ && $3 + 0 < $2 + 0 { print "  " $1 " = " $3 " (example: " $2 ")" }')
+if [[ -n $low ]]; then
+  echo "WARNING: $cfg has smaller limits than relay.example.toml (large group welcomes will be refused):"
+  echo "$low"
+else
+  echo "none"
+fi
+
 step "report"
 systemctl is-active ungov-relayd tor || true
 sudo ls -laZ /run/ungov-relay /run/ungov-relay-admin

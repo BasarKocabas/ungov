@@ -13,7 +13,7 @@ description = ""
 # onion = "<56 characters>.onion"
 
 [limits]
-max_message_bytes = 262144
+max_message_bytes = 2098176
 max_event_bytes = 65536
 max_event_tags = 2000
 max_subscriptions = 20
@@ -28,13 +28,15 @@ max_negentropy_sessions = 2
 max_negentropy_items_total = 2000000
 
 [limits.kind.445]
-max_event_bytes = 262144
+max_event_bytes = 2097152
 [limits.kind.1059]
-max_event_bytes = 262144
+max_event_bytes = 2097152
 [limits.kind.30443]
 max_event_bytes = 262144
 
 [pow]
+# A kind's minimum applies to content up to 64 KiB, then drops by one bit for every fourfold
+# growth (1059: 20, then 19 up to 256 KiB, 18 up to 1 MiB, 17 up to 2 MiB); fixed in ungov.
 default_min_bits = 16
 [pow.kind]
 445 = 0

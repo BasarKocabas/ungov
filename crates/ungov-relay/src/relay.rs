@@ -416,8 +416,9 @@ impl Relay {
                 .insert(fingerprint);
             reply
         };
-        // 9. Proof of work, from the ID and from any committed target.
-        let min = cfg.min_pow(kind);
+        // 9. Proof of work, from the ID and from any committed target; the kind's minimum
+        // relaxes for large content (`pow::required_bits`, owner 2026-11-30).
+        let min = pow::required_bits(cfg.min_pow(kind), event.content.len());
         if !pow::meets(&event, min) {
             return remember(EventReply::reject(
                 id,

@@ -516,7 +516,7 @@ pub enum Follow {
     LinksIdentities,
 }
 
-/// Most bytes of kind 445 waiting for MDK per identity (events are up to 1 MiB each).
+/// Most bytes of kind 445 waiting for MDK per identity (events are up to 2 MiB each).
 pub const MAX_MLS_INBOX_BYTES: i64 = 64 << 20;
 
 /// How a relay is doing for one identity, from local records only (no probes).
