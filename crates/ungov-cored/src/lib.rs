@@ -808,10 +808,25 @@ impl Daemon {
                 let me = s.core.store().map_err(rpc)?.identity_pubkey(p.identity);
                 let me = me.map_err(rpc)?;
                 let groups = s.core.group_list(p.identity).map_err(rpc)?;
+                // Private channels are groups too; each is linked from its workspace's
+                // directory (local reads only).
+                let mut channel_of = std::collections::HashMap::new();
+                for g in groups.iter().filter(|g| !g.broken) {
+                    let dir = s
+                        .core
+                        .group_channels(p.identity, &g.group_id)
+                        .map_err(rpc)?;
+                    for c in dir.channels {
+                        if let Some(private) = c.private_group {
+                            channel_of.insert(private, hex(&g.group_id));
+                        }
+                    }
+                }
                 json(Groups {
                     groups: groups
                         .into_iter()
                         .map(|g| GroupInfo {
+                            channel_of: channel_of.get(&g.group_id).cloned(),
                             id: hex(&g.group_id),
                             admin: g.admins.contains(&me),
                             members: g.members.len() as u32,

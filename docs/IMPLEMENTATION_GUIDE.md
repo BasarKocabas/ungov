@@ -705,7 +705,7 @@ Initial method set (extend per phase):
 | Follows | `follow.list`, `follow.add`, `follow.remove`, `mute.add`, `mute.remove` |
 | Feed | `feed.page`, `thread.get`, `note.publish`, `reaction.set`, `event.delete` |
 | DMs (phase 4) | `dm.conversations`, `dm.messages`, `dm.send` |
-| Groups (phase 6) | `group.list`, `group.members`, `group.create`, `group.invite`, `group.remove`, `group.invites`, `group.accept`, `group.decline`, `group.leave`, `group.messages`, `group.send`, `channel.list`, `channel.add`, `channel.rename`, `channel.remove`, `channel.create_private` |
+| Groups (phase 6) | `group.list`, `group.members`, `group.create`, `group.invite`, `group.remove`, `group.invites`, `group.review`, `group.confirm`, `group.accept`, `group.decline`, `group.leave`, `group.past`, `group.past_delete`, `group.messages`, `group.send`, `channel.list`, `channel.add`, `channel.rename`, `channel.remove`, `channel.create_private` |
 | Communities (phase 7) | `community.list`, `community.create`, `community.posts`, `community.post`, `community.moderate`, `community.view.set` |
 | Notifications | `status.changed`, `data.changed` (phase 5: one coalesced "the database changed"; per-topic ones such as `feed.updated`, `dm.message`, `group.message` when a client needs them) |
 
@@ -758,6 +758,7 @@ Follow the Marmot specs through MDK. Do not reimplement any of it.
 - **Create and invite.** The creator makes the MLS group, adds members using their key packages (fetched on Oneshot), publishes the commit as a group event, then sends each new member a welcome inside a gift wrap on Oneshot. Publish the commit before the welcome, as the spec requires. A received welcome is kept as an invitation until the user accepts it (the group is joined, its relays contacted, the used key package replaced) or declines it (owner, 2026-11-28).
 - **Messages.** Application messages are unsigned inner events, MLS-encrypted, then published as kind 445 under a fresh one-time key with the group's `h` tag, on the Groups class.
 - **Membership changes and key rotation.** Through MDK. Feed incoming group events to MDK in order; when an epoch is missing, fetch the gap before processing further. Follow the spec's rule for resolving competing commits.
+- **History rule.** The creator picks what a member's device does with the group's messages once the member leaves or is removed: delete them, or keep them read-only. There is no default, and the rule is fixed for the group's life. An invitation is opened locally (`group.review`, nothing sent) and shows the rule before the person joins. The UI states the limits: deletion is done by the member's own app, and kept messages are a record, not proof (owner, 2026-11-30; format in DECISIONS.md).
 - **Storage.** MDK's encrypted SQLite storage, one database per identity under `mls/` (MDK keeps one account per database), each keyed from the vault.
 - **Channels.** One MLS group is one workspace. Inner chat messages carry a `channel` tag with a channel ID. The channel directory is an inner kind 30078 event with a fixed `d` tag; the newest one from a group admin wins. All members can read all channels of that workspace. A private channel is a separate MLS group linked from the directory. The directory's `d` tag is `ungov/channels`; a message without a `channel` tag belongs to the workspace's default channel; a private channel's entry carries only its MLS group id (owner, 2026-11-28; format in DECISIONS.md).
 - **What a relay sees.** Ciphertext, a group tag, sizes, and timing. It does not see members or senders. It can tell which messages belong to the same group.
@@ -808,7 +809,8 @@ Outline only; write a detailed design and get human approval before starting.
 | Thread | Root note, replies as a tree, reply box. |
 | Profile | Name, about, fingerprint, follow and mute buttons, notes. |
 | Relay view | Recent notes on one relay. |
-| Messages | Conversation list and chat view (phase 5 for DMs, phase 6 for groups and channels). |
+| Messages | Conversation list and chat view for DMs (phase 5). |
+| Groups | Groups, their channels and chat; invitations reviewed before joining; past groups kept under the keep rule (phase 6; own tab, owner 2026-11-30). |
 | Communities | List, post list with view selector, post detail (phase 7). |
 | Identities | Create, switch, export, delete. Switching identities must be visually unmistakable. |
 | Relays | Per-identity read, write, and inbox relays with health. |

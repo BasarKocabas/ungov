@@ -9,6 +9,7 @@ mod feed;
 mod fonts;
 #[cfg(feature = "dev")]
 mod frames;
+mod groups;
 mod ident;
 mod identicon;
 mod relays;
@@ -135,6 +136,8 @@ struct Home {
     /// Belongs to the active identity: reset on every switch, so a draft or an open
     /// conversation never carries over to another identity.
     messages: dm::Messages,
+    /// Belongs to the active identity, as `messages`.
+    groups: groups::Groups,
     relays: relays::Relays,
     manage: ident::Manage,
     /// Where Esc returns to from Identities.
@@ -160,6 +163,7 @@ impl Home {
 enum Tab {
     Home,
     Messages,
+    Groups,
     Discover,
     Relays,
     Settings,
@@ -168,9 +172,10 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Home,
         Tab::Messages,
+        Tab::Groups,
         Tab::Discover,
         Tab::Relays,
         Tab::Settings,
@@ -180,6 +185,7 @@ impl Tab {
         match self {
             Tab::Home => "Home",
             Tab::Messages => "Messages",
+            Tab::Groups => "Groups",
             Tab::Discover => "Discover",
             Tab::Relays => "Relays",
             Tab::Settings => "Settings",
@@ -219,6 +225,7 @@ enum Message {
     Select(usize),
     Feed(feed::FeedMsg),
     Discover(feed::FeedMsg),
+    Groups(groups::GroupMsg),
     Tab(Tab),
     ToggleSwitcher,
     CloseSwitcher,
@@ -578,6 +585,9 @@ impl App {
                 move |res| Message::RelaysLoaded(identity, res),
             );
         }
+        if home.tab == Tab::Groups {
+            return self.groups_refresh();
+        }
         if home.tab != Tab::Messages {
             return Task::none();
         }
@@ -810,6 +820,7 @@ impl App {
                     back,
                     switcher_open,
                     messages,
+                    group_state,
                     relay_tab,
                     feed_state,
                     discover,
@@ -823,6 +834,7 @@ impl App {
                         h.back,
                         h.switcher_open,
                         std::mem::take(&mut h.messages),
+                        std::mem::take(&mut h.groups),
                         std::mem::take(&mut h.relays),
                         std::mem::take(&mut h.feed),
                         std::mem::replace(&mut h.discover, feed::Feed::discover()),
@@ -836,6 +848,7 @@ impl App {
                         Tab::Home,
                         false,
                         dm::Messages::default(),
+                        groups::Groups::default(),
                         relays::Relays::default(),
                         feed::Feed::default(),
                         feed::Feed::discover(),
@@ -858,18 +871,25 @@ impl App {
                 let id = identities.get(active).map(|i| i.id);
                 // The chosen identity is kept, so its conversation and draft are too; a vanished
                 // one takes them with it.
-                let (messages, relay_tab, mut feed_state, discover) = if id == chosen {
-                    (messages, relay_tab, feed_state, discover)
-                } else {
-                    (
-                        Default::default(),
-                        Default::default(),
-                        Default::default(),
-                        feed::Feed::discover(),
-                    )
-                };
+                let (messages, mut group_state, relay_tab, mut feed_state, discover) =
+                    if id == chosen {
+                        (messages, group_state, relay_tab, feed_state, discover)
+                    } else {
+                        (
+                            Default::default(),
+                            Default::default(),
+                            Default::default(),
+                            Default::default(),
+                            feed::Feed::discover(),
+                        )
+                    };
                 // A refresh may have been in flight for the old screen; ask again.
                 feed_state.loading = false;
+                group_state.loading = false;
+                group_state.channels_loading = false;
+                if let Some(c) = &mut group_state.chat {
+                    c.loading = false;
+                }
                 self.screen = Screen::Home(Box::new(Home {
                     identities,
                     active,
@@ -878,6 +898,7 @@ impl App {
                     tab,
                     switcher_open,
                     messages,
+                    groups: group_state,
                     relays: relay_tab,
                     manage,
                     back,
@@ -896,7 +917,7 @@ impl App {
                 };
                 // A send in flight keeps its identity and conversation, so a failure can put
                 // the text back where it was written.
-                if home.messages.sending() || home.posting() {
+                if home.messages.sending() || home.groups.busy() || home.posting() {
                     return Task::none();
                 }
                 if i >= home.identities.len() {
@@ -907,6 +928,7 @@ impl App {
                 home.discover = feed::Feed::discover();
                 home.switcher_open = false;
                 home.messages = dm::Messages::default();
+                home.groups = groups::Groups::default();
                 home.relays = relays::Relays::default();
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
@@ -958,6 +980,8 @@ impl App {
                         && matches!(home.feed.view, feed::View::Feed)
                     {
                         home.feed.posted = None;
+                    } else if home.tab == Tab::Groups {
+                        home.groups.back();
                     } else if home.tab == Tab::Settings {
                         // A wipe already sent can't be called back.
                         if !home.settings.wiping() {
@@ -1632,6 +1656,7 @@ impl App {
                 Task::none()
             }
             Message::Ident(m) => self.ident_update(m),
+            Message::Groups(m) => self.groups_update(m),
             Message::IdentityPass(Typed(s)) => {
                 if let Screen::Home(home) = &mut self.screen
                     && let Some(p) = &mut home.manage.panel
@@ -1647,6 +1672,7 @@ impl App {
                 };
                 // Nothing of the identity may be on its way (a like or deletion mines too).
                 let blocked = home.messages.sending()
+                    || home.groups.busy()
                     || home.posting()
                     || !home.feed.busy.is_empty()
                     || !home.discover.busy.is_empty();
@@ -2060,6 +2086,12 @@ fn body(home: &Home) -> Element<'_, Message> {
         (Tab::Discover, _) => return feed::view(home, feed::Pane::Discover, home.accent()),
         (Tab::Messages, _) => match home.identities.get(home.active) {
             Some(me) => return dm::view(&home.messages, me, home.accent()),
+            None => hint(
+                "Create an identity first: open the identity switcher, then Manage identities.",
+            ),
+        },
+        (Tab::Groups, _) => match home.identities.get(home.active) {
+            Some(me) => return groups::view(&home.groups, me, home.accent()),
             None => hint(
                 "Create an identity first: open the identity switcher, then Manage identities.",
             ),
@@ -2919,14 +2951,22 @@ mod tests {
         let ch = |c: &str| Key::Character(c.into());
         assert!(matches!(
             shortcut(press(ch("3"), ctrl)),
+            Some(Message::Tab(Tab::Groups))
+        ));
+        assert!(matches!(
+            shortcut(press(ch("4"), ctrl)),
             Some(Message::Tab(Tab::Discover))
+        ));
+        assert!(matches!(
+            shortcut(press(ch("6"), ctrl)),
+            Some(Message::Tab(Tab::Settings))
         ));
         assert!(matches!(
             shortcut(press(ch("l"), ctrl)),
             Some(Message::Lock)
         ));
         assert!(shortcut(event(ch("l"), ctrl, true)).is_none());
-        assert!(shortcut(press(ch("6"), ctrl)).is_none());
+        assert!(shortcut(press(ch("7"), ctrl)).is_none());
         assert!(shortcut(press(ch("0"), ctrl)).is_none());
         assert!(shortcut(press(ch("1"), keyboard::Modifiers::empty())).is_none());
         assert!(matches!(

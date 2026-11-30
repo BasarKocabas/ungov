@@ -124,6 +124,16 @@ wraps in the compose box.
 
 ---
 
+# Look and feel: the Groups tab (phase 6)
+
+**Scripted seed:** `scripts/ui-groups.sh` makes three throwaway daemons over real Tor (A "Work",
+Bob, Carol), seeds a workspace with channels, a private channel, messages (one with a bidi
+override), an unopened invitation and a past group, then opens the app as A. What each screen
+should show is printed before the window opens; only the look is the owner's to judge.
+`SEED_ONLY=1` seeds and prints what A holds without opening the window.
+
+---
+
 # Manual test script: groups over Tor (phase 6)
 
 **Scripted:** `scripts/tor-groups.sh` runs every step below with fresh throwaway vaults and

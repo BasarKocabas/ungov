@@ -399,6 +399,19 @@ async fn groups_and_channels_over_ipc() {
     assert_eq!(accept(&b).await, board);
     let seen = ok(&b.sock, "channel.list", list.clone()).await;
     assert_eq!(seen["channels"][0]["joined"], true);
+    // Listed as a channel of its workspace, not as a group of its own.
+    let listed = ok(&b.sock, "group.list", json!({"identity": b.id})).await;
+    let of: Vec<_> = listed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["id"].as_str().unwrap(), g["channel_of"].as_str()))
+        .collect();
+    assert!(
+        of.contains(&(board.as_str(), Some(group.as_str()))),
+        "{of:?}"
+    );
+    assert!(of.contains(&(group.as_str(), None)), "{of:?}");
     ok(
         &a.sock,
         "group.send",

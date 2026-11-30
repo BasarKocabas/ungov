@@ -371,7 +371,12 @@ fn bubble(m: &Dm) -> Element<'_, Message> {
 }
 
 /// Ours: right, raised, with the app's own delivery line under it.
-fn mine<'a>(text: &'a str, when: String, state: String, color: Color) -> Element<'a, Message> {
+pub(crate) fn mine<'a>(
+    text: &'a str,
+    when: String,
+    state: String,
+    color: Color,
+) -> Element<'a, Message> {
     container(
         container(
             column![

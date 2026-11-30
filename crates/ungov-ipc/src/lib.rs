@@ -704,6 +704,10 @@ pub struct GroupInfo {
     /// This device cannot open the group's stored state: nothing can be read or sent, and
     /// name and members are empty.
     pub broken: bool,
+    /// A private channel's own group: the workspace (another listed group) whose directory
+    /// links it. Shown under that workspace, not on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_of: Option<String>,
 }
 
 /// `group.review`: an invitation opened locally, not joined. `name` is the admins' choice.
