@@ -1180,32 +1180,37 @@ impl Store {
             .optional()?)
     }
 
-    /// Forget an invitation (accepted or declined). Its wrap ID stays in `dm_wrap`, so inbox
-    /// sync does not bring it back.
-    /// Forget an answered invitation. Room is free again, so invitations held back by the caps
-    /// are forgotten too and come back with the next inbox sync.
+    /// Forget an answered invitation (accepted or declined; its own wrap ID stays in `dm_wrap`,
+    /// so inbox sync does not bring it back). One place is free again, so the oldest invitation
+    /// held back by the caps is forgotten and comes back with the next inbox sync: one, not all,
+    /// so answering cannot be made to download every held wrap again.
     pub fn mls_invite_remove(&mut self, identity: i64, wrap_id: &EventId) -> Result<bool, Error> {
-        let removed = self.conn.execute(
-            "DELETE FROM mls_invite WHERE identity_id = ? AND wrap_id = ?",
-            params![identity, wrap_id.as_bytes().as_slice()],
-        )? > 0;
-        if removed {
-            self.conn.execute(
-                "DELETE FROM dm_wrap_relay WHERE wrap_id IN
-                   (SELECT wrap_id FROM mls_invite_held WHERE identity_id = ?)",
-                [identity],
-            )?;
-            self.conn.execute(
-                "DELETE FROM dm_wrap WHERE id IN
-                   (SELECT wrap_id FROM mls_invite_held WHERE identity_id = ?)",
-                [identity],
-            )?;
-            self.conn.execute(
-                "DELETE FROM mls_invite_held WHERE identity_id = ?",
-                [identity],
-            )?;
-        }
-        Ok(removed)
+        self.atomically(|s| {
+            let removed = s.conn.execute(
+                "DELETE FROM mls_invite WHERE identity_id = ? AND wrap_id = ?",
+                params![identity, wrap_id.as_bytes().as_slice()],
+            )? > 0;
+            if removed {
+                let oldest: Option<Vec<u8>> = s
+                    .conn
+                    .query_row(
+                        "SELECT wrap_id FROM mls_invite_held WHERE identity_id = ?
+                         ORDER BY rowid LIMIT 1",
+                        [identity],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(w) = oldest {
+                    s.conn
+                        .execute("DELETE FROM dm_wrap_relay WHERE wrap_id = ?", [&w])?;
+                    // Cascades to its `mls_invite_held` row.
+                    s.conn.execute("DELETE FROM dm_wrap WHERE id = ?", [&w])?;
+                    s.conn
+                        .execute("DELETE FROM mls_invite_held WHERE wrap_id = ?", [&w])?;
+                }
+            }
+            Ok(removed)
+        })
     }
 
     /// Invitations held back by the caps, waiting for room.

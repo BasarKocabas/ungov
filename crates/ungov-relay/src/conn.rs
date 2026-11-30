@@ -300,7 +300,8 @@ where
         queue_budget: OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes),
         drained,
         closed,
-        send_wait: Duration::from_secs(cfg.limits.send_wait_secs),
+        // At least a second: 0 would drop the closing frames and fail every send over budget.
+        send_wait: Duration::from_secs(cfg.limits.send_wait_secs.max(1)),
         subs: HashMap::new(),
         negs: HashMap::new(),
         limits: ConnLimits::new(&cfg),

@@ -370,7 +370,8 @@ impl Relay {
 
     /// The stored events with these IDs, in order (deleted ones skipped).
     pub async fn events(self: &Arc<Self>, ids: Vec<[u8; 32]>) -> Result<Vec<Event>, RelayError> {
-        self.read(move |c| store::events_by_id(c, &ids)).await
+        self.read(move |c| store::events_by_id(c, &ids, Timestamp::now()))
+            .await
     }
 
     /// The acceptance pipeline of guide 9.3. `raw` is the event object as received.

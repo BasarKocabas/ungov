@@ -998,10 +998,21 @@ mod tests {
             deliver(&mut s, &held).unwrap(),
             Ingested::Duplicate
         ));
-        // …until an answer frees a place: then it comes back as an invitation.
+        // …until an answer frees a place: then it comes back as an invitation. One answer
+        // releases one held wrap, the oldest, not all of them.
+        let later = invite("and another");
+        assert!(matches!(
+            deliver(&mut s, &later).unwrap(),
+            Ingested::Dropped
+        ));
+        assert_eq!(s.mls_invites_held(bob).unwrap(), 2);
         let first = s.mls_invites(bob).unwrap()[0].wrap_id;
         assert!(s.mls_invite_remove(bob, &first).unwrap());
-        assert_eq!(s.mls_invites_held(bob).unwrap(), 0);
+        assert_eq!(s.mls_invites_held(bob).unwrap(), 1);
+        assert!(matches!(
+            deliver(&mut s, &later).unwrap(),
+            Ingested::Duplicate
+        ));
         assert!(matches!(
             deliver(&mut s, &held).unwrap(),
             Ingested::Invite { .. }

@@ -258,7 +258,7 @@ pub fn query_bounded(
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    events_by_id(conn, &ids)
+    events_by_id(conn, &ids, now)
 }
 
 /// `(id, size of its raw text)` of the events [`query`] would return, newest first, stopping
@@ -306,13 +306,22 @@ pub fn query_refs(
         .collect())
 }
 
-/// The stored events with these IDs, in this order; ones deleted meanwhile are skipped.
-pub fn events_by_id(conn: &Connection, ids: &[[u8; 32]]) -> Result<Vec<Event>, DbError> {
-    let mut raw_of = conn.prepare_cached("SELECT raw FROM event WHERE id = ?")?;
+/// The stored events with these IDs, in this order; ones deleted or expired (NIP-40) since
+/// they were picked are skipped.
+pub fn events_by_id(
+    conn: &Connection,
+    ids: &[[u8; 32]],
+    now: Timestamp,
+) -> Result<Vec<Event>, DbError> {
+    let mut raw_of = conn.prepare_cached(
+        "SELECT raw FROM event WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)",
+    )?;
     let mut events = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(raw) = raw_of
-            .query_row([&id[..]], |r| r.get::<_, String>(0))
+            .query_row(params![&id[..], now.as_secs() as i64], |r| {
+                r.get::<_, String>(0)
+            })
             .optional()?
         else {
             continue;
