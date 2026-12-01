@@ -152,7 +152,7 @@ CREATE TABLE IF NOT EXISTS mls_pending (
   welcomes TEXT NOT NULL, PRIMARY KEY (identity_id, pending_ref)
 );
 -- Welcomes released for sending, waiting to be mined outside the daemon's lock
--- (`Core::welcome_next`): `placeholder` is the unmined wrap MDK was given (`groups::Peeler`),
+-- (`Core::welcome_next`): `placeholder` is the unmined wrap (`groups::seal_welcome`),
 -- `urls` JSON [inbox url…]. Never published as it is.
 CREATE TABLE IF NOT EXISTS group_welcome (
   id INTEGER PRIMARY KEY,
@@ -292,7 +292,7 @@ impl std::fmt::Debug for PendingCommit {
 pub struct ReleasedWelcome {
     pub id: i64,
     pub identity: i64,
-    /// The unmined wrap MDK was given (`groups::Peeler`).
+    /// The unmined wrap produced by `groups::seal_welcome`.
     pub placeholder: String,
     pub urls: Vec<String>,
 }

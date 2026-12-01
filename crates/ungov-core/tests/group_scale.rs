@@ -1,6 +1,6 @@
 //! Phase 6 acceptance: "A simulated 500-member group works; commit and welcome sizes and
 //! timings are recorded." Every member is a real MDK engine on its own encrypted database with
-//! our `Peeler`; key packages are kind 30443 events picked by `groups::select`; welcomes are
+//! MDK's `NostrMlsPeeler`; key packages are kind 30443 events picked by `groups::select`; welcomes are
 //! gift-wrapped by `dm::gift_wrap` as the daemon's miner does; group events go through the
 //! same Nostr parsing as `Core::group_process`. Relays are left out: what they add is size
 //! limits, checked against the measured sizes. Members are invited 20 at a time, the daemon's
@@ -13,7 +13,9 @@
 
 use std::time::{Duration, Instant};
 
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
+use cgka_traits::engine::{
+    CgkaEngine, CreateGroupRequest, OutboundWelcome, SendIntent, SendResult,
+};
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::GroupId;
@@ -50,10 +52,9 @@ fn received(raw: &[u8]) -> TransportMessage {
         .unwrap()
 }
 
-/// Gift-wrap a welcome placeholder as `WelcomePending::mine` does.
-fn mined(placeholder: &TransportMessage, pow: u8) -> Result<Event, ungov_core::Error> {
-    let p = Event::from_json(&placeholder.payload).unwrap();
-    let to = p.tags.public_keys().next().unwrap();
+/// Seal and gift-wrap an outbound welcome as `groups::seal_welcome` + `WelcomePending::mine` do.
+fn mined(keys: &Keys, welcome: &OutboundWelcome, pow: u8) -> Result<Event, ungov_core::Error> {
+    let (p, to) = groups::seal_welcome(keys, welcome)?;
     let seal = Event::from_json(&p.content).unwrap();
     let mut rng = || 0u64;
     ungov_core::dm::gift_wrap(&seal, &to, pow, now(), &mut rng)
@@ -160,12 +161,12 @@ impl Sim {
 
     /// Join each welcome as its member would, after gift-wrapping it. Returns the largest
     /// wrapped welcome and the join times.
-    async fn join(&mut self, welcomes: &[TransportMessage], added: &[usize]) -> (usize, Stats) {
+    async fn join(&mut self, welcomes: &[OutboundWelcome], added: &[usize]) -> (usize, Stats) {
         let mut stats = Stats::default();
         let mut largest = 0;
         let gid = self.gid.clone();
         for w in welcomes {
-            let wrap = mined(w, 0).expect("welcome gift wrap");
+            let wrap = mined(&self.keys[0], w, 0).expect("welcome gift wrap");
             largest = largest.max(wrap.as_json().len());
             let to = wrap.tags.public_keys().next().unwrap();
             let i = added
@@ -175,7 +176,8 @@ impl Sim {
                 .unwrap();
             let msg = received(wrap.as_json().as_bytes());
             let t = Instant::now();
-            let joined = self.engine(i).join_welcome(msg).await.unwrap();
+            let unsealed = groups::unseal_welcome(&self.keys[i], &msg).await.unwrap();
+            let joined = self.engine(i).join_welcome(msg, unsealed).await.unwrap();
             stats.add(t.elapsed());
             assert_eq!(joined, gid);
             self.joined.push(i);
@@ -440,7 +442,7 @@ async fn a_500_member_group() {
     };
     groups::welcomes_fit(&welcomes, RELAY_MAX_EVENT).expect("the invite's check passes");
     let t = Instant::now();
-    let wrap = mined(&welcomes[0], WRAP_POW).expect("welcome gift wrap");
+    let wrap = mined(&sim.keys[0], &welcomes[0], WRAP_POW).expect("welcome gift wrap");
     let size = wrap.as_json().len();
     let bits = ungov_proto::pow::required_bits(WRAP_POW, wrap.content.len());
     assert!(ungov_proto::pow::meets_for_size(&wrap, WRAP_POW));

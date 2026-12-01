@@ -4,13 +4,11 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};
-use cgka_traits::GroupRecoveryMessage;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
@@ -59,17 +57,8 @@ fn carried(payload: &EncryptedPayload, envelope: TransportEnvelope) -> Transport
 /// Hands MLS bytes through unchanged.
 struct PassThrough;
 
-#[async_trait]
 impl TransportPeeler for PassThrough {
-    async fn wrap_group_recovery(
-        &self,
-        _message: &GroupRecoveryMessage,
-        _recipient: &MemberId,
-    ) -> Result<TransportMessage, PeelerError> {
-        Err(PeelerError::Malformed("not used in the smoke test".into()))
-    }
-
-    async fn peel_group_message(
+    fn peel_group_message(
         &self,
         msg: &PreparedGroupMessage<'_>,
         _ctx: &GroupContextSnapshot,
@@ -85,21 +74,7 @@ impl TransportPeeler for PassThrough {
         })
     }
 
-    async fn peel_welcome(&self, msg: &TransportMessage) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::Welcome {
-                created_at: None,
-                bytes: msg.payload.clone(),
-                key_package_event_id: None,
-            },
-            origin: msg.clone(),
-        })
-    }
-
-    async fn wrap_group_message(
+    fn wrap_group_message(
         &self,
         payload: &EncryptedPayload,
         _ctx: &GroupContextSnapshot,
@@ -108,19 +83,6 @@ impl TransportPeeler for PassThrough {
             payload,
             TransportEnvelope::GroupMessage {
                 transport_group_id: vec![],
-            },
-        ))
-    }
-
-    async fn wrap_welcome(
-        &self,
-        payload: &EncryptedPayload,
-        recipient: &MemberId,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(carried(
-            payload,
-            TransportEnvelope::Welcome {
-                recipient: recipient.clone(),
             },
         ))
     }
@@ -176,7 +138,26 @@ async fn two_nostr_keys_share_a_group_on_encrypted_storage() {
         SendResult::FoundingGroupCreated { mut welcomes } => welcomes.remove(0),
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
-    bob.join_welcome(welcome).await.expect("bob joins");
+    let welcome_msg = carried(
+        &welcome.payload,
+        TransportEnvelope::Welcome {
+            recipient: welcome.recipient,
+        },
+    );
+    let unsealed = PeeledMessage {
+        id: welcome_msg.id.clone(),
+        group_id: None,
+        sender: None,
+        content: PeeledContent::Welcome {
+            created_at: None,
+            bytes: welcome_msg.payload.clone(),
+            key_package_event_id: None,
+        },
+        origin: welcome_msg.clone(),
+    };
+    bob.join_welcome(welcome_msg, unsealed)
+        .await
+        .expect("bob joins");
     assert_eq!(alice.members(&group_id).unwrap().len(), 2);
     assert_eq!(
         bob.self_id(),

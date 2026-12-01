@@ -8,7 +8,6 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cgka_engine::account_identity_proof::{
@@ -17,20 +16,18 @@ use cgka_engine::account_identity_proof::{
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::key_package::{KeyPackageRequirements, key_package_metadata};
 use cgka_engine::{Engine, EngineBuilder};
-use cgka_traits::GroupRecoveryMessage;
+use cgka_traits::SystemWallClock;
 use cgka_traits::app_components::{
     AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, decode_nostr_routing_v1,
     default_group_components, encode_nostr_routing_v1,
 };
 use cgka_traits::app_event::MarmotAppEvent;
-use cgka_traits::engine::{KeyPackage, SendResult, WelcomeMetadata};
+use cgka_traits::engine::{KeyPackage, OutboundWelcome, SendResult};
 use cgka_traits::engine_state::PendingStateRef;
-use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::PeeledMessage;
-use cgka_traits::peeler::{GroupMessageMetadata, PreparedGroupMessage, TransportPeeler};
-use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
+use cgka_traits::peeler::InboxSealer;
+use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use hkdf::Hkdf;
 use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
@@ -39,7 +36,9 @@ use nostr::types::Timestamp;
 use secrecy::{ExposeSecret, SecretBox};
 use sha2::Sha256;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
-use transport_nostr_peeler::{KIND_MARMOT_WELCOME_RUMOR, NostrMlsPeeler, NostrTransportEvent};
+use transport_nostr_peeler::{
+    KIND_MARMOT_WELCOME_RUMOR, NostrInboxSealer, NostrMlsPeeler, sealed_welcome_event_len,
+};
 
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -125,7 +124,7 @@ impl Mls {
                         .into_iter()
                         .chain([NOSTR_ROUTING_COMPONENT_ID, HISTORY_COMPONENT_ID]),
                 )
-                .peeler(Box::new(Peeler::new(keys.clone())))
+                .peeler(Box::new(NostrMlsPeeler::default()))
                 .build()
                 .map_err(|e| Error::Mls(e.to_string()))?;
             // A reopened account's groups stay closed until hydrated: without this every
@@ -356,9 +355,10 @@ pub fn queue_event(
 pub fn publish(
     store: &mut Store,
     identity: i64,
+    keys: &Keys,
     group: &GroupRow,
     msg: &TransportMessage,
-    staged: Option<(PendingStateRef, &[TransportMessage])>,
+    staged: Option<(PendingStateRef, &[OutboundWelcome])>,
     preset: Preset,
 ) -> Result<(), Error> {
     let event = Event::from_json(&msg.payload)
@@ -366,16 +366,13 @@ pub fn publish(
     if let Some((pending, welcomes)) = staged {
         let mut inboxes = Inboxes::new();
         for w in welcomes {
-            let to = Event::from_json(&w.payload)
-                .ok()
-                .and_then(|wrap| wrap.tags.public_keys().next());
-            if let Some(to) = to {
+            if let Ok(to) = PublicKey::from_slice(w.recipient.as_slice()) {
                 let mut inbox = store.inbox_relays(&to)?;
                 inbox.truncate(crate::dm::MAX_INBOXES);
                 inboxes.insert(to, inbox);
             }
         }
-        let welcomes = addressed(welcomes, &inboxes)?;
+        let welcomes = addressed(keys, welcomes, &inboxes)?;
         store.mls_pending_add(
             identity,
             pending.as_u64(),
@@ -392,6 +389,7 @@ pub fn publish(
 pub fn publish_result(
     store: &mut Store,
     identity: i64,
+    keys: &Keys,
     group: &GroupRow,
     result: &SendResult,
     preset: Preset,
@@ -404,6 +402,7 @@ pub fn publish_result(
         } => publish(
             store,
             identity,
+            keys,
             group,
             msg,
             Some((*pending, welcomes)),
@@ -411,11 +410,11 @@ pub fn publish_result(
         )
         .map(|()| None),
         SendResult::ApplicationMessage { msg, .. } => {
-            publish(store, identity, group, msg, None, preset)?;
+            publish(store, identity, keys, group, msg, None, preset)?;
             Ok(Some(msg.id.clone()))
         }
         SendResult::Proposal { msg } => {
-            publish(store, identity, group, msg, None, preset).map(|()| None)
+            publish(store, identity, keys, group, msg, None, preset).map(|()| None)
         }
         _ => Ok(None),
     }
@@ -605,19 +604,59 @@ pub fn tag_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Seal an unsealed MDK [`OutboundWelcome`] into the kind-444 rumor, NIP-59 seal, and unmined
+/// [`placeholder`] wrap; the real gift wrap is mined later outside the daemon's lock
+/// ([`WelcomePending::mine`]).
+pub fn seal_welcome(keys: &Keys, welcome: &OutboundWelcome) -> Result<(Event, PublicKey), Error> {
+    let metadata = welcome
+        .metadata
+        .as_ref()
+        .ok_or_else(|| Error::Mls("welcome without metadata".into()))?;
+    if !welcome.payload.aad.is_empty()
+        || welcome.payload.ciphertext.is_empty()
+        || metadata.relays.is_empty()
+    {
+        return Err(Error::Mls(
+            "welcome without bytes or relays, or with AAD".into(),
+        ));
+    }
+    let to = PublicKey::from_slice(welcome.recipient.as_slice())
+        .map_err(|_| Error::Mls("welcome recipient is not a public key".into()))?;
+    let now = crate::sync::engine::now_ms() / 1000;
+    let e = crate::vault::hex(metadata.key_package_event_id.as_slice());
+    let relays = metadata.relays.iter().map(|r| r.as_str());
+    let mut rumor = EventBuilder::new(
+        Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+        BASE64.encode(&welcome.payload.ciphertext),
+    )
+    .tags([Tag::custom("e", [e]), Tag::custom("relays", relays)])
+    .custom_created_at(Timestamp::from_secs(now))
+    .finalize_unsigned(keys.public_key());
+    rumor.ensure_id();
+    let seal = crate::dm::seal(keys, &rumor, &to)?;
+    Ok((placeholder(&seal, &to)?, to))
+}
+
+/// Open a received gift-wrapped Welcome for `keys` through MDK's Nostr inbox sealer.
+pub async fn unseal_welcome(keys: &Keys, msg: &TransportMessage) -> Result<PeeledMessage, Error> {
+    NostrInboxSealer::new(Arc::new(keys.clone()), Arc::new(SystemWallClock))
+        .unseal(msg)
+        .await
+        .map_err(|e| Error::Mls(e.to_string()))
+}
+
 /// Each welcome [`placeholder`] (as JSON) with its recipient's inbox relays: what
 /// [`queue_welcomes`] releases, kept as is while an invite's commit waits for its relay's OK.
 pub fn addressed(
-    welcomes: &[TransportMessage],
+    keys: &Keys,
+    welcomes: &[OutboundWelcome],
     inboxes: &Inboxes,
 ) -> Result<Vec<(String, Vec<String>)>, Error> {
     welcomes
         .iter()
         .map(|w| {
-            let wrap = Event::from_json(&w.payload)
-                .map_err(|_| Error::Mls("a welcome is not a Nostr event".into()))?;
-            let to = wrap.tags.public_keys().next();
-            let urls = to.and_then(|to| inboxes.get(&to)).into_iter().flatten();
+            let (wrap, to) = seal_welcome(keys, w)?;
+            let urls = inboxes.get(&to).into_iter().flatten();
             Ok((wrap.as_json(), urls.map(|u| u.to_string()).collect()))
         })
         .collect()
@@ -628,19 +667,24 @@ const NONCE_ROOM: usize = 128;
 
 /// Refuse if any welcome's gift wrap would be larger than `max` bytes (what relays accept,
 /// [`ungov_proto::MAX_BIG_EVENT`]). A welcome carries the group's ratchet tree, so it grows
-/// with the group (about 1 KB per member); the wrap's size depends only on the seal's length,
-/// so a trial wrap without PoW gives it. Run before an invite's commit is published.
-pub fn welcomes_fit(welcomes: &[TransportMessage], max: usize) -> Result<(), Error> {
+/// with the group (about 1 KB per member); [`sealed_welcome_event_len`] computes the wrap's
+/// serialized size directly from the unsealed welcome. Run before an invite's commit is published.
+pub fn welcomes_fit(welcomes: &[OutboundWelcome], max: usize) -> Result<(), Error> {
     const TOO_LARGE: Error =
         Error::Invalid("the group is too large for a welcome to reach new members");
-    let now = crate::sync::engine::now_ms() / 1000;
     for w in welcomes {
-        let (seal, to) = std::str::from_utf8(&w.payload)
-            .ok()
-            .and_then(unplaceholder)
-            .ok_or(Error::Mls("a welcome is not one of ours".into()))?;
-        let wrap = crate::dm::gift_wrap(&seal, &to, 0, now, &mut || 0).map_err(|_| TOO_LARGE)?;
-        if wrap.as_json().len() + NONCE_ROOM > max {
+        let Some(metadata) = &w.metadata else {
+            return Err(Error::Mls("welcome without metadata".into()));
+        };
+        if !w.payload.aad.is_empty()
+            || w.payload.ciphertext.is_empty()
+            || metadata.relays.is_empty()
+        {
+            return Err(Error::Mls(
+                "welcome without bytes or relays, or with AAD".into(),
+            ));
+        }
+        if sealed_welcome_event_len(w) + NONCE_ROOM > max {
             return Err(TOO_LARGE);
         }
     }
@@ -662,10 +706,10 @@ pub fn queue_welcomes(
     Ok(())
 }
 
-/// The unmined wrap [`Peeler`] gives MDK in place of a welcome gift wrap: kind 1059 with the
-/// recipient's `p` tag (MDK's transport DTO needs both), a NIP-70 `-` tag so no relay takes
-/// it, and the seal itself as content, signed by a throwaway key. It only ever waits in our
-/// encrypted store; [`WelcomePending::mine`] wraps the seal properly.
+/// The unmined wrap [`seal_welcome`] produces in place of a welcome gift wrap: kind 1059 with
+/// the recipient's `p` tag, a NIP-70 `-` tag so no relay takes it, and the seal itself as
+/// content, signed by a throwaway key. It only ever waits in our encrypted store;
+/// [`WelcomePending::mine`] wraps the seal properly.
 fn placeholder(seal: &Event, to: &PublicKey) -> Result<Event, Error> {
     EventBuilder::new(Kind::GiftWrap, seal.as_json())
         .tags([Tag::public_key(*to), Tag::protected()])
@@ -776,115 +820,6 @@ pub fn finish_welcome(
         }
         Ok(())
     })
-}
-
-/// MDK's Nostr peeler, except for welcomes: MDK's gift wrap is signed by a one-time key it
-/// hides, so it cannot carry the PoW our relays require on kind 1059. We seal the spec's kind
-/// 444 rumor ("Welcome delivery", as MDK builds it) and hand MDK a [`placeholder`]; the gift
-/// wrap is mined later, outside the daemon's lock ([`WelcomePending::mine`]).
-pub struct Peeler {
-    inner: NostrMlsPeeler,
-    keys: Keys,
-}
-
-impl Peeler {
-    pub fn new(keys: Keys) -> Self {
-        Self {
-            inner: NostrMlsPeeler::default().with_welcome_signer(keys.clone()),
-            keys,
-        }
-    }
-}
-
-fn wrap_failed(e: impl std::fmt::Display) -> PeelerError {
-    PeelerError::WrapFailed(e.to_string())
-}
-
-#[async_trait]
-impl TransportPeeler for Peeler {
-    fn prepare_group_message<'a>(
-        &self,
-        msg: &'a TransportMessage,
-    ) -> Result<PreparedGroupMessage<'a>, PeelerError> {
-        self.inner.prepare_group_message(msg)
-    }
-
-    async fn peel_group_message(
-        &self,
-        msg: &PreparedGroupMessage<'_>,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        self.inner.peel_group_message(msg, ctx).await
-    }
-
-    async fn peel_welcome(&self, msg: &TransportMessage) -> Result<PeeledMessage, PeelerError> {
-        self.inner.peel_welcome(msg).await
-    }
-
-    // shortcut: recovery wraps carry no PoW, so our relays refuse them; MDK group recovery is
-    // not used yet. Route it through a placeholder like welcomes if it ever is.
-    async fn wrap_group_recovery(
-        &self,
-        message: &GroupRecoveryMessage,
-        recipient: &MemberId,
-    ) -> Result<TransportMessage, PeelerError> {
-        self.inner.wrap_group_recovery(message, recipient).await
-    }
-
-    async fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        self.inner.wrap_group_message(payload, ctx).await
-    }
-
-    async fn wrap_group_message_with_metadata(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-        metadata: &GroupMessageMetadata,
-    ) -> Result<TransportMessage, PeelerError> {
-        self.inner
-            .wrap_group_message_with_metadata(payload, ctx, metadata)
-            .await
-    }
-
-    async fn wrap_welcome(
-        &self,
-        payload: &EncryptedPayload,
-        recipient: &MemberId,
-    ) -> Result<TransportMessage, PeelerError> {
-        self.inner.wrap_welcome(payload, recipient).await
-    }
-
-    async fn wrap_welcome_with_metadata(
-        &self,
-        payload: &EncryptedPayload,
-        recipient: &MemberId,
-        metadata: &WelcomeMetadata,
-    ) -> Result<TransportMessage, PeelerError> {
-        if !payload.aad.is_empty() || payload.ciphertext.is_empty() || metadata.relays.is_empty() {
-            return Err(wrap_failed("welcome without bytes or relays, or with AAD"));
-        }
-        let to = PublicKey::from_slice(recipient.as_slice()).map_err(wrap_failed)?;
-        let now = crate::sync::engine::now_ms() / 1000;
-        let e = crate::vault::hex(metadata.key_package_event_id.as_slice());
-        let relays = metadata.relays.iter().map(|r| r.as_str());
-        let mut rumor = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
-            BASE64.encode(&payload.ciphertext),
-        )
-        .tags([Tag::custom("e", [e]), Tag::custom("relays", relays)])
-        .custom_created_at(Timestamp::from_secs(now))
-        .finalize_unsigned(self.keys.public_key());
-        rumor.ensure_id();
-        let seal = crate::dm::seal(&self.keys, &rumor, &to).map_err(wrap_failed)?;
-        let wrap = placeholder(&seal, &to).map_err(wrap_failed)?;
-        NostrTransportEvent::from_nostr_event(&wrap)
-            .and_then(|ev| ev.to_transport_message())
-            .map_err(wrap_failed)
-    }
 }
 
 /// The `d` slot of the identity's key package: the one it already published, else 32 fresh
@@ -1051,8 +986,8 @@ mod tests {
             panic!("expected a founding group, got {created:?}");
         };
         let welcome = welcomes.remove(0);
-        // MDK holds the placeholder: no relay takes it (NIP-70) and it is never sent as is.
-        let placeholder = Event::from_json(&welcome.payload).unwrap();
+        // The unmined placeholder: no relay takes it (NIP-70) and it is never sent as is.
+        let (placeholder, _) = seal_welcome(&ka, &welcome).unwrap();
         assert_eq!(placeholder.kind, Kind::GiftWrap);
         assert!(placeholder.tags.iter().any(|t| t.as_slice() == ["-"]));
         assert!(unplaceholder(&placeholder.as_json()).is_some());
@@ -1075,14 +1010,15 @@ mod tests {
             welcomes_fit(std::slice::from_ref(&welcome), size),
             Err(Error::Invalid(_))
         ));
-        let welcome = NostrTransportEvent::from_nostr_event(&wrap)
+        let welcome = transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&wrap)
             .unwrap()
             .to_transport_message()
             .unwrap();
+        let unsealed = unseal_welcome(&kb, &welcome).await.unwrap();
         let joined = b
             .engine(2, &kb)
             .unwrap()
-            .join_welcome(welcome)
+            .join_welcome(welcome, unsealed)
             .await
             .unwrap();
         assert_eq!(joined, group);

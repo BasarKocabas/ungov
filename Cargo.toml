@@ -22,18 +22,19 @@ ungov-ipc = { path = "crates/ungov-ipc" }
 
 
 # Never "all-nips".
-# Git revisions, not crates.io (owner, 2026-11-27): the revisions MDK pins (tag marmotkit-v0.20.0-rc.2).
-# The URLs must match MDK's spelling exactly so the workspace resolves one `nostr`.
-nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["std", "os-rng", "nip44", "nip49", "nip59", "pow-multi-thread"] }
-cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
-cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
-storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
-transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "a3228a2c572f2c91bbc5948160bbe890f20888a2" }
+# MDK pins git `nostrdevkit/nostr` @ 4904ffb8; patched below to crates.io 0.45.8 so the workspace
+# keeps one `nostr` on the newest stable release (owner, 2026-12-01).
+nostr = { version = "=0.45.8", default-features = false, features = ["std", "os-rng", "nip44", "nip49", "nip59", "pow-multi-thread"] }
+# MDK release tag `v0.20.0` / `marmotkit-v0.20.0` (still git-only; crates.io `mdk-core` is 0.8.0).
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "7b5f842689ba62a9554a6bde7652249f94a94666" }
+cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "7b5f842689ba62a9554a6bde7652249f94a94666" }
+storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "7b5f842689ba62a9554a6bde7652249f94a94666" }
+transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "7b5f842689ba62a9554a6bde7652249f94a94666" }
 sha3 = { version = "=0.12.0", default-features = false }
 negentropy = "=0.5.3"
 base64 = { version = "=0.23.1", default-features = false }
-arti-client = "=0.48.0"
-tor-rtcompat = { version = "=0.48.0", default-features = false }
+arti-client = "=0.49.0"
+tor-rtcompat = { version = "=0.49.0", default-features = false }
 getrandom = { version = "=0.4.3", default-features = false }
 tokio = { version = "=1.54.1", default-features = false }
 tokio-tungstenite = { version = "=0.30.0", default-features = false }
@@ -89,3 +90,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.serde_json]
 opt-level = 3
+
+# Unify MDK's git `nostr` pin onto the newest crates.io release (owner, 2026-12-01).
+[patch."https://github.com/nostrdevkit/nostr"]
+nostr = "=0.45.8"

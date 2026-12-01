@@ -1028,7 +1028,7 @@ impl Core {
             groups::queue_welcomes(
                 &mut store,
                 identity,
-                &groups::addressed(&welcomes, &inboxes)?,
+                &groups::addressed(&keys, &welcomes, &inboxes)?,
             )?;
         }
         self.refresh_sync()?;
@@ -1109,6 +1109,7 @@ impl Core {
         groups::publish(
             &mut sync::engine::lock(&session.store),
             identity,
+            &keys,
             &group,
             &msg,
             Some((pending, &welcomes)),
@@ -1152,7 +1153,7 @@ impl Core {
             .map_err(|e| Error::Mls(e.to_string()))?;
         let epoch = engine.epoch(&gid).map_err(|e| Error::Mls(e.to_string()))?.0;
         let mut store = sync::engine::lock(&session.store);
-        let id = groups::publish_result(&mut store, identity, &group, &sent, preset)?;
+        let id = groups::publish_result(&mut store, identity, &keys, &group, &sent, preset)?;
         Ok((sent, id.map(|id| id.into_bytes()), epoch))
     }
 
@@ -1943,7 +1944,7 @@ impl Core {
             ready = ready || engine.has_queued_outbound_intents(&gid).unwrap_or(false);
             if ready
                 && let Err(e) =
-                    converge(engine, &session.store, identity, group, &gid, preset).await
+                    converge(engine, &session.store, identity, &keys, group, &gid, preset).await
             {
                 failed = failed.or(Some(e));
             }
@@ -1970,12 +1971,14 @@ impl Core {
         for auto in autos {
             if let Some(group) = groups::group_of(&groups, &auto.msg) {
                 let staged = Some((auto.pending, auto.welcomes.as_slice()));
-                groups::publish(&mut store, identity, group, &auto.msg, staged, preset)?;
+                groups::publish(
+                    &mut store, identity, &keys, group, &auto.msg, staged, preset,
+                )?;
             }
         }
         for msg in engine.drain_auto_proposals() {
             if let Some(group) = groups::group_of(&groups, &msg) {
-                groups::publish(&mut store, identity, group, &msg, None, preset)?;
+                groups::publish(&mut store, identity, &keys, group, &msg, None, preset)?;
             }
         }
         for event in engine.drain_events() {
@@ -2169,12 +2172,18 @@ impl Core {
                     })
                     .and_then(|e| e.to_transport_message().ok())
                     .ok_or(Error::BadDatabase)?;
-                let joined = engine.join_welcome(msg).await;
+                let joined = match groups::unseal_welcome(&keys, &msg).await {
+                    Ok(unsealed) => engine
+                        .join_welcome(msg, unsealed)
+                        .await
+                        .map_err(|e| Error::Mls(e.to_string())),
+                    Err(e) => Err(e),
+                };
                 let gid = match joined {
                     Ok(gid) => gid,
                     Err(e) => {
                         sync::engine::lock(&session.store).mls_invite_remove(identity, wrap_id)?;
-                        return Err(Error::Mls(e.to_string()));
+                        return Err(e);
                     }
                 };
                 // The welcome consumed this identity's key package, whatever happens next.
@@ -2480,6 +2489,7 @@ async fn converge(
     engine: &mut groups::MlsEngine,
     store: &sync::engine::SharedStore,
     identity: i64,
+    keys: &nostr::key::Keys,
     group: &store::GroupRow,
     gid: &cgka_traits::types::GroupId,
     preset: ungov_proto::policy::Preset,
@@ -2504,7 +2514,14 @@ async fn converge(
             failed = failed.or(Some(refused));
             continue;
         }
-        groups::publish_result(&mut sync::engine::lock(store), identity, group, r, preset)?;
+        groups::publish_result(
+            &mut sync::engine::lock(store),
+            identity,
+            keys,
+            group,
+            r,
+            preset,
+        )?;
         // A send MDK held back went out: our copy takes the kind 445's id (delivery).
         if let SendResult::ApplicationMessage {
             msg, app_event_id, ..

@@ -33,7 +33,6 @@ cgka-traits.workspace = true
 cgka-engine.workspace = true
 storage-sqlite.workspace = true
 transport-nostr-peeler.workspace = true
-async-trait.workspace = true
 
 [features]
 # INV-11: test-only entry points (an unchecked group app event). Never in release.

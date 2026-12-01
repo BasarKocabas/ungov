@@ -54,26 +54,26 @@ limits, history rule, invitation review, past groups and the 500-member simulati
   feature; a release build with it must fail (INV-11).
 
 ## Library API notes (pinned versions; R-4: check docs, not memory — context7 helps)
-- nostr 0.45.7 **from git** (`nostrdevkit/nostr` @ `4904ffb8`, MDK's pin; one `nostr` per workspace,
-  so keep the URL spelled as MDK spells it): no root re-exports. Import by module: `nostr::event::{Event, EventId, Kind, Tag,
+- nostr 0.45.8 (crates.io, patched onto MDK's git `nostrdevkit/nostr` pin via `[patch]` so the
+  workspace keeps one `nostr`): no root re-exports. Import by module: `nostr::event::{Event, EventId, Kind, Tag,
   EventBuilder, FinalizeEvent}`, `nostr::filter::{Filter, SingleLetterTag}`,
   `nostr::key::{Keys, PublicKey, SecretKey}`, `nostr::types::Timestamp`,
   `nostr::nips::nip19::ToBech32`. Sign with `.finalize(&keys)`. `as_json`/`from_json` are
   inherent methods. Empty tag-value set in a `Filter` matches nothing.
-- MDK (git `marmot-protocol/mdk` @ `a3228a2c`, tag `marmotkit-v0.20.0-rc.2`): only `cgka-traits`,
+- MDK (git `marmot-protocol/mdk` @ `7b5f8426`, tag `v0.20.0` / `marmotkit-v0.20.0`): only `cgka-traits`,
   `cgka-engine`, `storage-sqlite`, `transport-nostr-peeler`; its networking crates are banned in `deny.toml` (`transport-nostr-peeler`
   is protocol code, not banned). Never open `SqliteSharedStorage` (unencrypted, cross-identity). `EngineBuilder` →
-  `Engine` (`create_group`, `join_welcome`, `send`, `ingest`, `confirm_published`, `drain_events`); we
-  supply the `TransportPeeler` and sign the identity proof with the identity's `Keys`.
+  `Engine` (`create_group`, `join_welcome(msg, unsealed)`, `send`, `ingest`, `confirm_published`, `drain_events`); we
+  pass `NostrMlsPeeler::default()` for kind 445, seal/unseal welcomes outside the engine (`groups::seal_welcome`, `groups::unseal_welcome` via `NostrInboxSealer`), and sign the identity proof with the identity's `Keys`.
   `SqliteAccountStorage::open_encrypted(path, &SqlCipherKey)` takes a raw key. Example:
-  `crates/ungov-core/tests/mls_smoke.rs`; per-identity engines, key packages, the PoW-welcome `Peeler` wrapper and key package selection: `ungov-core/src/groups.rs`; create/invite/accept, publish-before-apply (`group_publish_check`) and the MDK driver loop (`group_process`: ingest, convergence passes incl. `deferred_peel_cutoff_delay_ms`, auto-publish, events): `ungov-core/src/lib.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
+  `crates/ungov-core/tests/mls_smoke.rs`; per-identity engines, key packages, welcome sealing/unsealing (`seal_welcome`, `unseal_welcome`, `welcomes_fit`) and key package selection: `ungov-core/src/groups.rs`; create/invite/accept, publish-before-apply (`group_publish_check`) and the MDK driver loop (`group_process`: ingest, convergence passes incl. `deferred_peel_cutoff_delay_ms`, auto-publish, events): `ungov-core/src/lib.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
   vendored OpenSSL; we link the system one).
-- rusqlite **0.40.2, held back** for arti-client (tor-dirmgr needs <0.41; one `sqlite3` link per
+- rusqlite **0.40.2, held back** for MDK `v0.20.0` (`storage-sqlite` / `cgka-engine` need `^0.40.1`, `<0.41`; Arti 0.49 widened to `<0.43`; one `sqlite3` link per
   workspace). RUSTSEC-2026-0459 is ignored in deny.toml + .cargo/audit.toml until then: at each
-  `/phase-start` check whether Arti allows >=0.41, and if so bump and drop both ignores.
+  `/phase-start` check whether MDK and Arti both allow >=0.41, and if so bump and drop both ignores.
   `u64` is not `FromSql` (use i64).
   SQLCipher via `bundled-sqlcipher` (needs `openssl-devel`).
-- arti-client 0.48: `ArtiTransport` owns a Tokio runtime for Arti and shuts it down on drop (Arti has no shutdown call); `connect` runs inside it. `DataStream` buffers writes, so flush after writing (tokio-tungstenite's
+- arti-client 0.49: `ArtiTransport` owns a Tokio runtime for Arti and shuts it down on drop (Arti has no shutdown call); `connect` runs inside it. `DataStream` buffers writes, so flush after writing (tokio-tungstenite's
   `send` does). Isolation = one `IsolationToken` per `IsolationKey`. Building the transport crate
   alone needs the `static-sqlite` feature (no system `libsqlite3` on Fedora).
 - iced 0.14 (replaced GPUI, which always links an HTTP client): `default-features = false`, Wayland
