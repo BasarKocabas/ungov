@@ -268,7 +268,7 @@ pub struct Store {
 }
 
 /// A staged group change waiting for its commit to be accepted (`mls_pending`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingCommit {
     pub identity: i64,
     pub pending_ref: u64,
@@ -277,14 +277,33 @@ pub struct PendingCommit {
     pub welcomes: Vec<(String, Vec<String>)>,
 }
 
+impl std::fmt::Debug for PendingCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingCommit")
+            .field("identity", &self.identity)
+            .field("pending_ref", &self.pending_ref)
+            .field("commit_id", &self.commit_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A welcome released for sending (`group_welcome`), not yet mined.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReleasedWelcome {
     pub id: i64,
     pub identity: i64,
     /// The unmined wrap MDK was given (`groups::Peeler`).
     pub placeholder: String,
     pub urls: Vec<String>,
+}
+
+impl std::fmt::Debug for ReleasedWelcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReleasedWelcome")
+            .field("id", &self.id)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A pending invitation: the gift wrap's ID and who sealed it.
@@ -298,7 +317,7 @@ pub struct Invite {
 }
 
 /// A decrypted group message: MDK's inner app event, with the transport message it came in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GroupMessage {
     pub group_id: Vec<u8>,
     pub message_id: Vec<u8>,
@@ -311,6 +330,17 @@ pub struct GroupMessage {
     pub created_at: u64,
     /// A chat message's channel id (`""`: the default channel); a kind 30078's `d` tag.
     pub channel: String,
+}
+
+impl std::fmt::Debug for GroupMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupMessage")
+            .field("epoch", &self.epoch)
+            .field("kind", &self.kind)
+            .field("created_at", &self.created_at)
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GroupMessage {
@@ -910,8 +940,8 @@ impl Store {
     }
 
     /// Everything else this store links to a group that ended under the delete rule: staged
-    /// commits, our kind 445s not yet sent, 445s waiting for MDK, a backfill request. `h` is
-    /// the group's tag (its 445s carry `["h", hex]`).
+    /// commits, our kind 445 outbox rows, 445s waiting for MDK, seen-ID reconciliation rows
+    /// and backfill state. `h` is the group's tag (its 445s carry `["h", hex]`).
     pub fn group_purge(
         &mut self,
         identity: i64,
@@ -924,8 +954,7 @@ impl Store {
             params![identity, group_id],
         )?;
         self.conn.execute(
-            "DELETE FROM outbox WHERE identity_id = ? AND class = 'groups' AND state = 'pending'
-             AND event_raw LIKE ?",
+            "DELETE FROM outbox WHERE identity_id = ? AND class = 'groups' AND event_raw LIKE ?",
             params![identity, tag],
         )?;
         self.conn.execute(
@@ -933,7 +962,15 @@ impl Store {
             params![identity, tag],
         )?;
         self.conn.execute(
+            "DELETE FROM group_seen WHERE identity_id = ? AND h = ?",
+            params![identity, h.as_slice()],
+        )?;
+        self.conn.execute(
             "DELETE FROM mls_backfill WHERE identity_id = ? AND nostr_group_id = ?",
+            params![identity, h.as_slice()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM mls_backfill_epoch WHERE identity_id = ? AND nostr_group_id = ?",
             params![identity, h.as_slice()],
         )?;
         Ok(())
@@ -3238,5 +3275,88 @@ mod tests {
                 failed: 0
             }
         );
+    }
+
+    #[test]
+    fn group_types_hide_sensitive_fields_in_debug() {
+        let secret_text = "group-secret-canary";
+        let secret_tag = "tag-secret-canary";
+        let secret_onion = "ws://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+        let msg = GroupMessage {
+            group_id: vec![1; 16],
+            message_id: vec![2; 32],
+            sender: vec![3; 32],
+            epoch: 4,
+            kind: 9,
+            tags: vec![vec!["x".into(), secret_tag.into()]],
+            content: secret_text.into(),
+            created_at: 100,
+            channel: String::new(),
+        };
+        let d = format!("{msg:?}");
+        assert!(!d.contains(secret_text), "{d}");
+        assert!(!d.contains(secret_tag), "{d}");
+
+        let pending = PendingCommit {
+            identity: 1,
+            pending_ref: 2,
+            group_id: vec![1; 16],
+            commit_id: EventId::from_byte_array([0x11; 32]),
+            welcomes: vec![(secret_text.into(), vec![secret_onion.into()])],
+        };
+        let d = format!("{pending:?}");
+        assert!(!d.contains(secret_text), "{d}");
+        assert!(!d.contains(secret_onion), "{d}");
+
+        let welcome = ReleasedWelcome {
+            id: 1,
+            identity: 1,
+            placeholder: secret_text.into(),
+            urls: vec![secret_onion.into()],
+        };
+        let d = format!("{welcome:?}");
+        assert!(!d.contains(secret_text), "{d}");
+        assert!(!d.contains(secret_onion), "{d}");
+    }
+
+    #[test]
+    fn group_purge_removes_seen_backfill_epoch_and_sent_outbox() {
+        use nostr::event::{FinalizeEvent, Tag};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 0).unwrap().id;
+        let url: OnionUrl = format!(
+            "ws://{}",
+            ungov_proto::OnionV3Addr::from_public_key([1; 32])
+        )
+        .parse()
+        .unwrap();
+        let r = s.relay_add(a, &url, true, true, false).unwrap();
+        let h1 = [0xaa; 32];
+        let h2 = [0xbb; 32];
+        let ev = |h: [u8; 32]| {
+            nostr::event::EventBuilder::new(Kind::Custom(445), "ct")
+                .tag(Tag::parse(["h", &crate::vault::hex(&h)]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        let e1 = ev(h1);
+        let e2 = ev(h2);
+        s.outbox_add(a, "groups", r, &e1, 0).unwrap();
+        let row = s.outbox_pending(a, "groups", r).unwrap()[0].id;
+        s.outbox_update(row, "sent", None, None, None).unwrap();
+        s.outbox_add(a, "groups", r, &e2, 0).unwrap();
+        assert!(s.group_seen_add(a, r, &h1, &e1).unwrap());
+        assert!(s.group_seen_add(a, r, &h2, &e2).unwrap());
+        assert!(s.mls_backfill_request(a, &h1, 3).unwrap());
+        assert!(s.mls_backfill_request(a, &h2, 3).unwrap());
+
+        s.group_purge(a, b"g1", &h1).unwrap();
+        assert!(!s.group_seen(a, r, &e1.id).unwrap());
+        assert!(s.group_seen(a, r, &e2.id).unwrap());
+        assert_eq!(s.event_delivery(a, &e1.id, "groups").unwrap(), None);
+        assert!(s.event_delivery(a, &e2.id, "groups").unwrap().is_some());
+        assert!(s.mls_backfill_request(a, &h1, 3).unwrap());
+        assert!(!s.mls_backfill_request(a, &h2, 3).unwrap());
     }
 }

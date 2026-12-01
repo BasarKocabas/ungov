@@ -1909,8 +1909,8 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
             let s = if n == 1 { "" } else { "s" };
             notes = notes.push(confirm_box(
                 format!(
-                    "Delete {n} message{s} of {gname} from this device? This can't be undone. \
-                     Other members' copies are not affected."
+                    "Delete {n} message{s} of \u{201c}{gname}\u{201d} from this device? This \
+                     can't be undone. Other members' copies are not affected."
                 ),
                 "Delete history",
                 Message::Groups(GroupMsg::Forget),
@@ -1921,8 +1921,8 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
         Some(Confirm::RemoveChannel) => {
             notes = notes.push(confirm_box(
                 format!(
-                    "Remove {} from the channel list? Members' devices keep the messages already \
-                     sent in it.",
+                    "Remove \u{201c}{}\u{201d} from the channel list? Members' devices keep the \
+                     messages already sent in it.",
                     channel_name(g, &c.place)
                 ),
                 "Remove channel",
@@ -2313,9 +2313,11 @@ fn members_view<'a>(
             list = list.push(
                 container(
                     column![
-                        label(format!("{who} stops receiving new messages. {then}"))
-                            .size(t::META)
-                            .line_height(t::LEADING),
+                        label(format!(
+                            "\u{201c}{who}\u{201d} stops receiving new messages. {then}"
+                        ))
+                        .size(t::META)
+                        .line_height(t::LEADING),
                         row![
                             button(label("Remove member"))
                                 .padding([t::S1, t::S3])
@@ -2390,7 +2392,7 @@ fn members_view<'a>(
             HistoryRule::Keep => "Under its rule, you keep its history under Past groups.",
         };
         body = body.push(confirm_box_members(
-            format!("Leave {gname}? You stop receiving its messages. {then}"),
+            format!("Leave \u{201c}{gname}\u{201d}? You stop receiving its messages. {then}"),
             p.busy,
             accent,
         ));
@@ -2405,7 +2407,12 @@ fn members_view<'a>(
     if let Some(e) = &p.error {
         body = body.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
-    pane(format!("Members of {gname}"), body, accent, p.busy)
+    pane(
+        format!("Members of \u{201c}{gname}\u{201d}"),
+        body,
+        accent,
+        p.busy,
+    )
 }
 
 fn confirm_box_members<'a>(words: String, busy: bool, accent: Color) -> Element<'a, Message> {

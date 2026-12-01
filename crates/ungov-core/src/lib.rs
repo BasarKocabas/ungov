@@ -1699,11 +1699,24 @@ impl Core {
             limit + 1,
         )?;
         // Oldest first: the one past the limit is the oldest.
-        let more = list.len() > limit;
+        let mut more = list.len() > limit;
         if more {
             list.remove(0);
         }
-        Ok((list, more))
+        // Keep the response under the text budget (always at least one message) so a hostile
+        // member cannot push a page past IPC's 1 MiB line limit.
+        let mut out = Vec::with_capacity(list.len());
+        let mut used = 0usize;
+        for m in list.into_iter().rev() {
+            if !out.is_empty() && used + m.content.len() > social::RESPONSE_TEXT {
+                more = true;
+                break;
+            }
+            used += m.content.len();
+            out.push(m);
+        }
+        out.reverse();
+        Ok((out, more))
     }
 
     /// Groups this identity left or was removed from under the keep rule, newest first.
@@ -2476,7 +2489,21 @@ async fn converge(
         .advance_convergence(gid)
         .await
         .map_err(|e| Error::Mls(e.to_string()))?;
+    let mut failed: Option<Error> = None;
     for r in &results {
+        if let SendResult::GroupEvolution {
+            welcomes, pending, ..
+        } = r
+            && !welcomes.is_empty()
+            && groups::welcomes_fit(welcomes, ungov_proto::MAX_BIG_EVENT).is_err()
+        {
+            let refused = match engine.publish_failed(*pending).await {
+                Ok(()) => Error::Invalid("a held-back invite was too large to send"),
+                Err(e) => Error::Mls(e.to_string()),
+            };
+            failed = failed.or(Some(refused));
+            continue;
+        }
         groups::publish_result(&mut sync::engine::lock(store), identity, group, r, preset)?;
         // A send MDK held back went out: our copy takes the kind 445's id (delivery).
         if let SendResult::ApplicationMessage {
@@ -2505,7 +2532,7 @@ async fn converge(
                 .map_err(|e| Error::Mls(e.to_string()))?;
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// Relay reads to wait for (each yields how many events came back).
@@ -3143,5 +3170,54 @@ mod tests {
         assert!(files >= 3, "expected vault.json, main.db and its WAL");
         drop(store);
         drop(core);
+    }
+
+    #[test]
+    fn group_messages_respects_response_text_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(dir.path()).unwrap();
+        core.create(&SecretString::from("pw"), vault::FLOOR)
+            .unwrap();
+        let id = core.identity_create(None).unwrap().id;
+        let gid = b"budget-group";
+        {
+            let mut store = core.store().unwrap();
+            store.group_past_add(id, gid, "budget", true, 1000).unwrap();
+            let payload = "x".repeat(dm::MAX_TEXT);
+            for i in 0u64..12 {
+                let mut mid = [0u8; 32];
+                mid[..8].copy_from_slice(&i.to_be_bytes());
+                store
+                    .group_message_add(
+                        id,
+                        &store::GroupMessage {
+                            group_id: gid.to_vec(),
+                            message_id: mid.to_vec(),
+                            sender: vec![1; 32],
+                            epoch: 1,
+                            kind: 9,
+                            tags: Vec::new(),
+                            content: payload.clone(),
+                            created_at: 100 + i,
+                            channel: String::new(),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let (p1, more1) = core.group_messages(id, gid, None, None, 100).unwrap();
+        assert!(more1);
+        assert_eq!(p1.len(), 8);
+        assert!(p1.iter().map(|m| m.content.len()).sum::<usize>() <= social::RESPONSE_TEXT);
+        assert_eq!(p1.first().unwrap().created_at, 104);
+        assert_eq!(p1.last().unwrap().created_at, 111);
+
+        let cur = p1.first().unwrap().cursor();
+        let (p2, more2) = core.group_messages(id, gid, None, Some(&cur), 100).unwrap();
+        assert!(!more2);
+        assert_eq!(p2.len(), 4);
+        assert_eq!(p2.first().unwrap().created_at, 100);
+        assert_eq!(p2.last().unwrap().created_at, 103);
     }
 }

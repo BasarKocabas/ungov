@@ -209,6 +209,7 @@ impl Engine {
             }
             for (relay_id, (relay, mut hs)) in on {
                 hs.sort_unstable();
+                hs.dedup();
                 want_groups.insert(
                     (identity.id, relay_id, hs.clone()),
                     (identity.pubkey, relay, hs),

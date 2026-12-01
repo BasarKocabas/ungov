@@ -440,15 +440,21 @@ pub fn routing(engine: &MlsEngine, gid: &GroupId) -> Result<GroupRow, Error> {
         .map_err(|e| Error::Mls(e.to_string()))?
         .ok_or_else(|| Error::Mls("the group has no Nostr routing".into()))?;
     let routing = decode_nostr_routing_v1(&bytes).map_err(Error::Mls)?;
+    let mut relays = Vec::new();
+    for u in &routing.relays {
+        if let Ok(url) = u.trim_end_matches('/').parse()
+            && !relays.contains(&url)
+        {
+            relays.push(url);
+            if relays.len() == MAX_GROUP_RELAYS {
+                break;
+            }
+        }
+    }
     Ok(GroupRow {
         group_id: gid.as_slice().to_vec(),
         nostr_group_id: routing.nostr_group_id,
-        relays: routing
-            .relays
-            .iter()
-            .filter_map(|u| u.trim_end_matches('/').parse().ok())
-            .take(MAX_GROUP_RELAYS)
-            .collect(),
+        relays,
     })
 }
 
