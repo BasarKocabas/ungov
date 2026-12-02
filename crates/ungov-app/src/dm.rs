@@ -37,6 +37,7 @@ pub struct Messages {
 }
 
 /// Someone else, sanitised.
+#[derive(Clone)]
 pub struct Who {
     pub npub: String,
     pub name: Option<String>,

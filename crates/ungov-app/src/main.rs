@@ -4,6 +4,7 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("INV-11: the `dev` feature must never be enabled in a release build");
 
+mod communities;
 mod dm;
 mod feed;
 mod fonts;
@@ -138,6 +139,8 @@ struct Home {
     messages: dm::Messages,
     /// Belongs to the active identity, as `messages`.
     groups: groups::Groups,
+    /// Belongs to the active identity, as `messages` and `groups`.
+    communities: communities::Communities,
     relays: relays::Relays,
     manage: ident::Manage,
     /// Where Esc returns to from Identities.
@@ -158,12 +161,13 @@ impl Home {
     }
 }
 
-/// The rail's tabs (guide 12.2). Communities joins in phase 7.
+/// The rail's tabs (guide 12.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Home,
     Messages,
     Groups,
+    Communities,
     Discover,
     Relays,
     Settings,
@@ -172,10 +176,11 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 7] = [
         Tab::Home,
         Tab::Messages,
         Tab::Groups,
+        Tab::Communities,
         Tab::Discover,
         Tab::Relays,
         Tab::Settings,
@@ -186,6 +191,7 @@ impl Tab {
             Tab::Home => "Home",
             Tab::Messages => "Messages",
             Tab::Groups => "Groups",
+            Tab::Communities => "Communities",
             Tab::Discover => "Discover",
             Tab::Relays => "Relays",
             Tab::Settings => "Settings",
@@ -226,6 +232,7 @@ enum Message {
     Feed(feed::FeedMsg),
     Discover(feed::FeedMsg),
     Groups(groups::GroupMsg),
+    Communities(communities::CommunityMsg),
     Tab(Tab),
     ToggleSwitcher,
     CloseSwitcher,
@@ -588,6 +595,9 @@ impl App {
         if home.tab == Tab::Groups {
             return self.groups_refresh();
         }
+        if home.tab == Tab::Communities {
+            return self.communities_refresh();
+        }
         if home.tab != Tab::Messages {
             return Task::none();
         }
@@ -821,6 +831,7 @@ impl App {
                     switcher_open,
                     messages,
                     group_state,
+                    community_state,
                     relay_tab,
                     feed_state,
                     discover,
@@ -835,6 +846,7 @@ impl App {
                         h.switcher_open,
                         std::mem::take(&mut h.messages),
                         std::mem::take(&mut h.groups),
+                        std::mem::take(&mut h.communities),
                         std::mem::take(&mut h.relays),
                         std::mem::take(&mut h.feed),
                         std::mem::replace(&mut h.discover, feed::Feed::discover()),
@@ -849,6 +861,7 @@ impl App {
                         false,
                         dm::Messages::default(),
                         groups::Groups::default(),
+                        communities::Communities::default(),
                         relays::Relays::default(),
                         feed::Feed::default(),
                         feed::Feed::discover(),
@@ -871,24 +884,44 @@ impl App {
                 let id = identities.get(active).map(|i| i.id);
                 // The chosen identity is kept, so its conversation and draft are too; a vanished
                 // one takes them with it.
-                let (messages, mut group_state, relay_tab, mut feed_state, discover) =
-                    if id == chosen {
-                        (messages, group_state, relay_tab, feed_state, discover)
-                    } else {
-                        (
-                            Default::default(),
-                            Default::default(),
-                            Default::default(),
-                            Default::default(),
-                            feed::Feed::discover(),
-                        )
-                    };
+                let (
+                    messages,
+                    mut group_state,
+                    mut community_state,
+                    relay_tab,
+                    mut feed_state,
+                    discover,
+                ) = if id == chosen {
+                    (
+                        messages,
+                        group_state,
+                        community_state,
+                        relay_tab,
+                        feed_state,
+                        discover,
+                    )
+                } else {
+                    (
+                        Default::default(),
+                        Default::default(),
+                        Default::default(),
+                        Default::default(),
+                        Default::default(),
+                        feed::Feed::discover(),
+                    )
+                };
                 // A refresh may have been in flight for the old screen; ask again.
                 feed_state.loading = false;
                 group_state.loading = false;
                 group_state.channels_loading = false;
                 if let Some(c) = &mut group_state.chat {
                     c.loading = false;
+                }
+                community_state.loading = false;
+                community_state.detail_loading = false;
+                community_state.posts_loading = false;
+                if let communities::Pane::Thread(th) = &mut community_state.pane {
+                    th.loading = false;
                 }
                 self.screen = Screen::Home(Box::new(Home {
                     identities,
@@ -899,6 +932,7 @@ impl App {
                     switcher_open,
                     messages,
                     groups: group_state,
+                    communities: community_state,
                     relays: relay_tab,
                     manage,
                     back,
@@ -917,7 +951,11 @@ impl App {
                 };
                 // A send in flight keeps its identity and conversation, so a failure can put
                 // the text back where it was written.
-                if home.messages.sending() || home.groups.busy() || home.posting() {
+                if home.messages.sending()
+                    || home.groups.busy()
+                    || home.communities.busy()
+                    || home.posting()
+                {
                     return Task::none();
                 }
                 if i >= home.identities.len() {
@@ -929,6 +967,7 @@ impl App {
                 home.switcher_open = false;
                 home.messages = dm::Messages::default();
                 home.groups = groups::Groups::default();
+                home.communities = communities::Communities::default();
                 home.relays = relays::Relays::default();
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
@@ -982,6 +1021,8 @@ impl App {
                         home.feed.posted = None;
                     } else if home.tab == Tab::Groups {
                         home.groups.back();
+                    } else if home.tab == Tab::Communities {
+                        home.communities.back();
                     } else if home.tab == Tab::Settings {
                         // A wipe already sent can't be called back.
                         if !home.settings.wiping() {
@@ -1657,6 +1698,7 @@ impl App {
             }
             Message::Ident(m) => self.ident_update(m),
             Message::Groups(m) => self.groups_update(m),
+            Message::Communities(m) => self.communities_update(m),
             Message::IdentityPass(Typed(s)) => {
                 if let Screen::Home(home) = &mut self.screen
                     && let Some(p) = &mut home.manage.panel
@@ -1673,6 +1715,7 @@ impl App {
                 // Nothing of the identity may be on its way (a like or deletion mines too).
                 let blocked = home.messages.sending()
                     || home.groups.busy()
+                    || home.communities.busy()
                     || home.posting()
                     || !home.feed.busy.is_empty()
                     || !home.discover.busy.is_empty();
@@ -2009,7 +2052,11 @@ fn rail(home: &Home) -> Element<'_, Message> {
                     .padding(t::S2)
                     .style(t::rail_item(is_active, ident.hue))
                     .on_press_maybe(
-                        (!home.messages.sending() && !home.posting()).then_some(Message::Select(i)),
+                        (!home.messages.sending()
+                            && !home.groups.busy()
+                            && !home.communities.busy()
+                            && !home.posting())
+                        .then_some(Message::Select(i)),
                     ),
             );
         }
@@ -2092,6 +2139,12 @@ fn body(home: &Home) -> Element<'_, Message> {
         },
         (Tab::Groups, _) => match home.identities.get(home.active) {
             Some(me) => return groups::view(&home.groups, me, home.accent()),
+            None => hint(
+                "Create an identity first: open the identity switcher, then Manage identities.",
+            ),
+        },
+        (Tab::Communities, _) => match home.identities.get(home.active) {
+            Some(me) => return communities::view(&home.communities, me, home.accent()),
             None => hint(
                 "Create an identity first: open the identity switcher, then Manage identities.",
             ),
@@ -2327,6 +2380,24 @@ mod tests {
         let _ = app.update(Message::Identities(0, Ok(vec![info(2), info(1), info(3)])));
         let h = home(&app);
         assert_eq!((h.identities[h.active].id, h.tab), (2, Tab::Relays));
+    }
+
+    #[test]
+    fn communities_tab_resets_on_switch_and_blocks_while_busy() {
+        let mut app = app_on_home();
+        assert_eq!(Tab::ALL[3], Tab::Communities);
+        let _ = app.update(Message::Tab(Tab::Communities));
+        assert_eq!(home(&app).tab, Tab::Communities);
+        home_mut(&mut app).communities.selected = Some("34550:aa:rust".into());
+        home_mut(&mut app).communities.compose.sending = true;
+        // Busy community action blocks switching identity.
+        let _ = app.update(Message::Select(1));
+        assert_eq!(home(&app).active, 0);
+        // Once idle, switching resets community state so nothing carries over.
+        home_mut(&mut app).communities.compose.sending = false;
+        let _ = app.update(Message::Select(1));
+        assert_eq!(home(&app).active, 1);
+        assert!(home(&app).communities.selected.is_none());
     }
 
     #[test]
@@ -2955,10 +3026,14 @@ mod tests {
         ));
         assert!(matches!(
             shortcut(press(ch("4"), ctrl)),
+            Some(Message::Tab(Tab::Communities))
+        ));
+        assert!(matches!(
+            shortcut(press(ch("5"), ctrl)),
             Some(Message::Tab(Tab::Discover))
         ));
         assert!(matches!(
-            shortcut(press(ch("6"), ctrl)),
+            shortcut(press(ch("7"), ctrl)),
             Some(Message::Tab(Tab::Settings))
         ));
         assert!(matches!(
@@ -2966,7 +3041,7 @@ mod tests {
             Some(Message::Lock)
         ));
         assert!(shortcut(event(ch("l"), ctrl, true)).is_none());
-        assert!(shortcut(press(ch("7"), ctrl)).is_none());
+        assert!(shortcut(press(ch("8"), ctrl)).is_none());
         assert!(shortcut(press(ch("0"), ctrl)).is_none());
         assert!(shortcut(press(ch("1"), keyboard::Modifiers::empty())).is_none());
         assert!(matches!(

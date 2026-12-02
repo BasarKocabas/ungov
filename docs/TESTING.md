@@ -255,3 +255,14 @@ It checks:
 6. Cross-identity refusal (INV-6) and restart persistence.
 
 Record the date, commit, pass/fail summary, and timings in `docs/DECISIONS.md` (Measurements).
+
+---
+
+# Look and feel: the Communities tab (phase 7)
+
+**Scripted seed:** `scripts/ui-communities.sh` makes three throwaway daemons over real Tor
+(Alice, Bob, Carol), seeds a joined public community ("Rust & Tor": approved post, reported
+post with markup and a bidi override, 5-deep nested thread, followed-first vote) and a
+discovered unjoined community ("Linux Kernel"), then opens `ungov-app` as Alice. What to check
+is printed before the window opens; only look and feel is for the owner to judge. `SEED_ONLY=1`
+seeds and prints Alice's state without opening the window.
