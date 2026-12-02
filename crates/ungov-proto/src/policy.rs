@@ -10,6 +10,7 @@ pub const ALLOWED_KINDS: &[u16] = &[
     1,     // text note or reply
     5,     // deletion request
     7,     // reaction
+    20,    // picture post (NIP-68)
     445,   // MLS group event
     1059,  // gift wrap
     1111,  // comment
@@ -18,6 +19,7 @@ pub const ALLOWED_KINDS: &[u16] = &[
     10000, // mute list
     10002, // relay list
     10050, // DM inbox relay list
+    10063, // Blossom media server list (NIP-B7 / BUD-03)
     30000, // follow-set backup
     30443, // MLS key package
     34550, // community definition
@@ -87,9 +89,9 @@ mod tests {
     #[test]
     fn allowlist_and_never_bare_do_not_overlap() {
         assert!(NEVER_BARE_KINDS.iter().all(|k| !kind_allowed(*k)));
-        assert!(kind_allowed(1) && kind_allowed(1059));
-        // old leaky DMs, public follow lists, zaps, relay auth (never stored)
-        assert!([4, 3, 9735, 22242].iter().all(|k| !kind_allowed(*k)));
+        assert!(kind_allowed(1) && kind_allowed(20) && kind_allowed(1059) && kind_allowed(10063));
+        // old leaky DMs, public follow lists, zaps, relay auth, Blossom auth (never stored)
+        assert!([4, 3, 9735, 22242, 24242].iter().all(|k| !kind_allowed(*k)));
     }
 
     #[test]

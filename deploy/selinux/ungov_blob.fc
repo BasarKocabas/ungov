@@ -1,0 +1,2 @@
+/usr/local/bin/ungov-blobd	--	gen_context(system_u:object_r:ungov_blobd_exec_t,s0)
+/run/ungov-blob(/.*)?		gen_context(system_u:object_r:ungov_blob_sock_t,s0)

@@ -4,11 +4,12 @@
 //! `verify_signature` directly (INV-5, INV-10); this crate adds only what the
 //! `nostr` crate does not have.
 
+pub mod media;
 pub mod onion;
 pub mod policy;
 pub mod pow;
 
-pub use onion::{OnionUrl, OnionUrlError, OnionV3Addr};
+pub use onion::{OnionBlobUrl, OnionHttpBase, OnionUrl, OnionUrlError, OnionV3Addr};
 
 /// Largest group event (kind 445) or gift wrap (kind 1059) relays accept and clients read:
 /// what Marmot `transports/nostr.md` says group and inbox relays SHOULD take, enough for a

@@ -416,11 +416,52 @@ async fn disallowed_kinds_are_rejected() {
     let h = Harness::new(|_| {});
     let mut c = h.client().await;
     let k = Keys::generate();
-    for kind in [4, 14, 444, 9735] {
+    for kind in [4, 14, 15, 444, 9735, 24242] {
         let (ok, msg) = c.publish(&note(&k, kind, "", vec![])).await;
         assert!(!ok);
         assert_eq!(prefix(&msg), "blocked", "kind {kind}");
     }
+}
+
+#[tokio::test]
+async fn media_kinds_20_and_10063_are_accepted() {
+    let h = Harness::new(|_| {});
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    let pic = note(
+        &k,
+        20,
+        "caption",
+        vec![Tag::parse(["title", "hello"]).unwrap()],
+    );
+    assert!(c.publish(&pic).await.0);
+
+    let list1 = note(
+        &k,
+        10063,
+        "",
+        vec![Tag::parse(["server", "http://a.onion"]).unwrap()],
+    );
+    assert!(c.publish(&list1).await.0);
+    // Replaceable: newer 10063 replaces older.
+    let list2 = EventBuilder::new(Kind::Custom(10063), "")
+        .tags([Tag::parse(["server", "http://b.onion"]).unwrap()])
+        .custom_created_at(Timestamp::from_secs(list1.created_at.as_secs() + 10))
+        .finalize(&k)
+        .unwrap();
+    assert!(c.publish(&list2).await.0);
+
+    let got = c
+        .req(
+            "m",
+            vec![json!({"kinds": [20, 10063], "authors": [k.public_key().to_hex()]})],
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = got.iter().map(|e| e.id).collect();
+    assert!(ids.contains(&pic.id));
+    assert!(ids.contains(&list2.id));
+    assert!(!ids.contains(&list1.id));
 }
 
 #[tokio::test]

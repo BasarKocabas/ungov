@@ -1,0 +1,37 @@
+[listen]
+unix_socket = "/run/ungov-blob/blob.sock"
+admin_socket = "/run/ungov-blob-admin/admin.sock"
+
+[storage]
+dir = "/var/lib/ungov-blob"
+
+[server]
+# This blob server's v3 onion address (tor's hostname file). Required to start:
+# used for BUD-11 `server` tag validation and Blob Descriptor `url` generation.
+# onion = "<56 characters>.onion"
+
+[limits]
+max_blob_bytes = 8388608
+max_total_bytes = 10737418240
+max_connections = 128
+header_timeout_secs = 15
+transfer_timeout_secs = 120
+max_auth_header_bytes = 8192
+max_auth_tags = 16
+require_upload_auth = true
+require_get_auth = false
+allowed_mime_types = ["image/jpeg", "image/png", "image/webp", "application/octet-stream"]
+allowed_upload_pubkeys = []
+
+[pow]
+# NIP-13 PoW bits required on BUD-11 kind 24242 upload authorization tokens (0..=24).
+upload_min_bits = 16
+
+[rate]
+uploads_per_key_per_hour = 60
+upload_bytes_per_conn_per_min = 16777216
+upload_bytes_per_server_per_hour = 1073741824
+download_bytes_per_conn_per_min = 33554432
+
+[retention]
+days = 90

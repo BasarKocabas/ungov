@@ -122,3 +122,53 @@ sudo systemctl daemon-reload
 # Kept until you delete them: /var/lib/ungov-relay (data), /var/lib/tor/ungov_relay (onion key),
 # /etc/ungov-relay (config), and the ungov-relay user (sudo userdel ungov-relay).
 ```
+
+> **Upgrading from Phase 7:** add kinds `20` (picture posts) and `10063` (Blossom server lists)
+> to `[policy].allowed_kinds` in `/etc/ungov-relay/relay.toml` so media events are accepted.
+
+---
+
+# Running an ungov Blossom blob server (`ungov-blobd`)
+
+The blob server (`ungov-blobd` + `blobctl`) mirrors the relay's deployment model: a dedicated
+unprivileged user (`ungov-blob`), Unix sockets only (`PrivateNetwork=yes`,
+`RestrictAddressFamilies=AF_UNIX`), its own SELinux domain (`ungov_blobd_t`), and its own v3 onion
+service behind the system `tor` daemon.
+
+### Quick install on Fedora 44
+
+```sh
+./deploy/check-blob-local.sh
+```
+
+The script builds release `ungov-blobd` and `blobctl`, installs `deploy/tor/ungov-blob.conf`,
+`deploy/systemd/ungov-blobd.service`, `deploy/sysusers.d/ungov-blob.conf`,
+`deploy/tmpfiles.d/ungov-blob.conf`, and `deploy/selinux/ungov_blob.{te,fc}`, writes tor's
+generated `.onion` hostname into `/etc/ungov-blob/blob.toml` (`[server].onion`), starts
+`ungov-blobd`, and checks `blobctl stats` and SELinux denials.
+
+### Operate (`blobctl`)
+
+```sh
+sudo -u ungov-blob blobctl stats
+sudo -u ungov-blob blobctl ban-key <pubkey-or-npub> --reason "spam"
+sudo -u ungov-blob blobctl unban-key <pubkey-or-npub>
+sudo -u ungov-blob blobctl ban-hash <64-char-sha256> --reason "illegal"
+sudo -u ungov-blob blobctl unban-hash <64-char-sha256>
+sudo -u ungov-blob blobctl delete-blob <64-char-sha256>
+sudo -u ungov-blob blobctl set pow.upload_min_bits 18
+```
+
+### Remove
+
+```sh
+sudo systemctl disable --now ungov-blobd
+sudo rm /etc/tor/torrc.d/ungov-blob.conf && sudo systemctl restart tor
+sudo rm -rf /run/ungov-blob /run/ungov-blob-admin
+sudo semodule -r ungov_blob
+sudo rm /etc/systemd/system/ungov-blobd.service /usr/lib/tmpfiles.d/ungov-blob.conf \
+        /usr/lib/sysusers.d/ungov-blob.conf /usr/local/bin/ungov-blobd /usr/local/bin/blobctl
+sudo systemctl daemon-reload
+# Kept until you delete them: /var/lib/ungov-blob (data), /var/lib/tor/ungov_blob (onion key),
+# /etc/ungov-blob (config), and the ungov-blob user (sudo userdel ungov-blob).
+```

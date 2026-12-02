@@ -1,6 +1,6 @@
 # Media Design (Phase 8 — Section 11.5)
 
-**Status:** Draft — **human approval required before implementation** ([`docs/IMPLEMENTATION_GUIDE.md`](IMPLEMENTATION_GUIDE.md) section 11.5 and Phase 8).
+**Status:** Approved (owner, 2026-12-02) — ([`docs/IMPLEMENTATION_GUIDE.md`](IMPLEMENTATION_GUIDE.md) section 11.5 and Phase 8).
 
 This document turns the five-line outline in `docs/IMPLEMENTATION_GUIDE.md` section 11.5 into a complete, buildable specification for hash-addressed media in `ungov`: onion Blossom blob servers, metadata-stripped image uploads, user-controlled downloads, Marmot encrypted group media, encrypted local caching, IPC handoff, desktop UI / CLI, and acceptance criteria.
 
@@ -385,13 +385,13 @@ Two findings from Phase 6 manual Tor runs ([`DECISIONS.md`](DECISIONS.md) 2026-1
 
 *Note:* `hyper 1.13.0` is already pinned in the root `Cargo.toml` (`default-features = false`); we enable `["client", "http1"]` in `ungov-core` and `["server", "http1"]` in `ungov-blob` without adding `hyper-util`.
 
-### 11.2 Decisions Requiring Owner Approval (R-7)
+### 11.2 Owner Decisions (Resolved 2026-12-02)
 
-1. **Approve `docs/MEDIA_DESIGN.md` overall** (to unlock Phase 8 implementation).
-2. **Blossom BUD-11 (`kind:24242`) vs P-3:** Confirm that BUD-11 Blossom auth (with per-`(blob, server)` ephemeral upload keys by default and `server`-scoped tokens) is approved alongside P-3's ban on NIP-96/98.
-3. **DM kind `15` (`aes-gcm`) scope:** Include NIP-17 kind `15` encrypted DM images in Phase 8 (adds `aes-gcm` pin), or defer DM attachments to Later and keep Phase 8 focused on public media (`kind:20`/`1`/`1111`/`0`) + Marmot encrypted group media (`encrypted-media-v2` + optional group avatar)?
-4. **`ungov-app` display decoding:** Approve `ungov-cored`-re-encoded PNG/JPEG over single `<1 MiB` IPC + minimal `png`/`zune-jpeg` in `ungov-app` (fast, compact), or prefer zero codec crates in `ungov-app` via chunked raw RGBA?
-5. **Deferred Phase 6 Tor-run transport fixes (§10):** Include in Phase 8 (recommended — small, self-contained task) or track separately?
+1. **Overall approval:** `docs/MEDIA_DESIGN.md` approved (owner, 2026-12-02).
+2. **Blossom BUD-11 (`kind:24242`) vs P-3:** Approved — P-3's ban on NIP-96/98 remains strictly enforced; Blossom uses BUD-11 (`kind:24242`) with per-`(blob, server)` ephemeral upload keys by default and `server`-scoped tokens.
+3. **DM kind `15` (`aes-gcm`) scope:** Included in Phase 8 (Task 4, alongside Marmot encrypted group media; `thumb` forbidden to prevent AES-GCM nonce reuse).
+4. **`ungov-app` display decoding:** Approved — `ungov-cored`-re-encoded PNG/JPEG over single `<1 MiB` IPC + pure-Rust `png`/`zune-jpeg` in `ungov-app` (`iced/image-without-codecs`).
+5. **Deferred Phase 6 Tor-run transport fixes (§10):** Included in Phase 8 (Task 5).
 
 ---
 

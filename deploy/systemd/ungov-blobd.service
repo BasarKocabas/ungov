@@ -1,0 +1,29 @@
+# Install as /etc/systemd/system/ungov-blobd.service (docs/OPERATOR.md).
+[Unit]
+Description=ungov Blossom blob server
+Documentation=file:///usr/local/share/doc/ungov/OPERATOR.md
+Before=tor.service
+
+[Service]
+Type=simple
+User=ungov-blob
+Group=ungov-blob
+ExecStart=/usr/local/bin/ungov-blobd --config /etc/ungov-blob/blob.toml
+Restart=on-failure
+StateDirectory=ungov-blob
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+
+# The blob server talks only through Unix sockets: tor in front, blobctl beside it.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/ungov-blob /run/ungov-blob-admin
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+# Lets the system tor (tor_t) reach the blob server's public socket, and nothing else.
+# Build with selinux-policy-devel (docs/OPERATOR.md, "SELinux").
+policy_module(ungov_blob, 1.0)
+
+require {
+	type tor_t;
+}
+
+# Dedicated domain for ungov-blobd so tor_t may connect only to this daemon.
+type ungov_blobd_t;
+type ungov_blobd_exec_t;
+init_daemon_domain(ungov_blobd_t, ungov_blobd_exec_t)
+init_nnp_daemon_domain(ungov_blobd_t)
+unconfined_domain(ungov_blobd_t)
+
+# /run/ungov-blob: the public socket only. The admin socket lives in /run/ungov-blob-admin
+# with the default label, which tor may not use.
+type ungov_blob_sock_t;
+files_pid_file(ungov_blob_sock_t)
+
+allow tor_t ungov_blob_sock_t:dir search_dir_perms;
+allow tor_t ungov_blob_sock_t:sock_file write_sock_file_perms;
+allow tor_t ungov_blobd_t:unix_stream_socket connectto;

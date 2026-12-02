@@ -1106,4 +1106,26 @@ mod tests {
             .unwrap();
         assert_eq!(e.durably_owned_key_packages().unwrap(), [new]);
     }
+
+    #[test]
+    fn marmot_media_type_canonicalization_matches_mdk() {
+        for sample in [
+            "image/jpeg",
+            "image/jpg",
+            "  IMAGE/JPG ; quality=90",
+            "\t\r\nimage/PNG\x0c",
+            "\x0bimage/png",
+            "application/octet-stream",
+            "image/webp;foo=bar",
+            "image/",
+            "/png",
+            "image/png/extra",
+            "image/p ng",
+            "",
+        ] {
+            let ours = ungov_proto::media::canonicalize_marmot_media_type(sample).ok();
+            let theirs = cgka_traits::app_components::canonicalize_marmot_media_type(sample).ok();
+            assert_eq!(ours, theirs, "mismatch on {sample:?}");
+        }
+    }
 }
