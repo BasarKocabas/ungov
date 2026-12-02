@@ -27,6 +27,7 @@ Phase 8 refresh (2026-12-02): `nostr` `0.45.8` → `0.45.9` (crates.io, via `[pa
 | `tokio-tungstenite` | 0.30.0 | 2026-11-17 | `default-features = false`. `connect_async` is disallowed (clippy.toml). |
 | `hyper` | 1.13.0 | 2026-11-27 | `default-features = false`; low-level connection API only (`server`/`http1` in `ungov-blob`, `client`/`http1` in `ungov-core`). Phase 6 refresh: 1.12.0 → 1.13.0 |
 | `http-body-util` | 0.1.5 | 2026-12-02 | `default-features = false`; streaming HTTP/1.1 body combinators for `hyper` 1.13 in `ungov-blob` and `ungov-core` (Phase 8 task 2; MIT, zero network crates). |
+| `image` | 0.25.10 | 2026-12-02 | `default-features = false`, features `["png", "jpeg", "webp"]` in `ungov-core` only; pure-Rust static image decode, EXIF-orientation apply, resize, and metadata-stripped re-encode (Phase 8 task 3; MIT OR Apache-2.0, zero C codecs / `rayon` / network crates). |
 | `rusqlite` | 0.40.2 | 2026-11-21 | **Held back** from 0.43.0: arti-client 0.49 (`tor-dirmgr`) widened to `>=0.36.0, <0.43.0`, but MDK `v0.20.0` (`cgka-engine`, `storage-sqlite`) still requires `rusqlite ^0.40.1` (`<0.41`) and Cargo allows one `sqlite3` link per workspace (owner decision 2026-12-01, see Deviations). Workspace pin has `default-features = false`; the relay enables `bundled`, `cache`. |
 | `httparse` | 1.10.1 | 2026-11-18 | Already in the tree through `tungstenite`'s `handshake` feature. |
 | `tempfile` | 3.27.0 | 2026-11-18 | Tests only. |
@@ -291,6 +292,7 @@ Each crate gets its row when first used.
 | `unicode-normalization` 0.1.26 | `is_combining_mark` for the sanitiser's cap of 4 stacked marks. Already in the tree through iced. | No |
 | Atkinson Hyperlegible Next and Mono (Regular, SemiBold; TTF) | The UI's default fonts (other scripts fall back to system fonts), bundled in `crates/ungov-app/assets/fonts/` under SIL OFL 1.1 (`OFL-Next.txt`, `OFL-Mono.txt`). From `googlefonts/atkinson-hyperlegible-next` @ `7925f50f649b` and `googlefonts/atkinson-hyperlegible-next-mono` @ `154d50362016`, `fonts/ttf/`. SHA-256: Next-Regular `88ed5c31…c432c`, Next-SemiBold `8e2fff77…0362b`, Mono-Regular `2c9a7b9f…1c1af`, Mono-SemiBold `6dafae0d…2177d`. | No |
 | `hyper` 1.13.0 (`server`, `http1`) & `http-body-util` 0.1.5 (`default-features = false`) | Low-level HTTP/1.1 codec and streaming body helpers for the onion Blossom server `ungov-blob` (and client in Task 3) over already-open Unix / `AnonStream` byte streams (section 5, `docs/MEDIA_DESIGN.md`). No `hyper-util`, no sockets, no DNS. | No (pure stream framing; `ci.sh` INV-2 check bans `hyper*` and `http-body` from `ungov-app`, `ungov-cli`, `ungov-ipc`) |
+| `image` 0.25.10 (`default-features = false`, `png`/`jpeg`/`webp`) | Pure-Rust static image decoding under `image::Limits`, EXIF orientation normalisation, resizing, and clean metadata-stripped JPEG/PNG re-encoding in `ungov-core` (`docs/MEDIA_DESIGN.md` §5.1). | No (pure-Rust `png`, `zune-jpeg`, `image-webp`; no `rayon`, no C codecs, no network/I/O crates) |
 
 ## Measurements
 

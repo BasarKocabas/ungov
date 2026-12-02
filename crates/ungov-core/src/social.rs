@@ -10,9 +10,16 @@ use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
 use nostr::types::RelayUrl;
 use rusqlite::{OptionalExtension, params};
 use ungov_proto::OnionUrl;
+use ungov_proto::media::{
+    KIND_BLOSSOM_SERVERS, KIND_PICTURE, MAX_IMETA_ALT_BYTES, MAX_NOTE_ATTACHMENTS,
+    MAX_PICTURE_IMAGES, PublicImeta,
+};
 
 use crate::Error;
 use crate::ingest::marked;
+use crate::media::{
+    MAX_CONTENT_WARNING_BYTES, MAX_PICTURE_TITLE_BYTES, MediaAttachment, ProfileMedia, UploadRef,
+};
 use crate::store::Store;
 use crate::sync::Draft;
 
@@ -33,20 +40,32 @@ pub struct Author {
     pub pubkey: PublicKey,
     pub name: Option<String>,
     pub fingerprint: String,
+    /// Validated onion-only avatar reference from `kind:0`, if any.
+    pub picture: Option<ProfileMedia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub author: Author,
     pub about: Option<String>,
+    /// Validated onion-only banner reference from `kind:0`, if any.
+    pub banner: Option<ProfileMedia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteView {
     pub id: EventId,
+    /// Event kind (`1` = text note, `20` = NIP-68 picture post).
+    pub kind: u16,
     pub author: Author,
     pub created_at: u64,
+    /// Optional NIP-68 `title` tag (truncated to `MAX_PICTURE_TITLE_BYTES`).
+    pub title: Option<String>,
+    /// Optional `content-warning` tag (truncated to `MAX_CONTENT_WARNING_BYTES`).
+    pub content_warning: Option<String>,
     pub content: String,
+    /// Validated public onion media attachments from `event_media`.
+    pub media: Vec<MediaAttachment>,
     pub reply_to: Option<EventId>,
     pub root: Option<EventId>,
     /// Distinct likers among the people this identity follows (and itself).
@@ -98,20 +117,85 @@ fn stored(store: &Store, id: &EventId) -> Result<Event, Error> {
     store.event(id)?.ok_or(Error::NoSuchEvent)
 }
 
+/// Validate one caller [`UploadRef`] against `identity`'s own `media_upload` rows (INV-1, INV-6).
+pub(crate) fn resolve_upload_imeta(
+    store: &Store,
+    identity: i64,
+    uref: &UploadRef,
+) -> Result<PublicImeta, Error> {
+    if let Some(alt) = &uref.alt
+        && (alt.len() > MAX_IMETA_ALT_BYTES || alt.chars().any(|c| c.is_control() && c != '\n'))
+    {
+        return Err(Error::Invalid(
+            "image alt text is too long or contains control characters",
+        ));
+    }
+    let resolved = store
+        .media_upload_resolve(identity, &uref.sha256)?
+        .ok_or(Error::Invalid("unknown or unowned media upload"))?;
+    Ok(PublicImeta {
+        url: resolved.url,
+        mime: resolved.mime,
+        sha256: resolved.sha256,
+        size: Some(resolved.size),
+        dim: Some(resolved.dim),
+        alt: uref.alt.clone().filter(|s| !s.is_empty()),
+        fallbacks: resolved.fallbacks,
+    })
+}
+
+/// Append primary onion blob URLs to `.content` per NIP-92, ensuring final length <= `MAX_NOTE`.
+pub(crate) fn append_attachment_urls(text: &str, imetas: &[PublicImeta]) -> Result<String, Error> {
+    let mut content = text.to_owned();
+    for im in imetas {
+        let url_str = im.url.to_string();
+        if !content.contains(&url_str) {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&url_str);
+        }
+    }
+    if content.trim().is_empty() || content.len() > MAX_NOTE {
+        return Err(Error::Invalid("note text is empty or too long"));
+    }
+    Ok(content)
+}
+
 /// Kind 1, optionally a NIP-10 reply: marked `root` and `reply` tags, and `p` tags for the
 /// parent's author and everyone the parent tagged (minus ourselves). A reply that would tag or
 /// point at another identity of this vault is refused rather than trimmed: a missing key in
 /// an otherwise copied tag set is itself a sign of who wrote it (INV-6, P-11).
+#[cfg(test)]
 pub(crate) fn note(
     store: &Store,
     identity: i64,
     text: &str,
     reply_to: Option<&EventId>,
 ) -> Result<Draft, Error> {
-    if text.trim().is_empty() || text.len() > MAX_NOTE {
+    note_with_media(store, identity, text, reply_to, &[])
+}
+
+/// Kind 1 note or reply with optional NIP-92 `imeta` image attachments (`<= 4`).
+pub(crate) fn note_with_media(
+    store: &Store,
+    identity: i64,
+    text: &str,
+    reply_to: Option<&EventId>,
+    attachments: &[UploadRef],
+) -> Result<Draft, Error> {
+    if attachments.len() > MAX_NOTE_ATTACHMENTS {
+        return Err(Error::Invalid("too many image attachments"));
+    }
+    if attachments.is_empty() && (text.trim().is_empty() || text.len() > MAX_NOTE) {
         return Err(Error::Invalid("note text is empty or too long"));
     }
     let me = store.identity_pubkey(identity)?;
+    let mut imetas = Vec::with_capacity(attachments.len());
+    for uref in attachments {
+        imetas.push(resolve_upload_imeta(store, identity, uref)?);
+    }
+    let content = append_attachment_urls(text, &imetas)?;
     let mut tags = Vec::new();
     if let Some(parent) = reply_to {
         let parent = stored(store, parent)?;
@@ -135,9 +219,94 @@ pub(crate) fn note(
             }
         }
     }
+    for im in &imetas {
+        tags.push(im.to_tag());
+    }
     Ok(Draft {
         kind: Kind::TextNote,
-        content: text.to_owned(),
+        content,
+        tags,
+    })
+}
+
+/// Kind 20 NIP-68 picture post (`title`, caption, `1..=10` verified `imeta` tags, optional
+/// `content-warning`, plus deduplicated top-level `m` and `x` tags).
+pub(crate) fn picture_draft(
+    store: &Store,
+    identity: i64,
+    title: &str,
+    content: &str,
+    images: &[UploadRef],
+    content_warning: Option<&str>,
+) -> Result<Draft, Error> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.len() > MAX_PICTURE_TITLE_BYTES
+        || title.chars().any(|c| c.is_control())
+    {
+        return Err(Error::Invalid(
+            "picture title must be 1 to 200 bytes without control characters",
+        ));
+    }
+    if content.len() > MAX_NOTE {
+        return Err(Error::Invalid("picture caption is too long"));
+    }
+    if images.is_empty() || images.len() > MAX_PICTURE_IMAGES {
+        return Err(Error::Invalid(
+            "picture post must include between 1 and 10 images",
+        ));
+    }
+    if let Some(cw) = content_warning
+        && (cw.len() > MAX_CONTENT_WARNING_BYTES || cw.chars().any(|c| c.is_control()))
+    {
+        return Err(Error::Invalid(
+            "content-warning must be at most 200 bytes without control characters",
+        ));
+    }
+    store.identity_pubkey(identity)?;
+    let mut imetas = Vec::with_capacity(images.len());
+    for uref in images {
+        imetas.push(resolve_upload_imeta(store, identity, uref)?);
+    }
+    let mut tags = Vec::with_capacity(2 + imetas.len() * 3);
+    tags.push(tag(&["title", title]));
+    if let Some(cw) = content_warning {
+        tags.push(tag(&["content-warning", cw]));
+    }
+    let mut mimes = Vec::new();
+    let mut hashes = Vec::new();
+    for im in &imetas {
+        tags.push(im.to_tag());
+        if !mimes.contains(&im.mime) {
+            mimes.push(im.mime.clone());
+        }
+        if !hashes.contains(&im.sha256) {
+            hashes.push(im.sha256.clone());
+        }
+    }
+    for m in &mimes {
+        tags.push(tag(&["m", m]));
+    }
+    for x in &hashes {
+        tags.push(tag(&["x", x]));
+    }
+    Ok(Draft {
+        kind: Kind::Custom(KIND_PICTURE),
+        content: content.to_owned(),
+        tags,
+    })
+}
+
+/// Kind 10063 NIP-B7 / BUD-03 user Blossom server list (onion URLs only).
+pub(crate) fn blossom_server_list(store: &Store, identity: i64) -> Result<Draft, Error> {
+    let tags = store
+        .blossom_servers(identity)?
+        .into_iter()
+        .map(|s| tag(&["server", &s.url.to_string()]))
+        .collect();
+    Ok(Draft {
+        kind: Kind::Custom(KIND_BLOSSOM_SERVERS),
+        content: String::new(),
         tags,
     })
 }
@@ -208,6 +377,48 @@ pub(crate) fn deletion(store: &Store, identity: i64, id: &EventId) -> Result<Dra
     }
     // Every copy: a re-mined note exists under two IDs on different relays.
     Ok(deletion_of(&store.remined_group(&event.id)?, event.kind))
+}
+
+/// Kind 0 with `name`, `about`, and optional verified onion `picture`/`banner` + `imeta` tags.
+pub(crate) fn profile_draft_with_media(
+    store: &Store,
+    identity: i64,
+    name: Option<&str>,
+    about: Option<&str>,
+    picture: Option<&UploadRef>,
+    banner: Option<&UploadRef>,
+) -> Result<Draft, Error> {
+    let bad = |s: Option<&str>, max: usize| {
+        s.is_some_and(|s| s.chars().count() > max || s.chars().any(|c| c.is_control() && c != '\n'))
+    };
+    if bad(name, MAX_NAME) || bad(about, MAX_ABOUT) {
+        return Err(Error::Invalid(
+            "name or about too long or has control characters",
+        ));
+    }
+    let mut json = serde_json::Map::new();
+    if let Some(n) = name {
+        json.insert("name".into(), n.into());
+    }
+    if let Some(a) = about {
+        json.insert("about".into(), a.into());
+    }
+    let mut tags = Vec::new();
+    if let Some(pic) = picture {
+        let im = resolve_upload_imeta(store, identity, pic)?;
+        json.insert("picture".into(), im.url.to_string().into());
+        tags.push(im.to_tag());
+    }
+    if let Some(ban) = banner {
+        let im = resolve_upload_imeta(store, identity, ban)?;
+        json.insert("banner".into(), im.url.to_string().into());
+        tags.push(im.to_tag());
+    }
+    Ok(Draft {
+        kind: Kind::Metadata,
+        content: serde_json::Value::Object(json).to_string(),
+        tags,
+    })
 }
 
 /// Kind 0 with only `name` and `about` (guide 11.1).
@@ -316,13 +527,17 @@ pub fn profile(store: &Store, pk: &PublicKey) -> Result<Profile, Error> {
         .query_row([pk.as_bytes().as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let (name, about) = row.unwrap_or_default();
+    let picture = store.profile_media(pk, "picture")?;
+    let banner = store.profile_media(pk, "banner")?;
     Ok(Profile {
         author: Author {
             pubkey: *pk,
             name,
             fingerprint: fingerprint(pk),
+            picture,
         },
         about,
+        banner,
     })
 }
 
@@ -369,12 +584,29 @@ fn view(
         ))?
         .query_row(args, |r| r.get(0))?;
     let liked_by_me = !my_likes(store, me, &e.id)?.is_empty();
+    let kind = e.kind.as_u16();
+    let tag_val = |name: &str, max: usize| {
+        e.tags.iter().find_map(|t| match t.as_slice() {
+            [k, v, ..] if k == name => Some(v[..v.floor_char_boundary(max)].to_owned()),
+            [k] if k == name && name == "content-warning" => Some(String::new()),
+            _ => None,
+        })
+    };
+    let title = (kind == KIND_PICTURE)
+        .then(|| tag_val("title", MAX_PICTURE_TITLE_BYTES))
+        .flatten();
+    let content_warning = tag_val("content-warning", MAX_CONTENT_WARNING_BYTES);
+    let media = store.event_media_for_rowid(rowid, "attachment")?;
     Ok(NoteView {
         id: e.id,
+        kind,
         author: author(store, &e.pubkey)?,
         created_at: e.created_at.as_secs(),
+        title,
+        content_warning,
         truncated: e.content.len() > MAX_NOTE,
         content: e.content[..e.content.floor_char_boundary(MAX_NOTE)].to_owned(),
+        media,
         reply_to,
         root,
         likes_followed: likes_followed as u32,
@@ -448,7 +680,16 @@ fn within_budget<R>(
     let mut used = 0;
     for row in rows {
         let v = view(row)?;
-        let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len);
+        let media_bytes: usize = v
+            .media
+            .iter()
+            .map(|m| 256 + m.alt.as_ref().map_or(0, String::len) + m.fallbacks.len() * 140)
+            .sum();
+        let size = v.content.len()
+            + v.author.name.as_ref().map_or(0, String::len)
+            + v.title.as_ref().map_or(0, String::len)
+            + v.content_warning.as_ref().map_or(0, String::len)
+            + media_bytes;
         if !out.is_empty() && used + size > RESPONSE_TEXT {
             return Ok((out, true));
         }
@@ -468,7 +709,8 @@ const _: () = assert!(crate::ingest::LOCAL_MIN_POW == 16, "update TRUSTED");
 const TRUSTED: &str = "(e.pow >= 16 OR e.pubkey = ?1
     OR e.pubkey IN (SELECT pubkey FROM follow WHERE identity_id = ?2))";
 
-/// Home feed: notes by the people this identity follows and by itself, newest first.
+/// Home feed: notes and picture posts by the people this identity follows and by itself,
+/// newest first.
 pub fn home(
     store: &Store,
     identity: i64,
@@ -477,7 +719,7 @@ pub fn home(
 ) -> Result<Page, Error> {
     let sql = format!(
         "SELECT e.rowid, e.created_at, e.raw FROM event e
-          WHERE e.kind = 1
+          WHERE e.kind IN (1, 20)
             AND (e.pubkey = ?1 OR e.pubkey IN (SELECT pubkey FROM follow WHERE identity_id = ?2))
             AND {NOT_MUTED} AND (e.created_at, e.rowid) < (?3, ?4)
           ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
@@ -485,7 +727,7 @@ pub fn home(
     page(store, identity, &sql, None, cursor, limit)
 }
 
-/// Relay view: notes received from one relay, newest first (guide 11.1 "broad mode").
+/// Relay view: notes and picture posts received from one relay, newest first (guide 11.1).
 pub fn relay_view(
     store: &Store,
     identity: i64,
@@ -496,7 +738,7 @@ pub fn relay_view(
     let sql = format!(
         "SELECT e.rowid, e.created_at, e.raw FROM event e
            JOIN seen_on s ON s.event_rowid = e.rowid AND s.relay_id = ?6
-          WHERE e.kind = 1 AND {NOT_MUTED} AND {TRUSTED}
+          WHERE e.kind IN (1, 20) AND {NOT_MUTED} AND {TRUSTED}
             AND (e.created_at, e.rowid) < (?3, ?4)
           ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
     );
@@ -517,7 +759,7 @@ pub fn author_notes(
 ) -> Result<Page, Error> {
     let sql = format!(
         "SELECT e.rowid, e.created_at, e.raw FROM event e
-          WHERE e.kind = 1 AND e.pubkey = ?6 AND {NOT_MUTED} AND {TRUSTED}
+          WHERE e.kind IN (1, 20) AND e.pubkey = ?6 AND {NOT_MUTED} AND {TRUSTED}
             AND (e.pubkey = ?1 OR e.pubkey NOT IN (SELECT pubkey FROM identity))
             AND (e.created_at, e.rowid) < (?3, ?4)
           ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?5"
@@ -546,7 +788,7 @@ pub fn thread(store: &Store, identity: i64, id: &EventId) -> Result<Thread, Erro
     let root = root_of(store, id)?;
     let mut stmt = store.conn.prepare_cached(&format!(
         "SELECT e.rowid, e.raw FROM event e
-          WHERE e.kind = 1 AND {NOT_MUTED}
+          WHERE e.kind IN (1, 20) AND {NOT_MUTED}
             AND (e.id = ?3 OR (e.rowid IN (SELECT child_rowid FROM thread_edge WHERE root_id = ?3)
                                AND {TRUSTED}))
           ORDER BY e.id = ?3 DESC, e.created_at, e.rowid LIMIT ?4"

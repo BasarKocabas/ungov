@@ -29,6 +29,9 @@ base64 = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 futures-util = { workspace = true, features = ["sink", "std"] }
+hyper = { workspace = true, features = ["client", "http1"] }
+http-body-util.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
 cgka-traits.workspace = true
 cgka-engine.workspace = true
 storage-sqlite.workspace = true
@@ -39,8 +42,10 @@ transport-nostr-peeler.workspace = true
 dev = []
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 ungov-relay.workspace = true
+ungov-blob.workspace = true
 ungov-transport = { workspace = true, features = ["dev"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }

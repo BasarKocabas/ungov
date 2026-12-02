@@ -11,6 +11,7 @@ pub mod community;
 pub mod dm;
 pub mod groups;
 pub mod ingest;
+pub mod media;
 pub mod social;
 pub mod store;
 pub mod sync;
@@ -28,8 +29,9 @@ use nostr::nips::nip19::ToBech32;
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{oneshot, watch};
-use ungov_proto::OnionUrl;
+use ungov_proto::media::{KIND_BLOSSOM_SERVERS, KIND_PICTURE, MAX_BLOB_BYTES};
 use ungov_proto::policy::Preset;
+use ungov_proto::{OnionBlobUrl, OnionHttpBase, OnionUrl};
 
 pub use ingest::Rejected;
 pub use store::{Identity, Store};
@@ -90,12 +92,18 @@ pub enum Error {
     Rejected(#[from] Rejected),
     #[error("group state: {0}")]
     Mls(String),
+    #[error("media: {0}")]
+    Media(#[from] media::MediaError),
 }
 
 pub struct Core {
     dir: PathBuf,
     session: Option<Session>,
     policy: Policy,
+    /// Per-identity encrypted media cache budget in MiB (default 256, `16..=4096`).
+    media_cache_max_mb: u32,
+    /// Proactive NIP-13 PoW mined on Blossom BUD-11 upload tokens (default 16, max 24).
+    blossom_pow_bits: u8,
     /// Goes up on every row written to the database (guide 10.4 step 8): IPC tells clients
     /// that what they show may be out of date.
     changes: watch::Sender<u64>,
@@ -132,6 +140,7 @@ struct Session {
     /// and tells its relays nothing again. Gone on lock, with the session.
     profile_fetches: std::collections::HashMap<(i64, PublicKey), std::time::Instant>,
     mls: groups::Mls,
+    media: Arc<Mutex<media::MediaCache>>,
 }
 
 /// What [`Core::fetch_profile`] did.
@@ -160,6 +169,8 @@ impl Core {
             dir,
             session: None,
             policy: Policy::default(),
+            media_cache_max_mb: media::DEFAULT_CACHE_MAX_MB,
+            blossom_pow_bits: media::DEFAULT_UPLOAD_POW_BITS,
             changes: watch::Sender::new(0),
         })
     }
@@ -206,11 +217,15 @@ impl Core {
         let ids: Vec<i64> = store.identity_list()?.iter().map(|i| i.id).collect();
         let mut mls = groups::Mls::new(self.dir.join("mls"), key.subkey(vault::MLS_DB_LABEL));
         mls.sweep(&ids)?;
+        let mut media_cache =
+            media::MediaCache::new(self.dir.join("media"), key.subkey(vault::MEDIA_DB_LABEL));
+        media_cache.sweep(&ids)?;
         self.session = Some(Session {
             store: Arc::new(Mutex::new(store)),
             engine: None,
             profile_fetches: Default::default(),
             mls,
+            media: Arc::new(Mutex::new(media_cache)),
         });
         Ok(())
     }
@@ -230,9 +245,57 @@ impl Core {
         Ok(())
     }
 
-    /// Retention: drop cached events by others older than `days` (see [`Store::prune`]).
+    /// Retention: drop cached events by others older than `days` (see [`Store::prune`]) and
+    /// prune each identity's encrypted media cache (`<data_dir>/media/<id>.db`).
     pub fn prune(&self, days: u32) -> Result<usize, Error> {
-        self.store()?.prune(sync::engine::retention_cutoff(days))
+        let cutoff = sync::engine::retention_cutoff(days);
+        let (pruned, ids) = {
+            let mut store = self.store()?;
+            let n = store.prune(cutoff)?;
+            let ids: Vec<i64> = store.identity_list()?.into_iter().map(|i| i.id).collect();
+            (n, ids)
+        };
+        let max_bytes = self.media_cache_max_bytes();
+        let mut cache = self.media_cache()?;
+        for id in ids {
+            let _ = cache.prune(id, cutoff, max_bytes)?;
+        }
+        Ok(pruned)
+    }
+
+    /// Set the per-identity encrypted media cache budget in MiB (`16..=4096`).
+    pub fn set_media_cache_max_mb(&mut self, mb: u32) -> Result<(), Error> {
+        if !(media::MIN_CACHE_MAX_MB..=media::MAX_CACHE_MAX_MB).contains(&mb) {
+            return Err(Error::Invalid(
+                "media_cache_max_mb out of range (16..=4096)",
+            ));
+        }
+        self.media_cache_max_mb = mb;
+        Ok(())
+    }
+
+    pub fn media_cache_max_mb(&self) -> u32 {
+        self.media_cache_max_mb
+    }
+
+    fn media_cache_max_bytes(&self) -> u64 {
+        u64::from(self.media_cache_max_mb) * 1024 * 1024
+    }
+
+    /// Set proactive NIP-13 PoW bits mined on Blossom BUD-11 upload tokens (`0..=24`).
+    pub fn set_blossom_pow_bits(&mut self, bits: u8) {
+        self.blossom_pow_bits = bits.min(media::MAX_CLIENT_POW_BITS);
+    }
+
+    /// Clone the active transport if sync is running (for off-lock Blossom requests).
+    pub fn transport(&self) -> Result<Option<Arc<dyn Transport>>, Error> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        Ok(session.engine.as_ref().map(sync::Engine::transport))
+    }
+
+    fn media_cache(&self) -> Result<MutexGuard<'_, media::MediaCache>, Error> {
+        let session = self.session.as_ref().ok_or(Error::Locked)?;
+        Ok(session.media.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Stop sync and wait until its tasks are gone; the vault stays unlocked. Lets the caller
@@ -365,22 +428,24 @@ impl Core {
         queued
     }
 
-    /// A profile saved before this relay (first run: the name comes before any relay) goes to
-    /// it too; outbox::finish only queued it for the write relays of that moment.
+    /// A profile or Blossom server list saved before this relay (first run: saved before any
+    /// relay) goes to it too; outbox::finish only queued it for the write relays of that moment.
     fn queue_profile(&self, identity: i64, me: &PublicKey, relay: i64) -> Result<(), Error> {
         let mut store = self.store()?;
-        if let Some(profile) = store.latest_event(me, Kind::Metadata)? {
-            let delay = sync::outbox::uniform_ms(
-                self.policy.preset.public_delay(),
-                &mut sync::outbox::os_rng,
-            );
-            store.outbox_add(
-                identity,
-                sync::isolation::Class::Identity.as_str(),
-                relay,
-                &profile,
-                now_ms() + delay,
-            )?;
+        for kind in [Kind::Metadata, Kind::Custom(KIND_BLOSSOM_SERVERS)] {
+            if let Some(ev) = store.latest_event(me, kind)? {
+                let delay = sync::outbox::uniform_ms(
+                    self.policy.preset.public_delay(),
+                    &mut sync::outbox::os_rng,
+                );
+                store.outbox_add(
+                    identity,
+                    sync::isolation::Class::Identity.as_str(),
+                    relay,
+                    &ev,
+                    now_ms() + delay,
+                )?;
+            }
         }
         Ok(())
     }
@@ -425,7 +490,39 @@ impl Core {
         text: &str,
         reply_to: Option<&EventId>,
     ) -> Result<sync::outbox::Pending, Error> {
-        let draft = social::note(&*self.store()?, identity, text, reply_to)?;
+        self.prepare_post_with_media(identity, text, reply_to, &[])
+    }
+
+    /// A note or reply with optional verified NIP-92 `imeta` image attachments (`<= 4`).
+    pub fn prepare_post_with_media(
+        &self,
+        identity: i64,
+        text: &str,
+        reply_to: Option<&EventId>,
+        attachments: &[media::UploadRef],
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft =
+            social::note_with_media(&*self.store()?, identity, text, reply_to, attachments)?;
+        self.prepare(identity, draft)
+    }
+
+    /// A NIP-68 (`kind:20`) picture post, ready to mine.
+    pub fn prepare_picture(
+        &self,
+        identity: i64,
+        title: &str,
+        content: &str,
+        images: &[media::UploadRef],
+        content_warning: Option<&str>,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = social::picture_draft(
+            &*self.store()?,
+            identity,
+            title,
+            content,
+            images,
+            content_warning,
+        )?;
         self.prepare(identity, draft)
     }
 
@@ -463,6 +560,26 @@ impl Core {
         self.prepare(identity, draft)
     }
 
+    /// Kind 0 profile with optional verified onion `picture` and `banner` uploads.
+    pub fn prepare_profile_with_media(
+        &self,
+        identity: i64,
+        name: Option<&str>,
+        about: Option<&str>,
+        picture: Option<&media::UploadRef>,
+        banner: Option<&media::UploadRef>,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = social::profile_draft_with_media(
+            &*self.store()?,
+            identity,
+            name,
+            about,
+            picture,
+            banner,
+        )?;
+        self.prepare(identity, draft)
+    }
+
     /// Post and wait (mines in the caller's thread).
     pub fn post(
         &self,
@@ -471,6 +588,29 @@ impl Core {
         reply_to: Option<&EventId>,
     ) -> Result<EventId, Error> {
         self.publish(self.prepare_post(identity, text, reply_to)?)
+    }
+
+    /// Post a kind-1 note or reply with verified image attachments and wait.
+    pub fn post_with_media(
+        &self,
+        identity: i64,
+        text: &str,
+        reply_to: Option<&EventId>,
+        attachments: &[media::UploadRef],
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_post_with_media(identity, text, reply_to, attachments)?)
+    }
+
+    /// Publish a NIP-68 (`kind:20`) picture post and wait.
+    pub fn picture_publish(
+        &self,
+        identity: i64,
+        title: &str,
+        content: &str,
+        images: &[media::UploadRef],
+        content_warning: Option<&str>,
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_picture(identity, title, content, images, content_warning)?)
     }
 
     pub fn react(
@@ -495,6 +635,504 @@ impl Core {
         about: Option<&str>,
     ) -> Result<EventId, Error> {
         self.publish(self.prepare_profile(identity, name, about)?)
+    }
+
+    pub fn profile_set_with_media(
+        &self,
+        identity: i64,
+        name: Option<&str>,
+        about: Option<&str>,
+        picture: Option<&media::UploadRef>,
+        banner: Option<&media::UploadRef>,
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_profile_with_media(identity, name, about, picture, banner)?)
+    }
+
+    // ── Media (Phase 8, docs/MEDIA_DESIGN.md §5 & §8) ───────────────────────
+
+    pub fn media_server_list(
+        &self,
+        identity: i64,
+    ) -> Result<Vec<media::BlossomServerEntry>, Error> {
+        self.store()?.blossom_servers(identity)
+    }
+
+    /// Configure an onion Blossom server for `identity` and publish updated `kind:10063`.
+    pub fn media_server_add(
+        &mut self,
+        identity: i64,
+        url: &OnionHttpBase,
+        auth_mode: media::BlossomAuthMode,
+    ) -> Result<EventId, Error> {
+        self.store()?.blossom_server_add(identity, url, auth_mode)?;
+        let draft = social::blossom_server_list(&*self.store()?, identity)?;
+        self.publish(self.prepare(identity, draft)?)
+    }
+
+    /// Remove an onion Blossom server for `identity` and publish updated `kind:10063` if removed.
+    pub fn media_server_remove(
+        &mut self,
+        identity: i64,
+        url: &OnionHttpBase,
+    ) -> Result<Option<EventId>, Error> {
+        if !self.store()?.blossom_server_remove(identity, url)? {
+            return Ok(None);
+        }
+        let draft = social::blossom_server_list(&*self.store()?, identity)?;
+        self.publish(self.prepare(identity, draft)?).map(Some)
+    }
+
+    /// Step 1 of public media upload (brief lock): collect configured servers and (only if an
+    /// explicit `auth_mode == Identity` server is configured) the identity's signing key.
+    pub fn prepare_media_upload(
+        &self,
+        identity: i64,
+        purpose: media::UploadPurpose,
+    ) -> Result<media::PublicUploadJob, Error> {
+        let store = self.store()?;
+        let entries = store.blossom_servers(identity)?;
+        if entries.is_empty() {
+            return Err(Error::Invalid("no Blossom servers configured for identity"));
+        }
+        let needs_identity_key = entries
+            .iter()
+            .any(|e| e.auth_mode == media::BlossomAuthMode::Identity);
+        let identity_keys = if needs_identity_key {
+            Some(nostr::key::Keys::new(store.identity_secret(identity)?))
+        } else {
+            None
+        };
+        let servers = entries.into_iter().map(|e| (e.url, e.auth_mode)).collect();
+        Ok(media::PublicUploadJob {
+            identity,
+            purpose,
+            servers,
+            identity_keys,
+            default_pow_bits: self.blossom_pow_bits,
+        })
+    }
+
+    /// Step 3 of public media upload (brief lock): record per-server upload rows (including
+    /// ephemeral delete keys) in `main.db` and populate the identity's encrypted public cache.
+    pub fn finish_media_upload(
+        &self,
+        done: media::PublicUploadDone,
+    ) -> Result<media::UploadedMedia, Error> {
+        let now = now_ms() / 1000;
+        let size = done.clean.bytes.len() as u64;
+        {
+            let mut store = self.store()?;
+            store.identity_pubkey(done.identity)?;
+            for s in &done.outcome.succeeded {
+                store.media_upload_record(
+                    done.identity,
+                    &done.clean.sha256,
+                    &done.clean.mime,
+                    size,
+                    done.clean.width,
+                    done.clean.height,
+                    s,
+                    now,
+                )?;
+            }
+        }
+        let primary = done
+            .outcome
+            .succeeded
+            .first()
+            .ok_or(Error::Invalid("no succeeded server uploads"))?
+            .descriptor
+            .url
+            .clone();
+        let fallbacks: Vec<OnionBlobUrl> = done
+            .outcome
+            .succeeded
+            .iter()
+            .skip(1)
+            .map(|s| s.descriptor.url.clone())
+            .filter(|u| u != &primary)
+            .take(ungov_proto::media::MAX_IMETA_FALLBACKS)
+            .collect();
+        let max_bytes = self.media_cache_max_bytes();
+        self.media_cache()?.put(
+            done.identity,
+            media::NewCacheEntry {
+                scope: media::CacheScope::Public {
+                    sha256: done.clean.sha256.clone(),
+                },
+                plaintext_sha256: done.clean.sha256.clone(),
+                mime: done.clean.mime.clone(),
+                width: done.clean.width,
+                height: done.clean.height,
+                bytes: done.clean.bytes,
+            },
+            max_bytes,
+            now,
+        )?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(media::UploadedMedia {
+            sha256: done.clean.sha256,
+            url: primary,
+            fallbacks,
+            mime: done.clean.mime,
+            size,
+            width: done.clean.width,
+            height: done.clean.height,
+            failed_servers: done.outcome.failed,
+        })
+    }
+
+    /// Convenience all-in-one public upload (sanitize -> Oneshot Blossom upload -> record/cache).
+    pub async fn media_upload_public(
+        &self,
+        identity: i64,
+        raw: Vec<u8>,
+        purpose: media::UploadPurpose,
+    ) -> Result<media::UploadedMedia, Error> {
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        let job = self.prepare_media_upload(identity, purpose)?;
+        let done = media::run_public_upload(&transport, job, raw).await?;
+        self.finish_media_upload(done)
+    }
+
+    /// Step 1 of public media fetch (brief lock): enforce download gating (INV-4), check
+    /// `<data_dir>/media/<id>.db`, and build ordered onion candidate URLs (§5.2).
+    pub fn prepare_public_fetch(
+        &self,
+        identity: i64,
+        target: &media::PublicFetchTarget,
+        mode: media::FetchMode,
+    ) -> Result<media::FetchPlan, Error> {
+        let store = self.store()?;
+        let me = store.identity_pubkey(identity)?;
+        let (author, primary_url, sha256, declared_size, fallbacks, has_cw) = match target {
+            media::PublicFetchTarget::EventAttachment { event_id, ord } => {
+                let (author, att, has_cw) = store
+                    .event_media_by_id(event_id, *ord)?
+                    .ok_or(Error::NoSuchEvent)?;
+                (author, att.url, att.sha256, att.size, att.fallbacks, has_cw)
+            }
+            media::PublicFetchTarget::ProfilePicture { pubkey } => {
+                let pm = store
+                    .profile_media(pubkey, "picture")?
+                    .ok_or(Error::NoSuchEvent)?;
+                (*pubkey, pm.url, pm.sha256, pm.size, pm.fallbacks, false)
+            }
+            media::PublicFetchTarget::ProfileBanner { pubkey } => {
+                let pm = store
+                    .profile_media(pubkey, "banner")?
+                    .ok_or(Error::NoSuchEvent)?;
+                (*pubkey, pm.url, pm.sha256, pm.size, pm.fallbacks, false)
+            }
+        };
+
+        let scope = media::CacheScope::Public {
+            sha256: sha256.clone(),
+        };
+        if let Some(meta) = self.media_cache()?.get_meta(identity, &scope)? {
+            return Ok(media::FetchPlan::Cached(meta));
+        }
+
+        let max_bytes = match mode {
+            media::FetchMode::Explicit => MAX_BLOB_BYTES,
+            media::FetchMode::Auto { max_bytes } => {
+                if max_bytes == 0 {
+                    return Ok(media::FetchPlan::Denied(
+                        media::FetchDenyReason::AutoFetchDisabled,
+                    ));
+                }
+                if has_cw {
+                    return Ok(media::FetchPlan::Denied(
+                        media::FetchDenyReason::ContentWarningRequiresClick,
+                    ));
+                }
+                let is_followed = author == me || store.follows(identity)?.contains(&author);
+                if !is_followed {
+                    return Ok(media::FetchPlan::Denied(
+                        media::FetchDenyReason::StrangerRequiresClick,
+                    ));
+                }
+                let Some(size) = declared_size else {
+                    return Ok(media::FetchPlan::Denied(
+                        media::FetchDenyReason::SizeUnknownRequiresClick,
+                    ));
+                };
+                if size > max_bytes || size > MAX_BLOB_BYTES as u64 {
+                    return Ok(media::FetchPlan::Denied(
+                        media::FetchDenyReason::ExceedsAutoFetchCap,
+                    ));
+                }
+                (max_bytes as usize).min(MAX_BLOB_BYTES)
+            }
+        };
+
+        let is_vault_id = store.identity_by_pubkey(&author)?.is_some();
+        // INV-6 / P-6: never read another vault identity's local kind:10063 (it may still be
+        // sitting unsent in its outbox), and never query relays for any vault identity's 10063.
+        let author_servers = if author != me && is_vault_id {
+            Vec::new()
+        } else {
+            store.author_blossom_servers(&author)?
+        };
+        let has_10063 = store.has_author_blossom_list(&author)?;
+        let candidates =
+            media::build_public_candidates(&primary_url, &fallbacks, &author_servers, &sha256);
+
+        Ok(media::FetchPlan::Download(media::PublicFetchJob {
+            identity,
+            author,
+            sha256,
+            candidates,
+            max_bytes,
+            allow_10063_lookup: matches!(mode, media::FetchMode::Explicit)
+                && !has_10063
+                && !is_vault_id,
+        }))
+    }
+
+    /// Bounded `Oneshot` relay lookup of an author's `kind:10063` Blossom server list during
+    /// explicit `media.fetch`, querying only the active identity's read relays and the author's
+    /// already-known onion `kind:10002` write relays (§5.2). Refuses to query relays for any
+    /// identity belonging to this vault (INV-6).
+    pub fn fetch_author_blossom_servers(
+        &mut self,
+        identity: i64,
+        author: &PublicKey,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        {
+            let store = self.store()?;
+            store.identity_pubkey(identity)?;
+            if store.identity_by_pubkey(author)?.is_some() {
+                return Ok(None);
+            }
+        }
+        let relays = self.peer_relays(identity, author, Vec::new())?;
+        let filter = Filter::new()
+            .author(*author)
+            .kind(Kind::Custom(KIND_BLOSSOM_SERVERS))
+            .limit(1);
+        self.fetch_start(relays, vec![filter])
+    }
+
+    /// Build additional fallback candidate URLs from `author`'s newly stored `kind:10063` list,
+    /// excluding any already-tried URLs and respecting `MAX_FETCH_CANDIDATES` total.
+    pub fn blossom_fallback_candidates(
+        &self,
+        author: &PublicKey,
+        sha256: &str,
+        already_tried: &[OnionBlobUrl],
+    ) -> Result<Vec<OnionBlobUrl>, Error> {
+        let remaining = media::MAX_FETCH_CANDIDATES.saturating_sub(already_tried.len());
+        if remaining == 0 {
+            return Ok(Vec::new());
+        }
+        let servers = self.store()?.author_blossom_servers(author)?;
+        let mut out = Vec::new();
+        for srv in servers {
+            if out.len() >= remaining {
+                break;
+            }
+            if let Ok(u) = srv.blob_url(sha256, None)
+                && !already_tried.contains(&u)
+                && !out.contains(&u)
+            {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Step 3 of public media fetch (brief lock): store verified image bytes in `<data_dir>/media/<id>.db`.
+    pub fn finish_public_fetch(
+        &self,
+        done: media::PublicFetchDone,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        self.store()?.identity_pubkey(done.identity)?;
+        let now = now_ms() / 1000;
+        let scope = media::CacheScope::Public {
+            sha256: done.sha256.clone(),
+        };
+        let meta = media::CachedBlobMeta {
+            scope: scope.clone(),
+            plaintext_sha256: done.sha256.clone(),
+            mime: done.verified.mime.clone(),
+            size: done.bytes.len() as u64,
+            width: done.verified.width,
+            height: done.verified.height,
+        };
+        let max_bytes = self.media_cache_max_bytes();
+        self.media_cache()?.put(
+            done.identity,
+            media::NewCacheEntry {
+                scope,
+                plaintext_sha256: done.sha256,
+                mime: done.verified.mime,
+                width: done.verified.width,
+                height: done.verified.height,
+                bytes: done.bytes,
+            },
+            max_bytes,
+            now,
+        )?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(meta)
+    }
+
+    /// Convenience all-in-one public media fetch (cache check -> gating -> Oneshot download +
+    /// optional bounded `kind:10063` fallback lookup -> verify -> encrypted cache).
+    pub async fn media_fetch_public(
+        &mut self,
+        identity: i64,
+        target: &media::PublicFetchTarget,
+        mode: media::FetchMode,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        let job = match self.prepare_public_fetch(identity, target, mode)? {
+            media::FetchPlan::Cached(meta) => return Ok(meta),
+            media::FetchPlan::Denied(reason) => {
+                return Err(media::MediaError::Denied(reason).into());
+            }
+            media::FetchPlan::Download(job) => job,
+        };
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        match media::run_public_fetch_candidates(
+            &transport,
+            job.identity,
+            &job.sha256,
+            &job.candidates,
+            job.max_bytes,
+        )
+        .await
+        {
+            Ok(done) => self.finish_public_fetch(done),
+            Err(first_err) => {
+                // If bytes matched SHA-256 but failed image decode/limits, no other server can
+                // serve different valid bytes for the same hash.
+                if !job.allow_10063_lookup || matches!(first_err, media::MediaError::Sanitize(_)) {
+                    return Err(first_err.into());
+                }
+                if let Some(rx) = self.fetch_author_blossom_servers(identity, &job.author)? {
+                    let _ = rx.await;
+                }
+                let extra =
+                    self.blossom_fallback_candidates(&job.author, &job.sha256, &job.candidates)?;
+                if extra.is_empty() {
+                    return Err(first_err.into());
+                }
+                let done = media::run_public_fetch_candidates(
+                    &transport,
+                    job.identity,
+                    &job.sha256,
+                    &extra,
+                    job.max_bytes,
+                )
+                .await?;
+                self.finish_public_fetch(done)
+            }
+        }
+    }
+
+    /// Prepare a media delete job (deletes local public cache entry immediately and gathers
+    /// per-server Blossom delete keys for off-lock `DELETE /<sha256>`).
+    pub fn prepare_media_delete(
+        &self,
+        identity: i64,
+        sha256: &str,
+    ) -> Result<media::MediaDeleteJob, Error> {
+        let (targets, identity_keys) = {
+            let store = self.store()?;
+            store.identity_pubkey(identity)?;
+            let targets = store.media_upload_delete_targets(identity, sha256)?;
+            let needs_id = targets
+                .iter()
+                .any(|t| t.auth_mode == media::BlossomAuthMode::Identity);
+            let id_keys = if needs_id {
+                Some(nostr::key::Keys::new(store.identity_secret(identity)?))
+            } else {
+                None
+            };
+            (targets, id_keys)
+        };
+        let scope = media::CacheScope::Public {
+            sha256: sha256.to_owned(),
+        };
+        let _ = self.media_cache()?.delete_one(identity, &scope)?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(media::MediaDeleteJob {
+            identity,
+            sha256: sha256.to_owned(),
+            targets,
+            identity_keys,
+        })
+    }
+
+    /// Record completed server deletions in `main.db` (removes `media_upload` rows).
+    pub fn finish_media_delete(
+        &self,
+        identity: i64,
+        sha256: &str,
+        deleted_servers: &[OnionHttpBase],
+    ) -> Result<(), Error> {
+        let mut store = self.store()?;
+        for srv in deleted_servers {
+            store.media_upload_remove_server(identity, sha256, srv)?;
+        }
+        Ok(())
+    }
+
+    /// Delete a public blob from local cache and every Blossom server it was uploaded to.
+    pub async fn media_delete(
+        &self,
+        identity: i64,
+        sha256: &str,
+    ) -> Result<(usize, Vec<(OnionHttpBase, String)>), Error> {
+        let job = self.prepare_media_delete(identity, sha256)?;
+        if job.targets.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        let (deleted, failed) = media::run_media_delete(&transport, &job).await;
+        self.finish_media_delete(identity, sha256, &deleted)?;
+        Ok((deleted.len(), failed))
+    }
+
+    /// Read a cached blob from `identity`'s encrypted media cache (updating `last_used`).
+    pub fn media_cache_get(
+        &self,
+        identity: i64,
+        scope: &media::CacheScope,
+    ) -> Result<Option<media::CachedBlob>, Error> {
+        self.store()?.identity_pubkey(identity)?;
+        self.media_cache()?.get(identity, scope, now_ms() / 1000)
+    }
+
+    /// Check cache presence and metadata without loading image bytes.
+    pub fn media_cache_meta(
+        &self,
+        identity: i64,
+        scope: &media::CacheScope,
+    ) -> Result<Option<media::CachedBlobMeta>, Error> {
+        self.store()?.identity_pubkey(identity)?;
+        self.media_cache()?.get_meta(identity, scope)
+    }
+
+    /// Cache usage statistics for `identity`.
+    pub fn media_cache_stats(&self, identity: i64) -> Result<media::MediaCacheStats, Error> {
+        self.store()?.identity_pubkey(identity)?;
+        self.media_cache()?.stats(identity)
+    }
+
+    /// Clear all cached media blobs for `identity`.
+    pub fn media_cache_clear(&self, identity: i64) -> Result<usize, Error> {
+        self.store()?.identity_pubkey(identity)?;
+        let n = self.media_cache()?.clear(identity)?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(n)
     }
 
     // ── Communities (guide 11.4) ────────────────────────────────────────────
@@ -546,7 +1184,26 @@ impl Core {
         text: &str,
         reply_to: Option<&EventId>,
     ) -> Result<sync::outbox::Pending, Error> {
-        let draft = community::post_draft(&*self.store()?, identity, community, text, reply_to)?;
+        self.prepare_community_post_with_media(identity, community, text, reply_to, &[])
+    }
+
+    /// Kind-1111 community post or reply with optional verified NIP-92 `imeta` attachments.
+    pub fn prepare_community_post_with_media(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        text: &str,
+        reply_to: Option<&EventId>,
+        attachments: &[media::UploadRef],
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = community::post_draft_with_media(
+            &*self.store()?,
+            identity,
+            community,
+            text,
+            reply_to,
+            attachments,
+        )?;
         self.prepare(identity, draft)
     }
 
@@ -559,6 +1216,24 @@ impl Core {
         reply_to: Option<&EventId>,
     ) -> Result<EventId, Error> {
         self.publish(self.prepare_community_post(identity, community, text, reply_to)?)
+    }
+
+    /// Publish a kind-1111 community post or reply with verified image attachments.
+    pub fn community_post_with_media(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        text: &str,
+        reply_to: Option<&EventId>,
+        attachments: &[media::UploadRef],
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_community_post_with_media(
+            identity,
+            community,
+            text,
+            reply_to,
+            attachments,
+        )?)
     }
 
     /// Drafts to cast, change, or withdraw a vote on a community post/reply, ready to mine.
@@ -977,7 +1652,9 @@ impl Core {
         url: &OnionUrl,
     ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
         let relay = self.own_relay(identity, url)?;
-        let recent = Filter::new().kind(Kind::TextNote).limit(social::MAX_PAGE);
+        let recent = Filter::new()
+            .kinds([Kind::TextNote, Kind::Custom(KIND_PICTURE)])
+            .limit(social::MAX_PAGE);
         self.fetch_start(vec![relay], vec![recent])
     }
 
@@ -1083,7 +1760,14 @@ impl Core {
         let relays = self.peer_relays(identity, &pk, hints)?;
         let filters = vec![
             Filter::new().author(pk).kind(Kind::Metadata).limit(1),
-            Filter::new().author(pk).kind(Kind::TextNote).limit(50),
+            Filter::new()
+                .author(pk)
+                .kind(Kind::Custom(KIND_BLOSSOM_SERVERS))
+                .limit(1),
+            Filter::new()
+                .author(pk)
+                .kinds([Kind::TextNote, Kind::Custom(KIND_PICTURE)])
+                .limit(50),
         ];
         let Some(rx) = self.fetch_start(relays, filters)? else {
             return Ok(ProfileFetch::Unreachable);
@@ -1241,6 +1925,11 @@ impl Core {
             Arc::strong_count(&session.store),
             1,
             "a task still holds the store"
+        );
+        debug_assert_eq!(
+            Arc::strong_count(&session.media),
+            1,
+            "a task still holds the media cache"
         );
     }
 
@@ -2754,7 +3443,15 @@ impl Core {
             self.store()?.identity_pubkey(id),
             Err(Error::NoSuchIdentity)
         ) {
-            self.session.as_mut().ok_or(Error::Locked)?.mls.remove(id)?;
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            let mls_res = session.mls.remove(id);
+            let media_res = session
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            mls_res?;
+            media_res?;
         }
         done?;
         synced

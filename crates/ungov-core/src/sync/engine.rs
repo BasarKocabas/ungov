@@ -18,6 +18,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::sleep;
 use ungov_proto::OnionUrl;
+use ungov_proto::media::{KIND_BLOSSOM_SERVERS, KIND_PICTURE};
 use ungov_proto::policy::Preset;
 use ungov_transport::Transport;
 
@@ -279,6 +280,11 @@ impl Engine {
         self.ctx.wake(identity, None);
     }
 
+    /// The active transport shared by sync and on-demand Blossom media requests.
+    pub fn transport(&self) -> Arc<dyn Transport> {
+        self.ctx.transport.clone()
+    }
+
     /// Why this identity's inbox on `relay` can't be read now, if it can't.
     pub fn inbox_error(&self, identity: i64, relay: i64) -> Option<String> {
         lock_map(&self.ctx.inbox_errors)
@@ -397,6 +403,7 @@ async fn publish_row(
             // votes, or community traffic on this relay now that it holds the event. Other
             // relays wait for their own copy (see `standing_filters`).
             if event.kind == Kind::TextNote
+                || event.kind == Kind::Custom(KIND_PICTURE)
                 || event.kind == KIND_COMMENT
                 || event.kind == KIND_COMMUNITY_DEF
             {
@@ -1362,9 +1369,11 @@ fn standing_filters(
         let f = Filter::new().authors(follows).kinds([
             Kind::Metadata,
             Kind::TextNote,
+            Kind::Custom(KIND_PICTURE),
             Kind::EventDeletion,
             Kind::Reaction,
             Kind::RelayList,
+            Kind::Custom(KIND_BLOSSOM_SERVERS),
         ]);
         filters.push(with_since(f));
     }
@@ -1372,11 +1381,11 @@ fn standing_filters(
     let mut hidden = store.pending_for(identity, relay)?;
     hidden.extend(store.unsent_own(identity)?);
 
-    let mut own = store.events_matching(
-        &Filter::new()
-            .author(pubkey)
-            .kinds([Kind::TextNote, KIND_COMMENT]),
-    )?;
+    let mut own = store.events_matching(&Filter::new().author(pubkey).kinds([
+        Kind::TextNote,
+        Kind::Custom(KIND_PICTURE),
+        KIND_COMMENT,
+    ]))?;
     own.retain(|(_, id)| !hidden.contains(id));
     own.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     let own: Vec<EventId> = own

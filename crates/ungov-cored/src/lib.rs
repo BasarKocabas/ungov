@@ -1698,6 +1698,7 @@ impl Daemon {
         }
         gone(fs::remove_dir_all(dir.join("tor")))?;
         gone(fs::remove_dir_all(dir.join("mls")))?;
+        gone(fs::remove_dir_all(dir.join("media")))?;
         let link = fs::symlink_metadata(dir).map(|m| m.is_symlink());
         gone(match link {
             Ok(true) => fs::remove_file(dir),

@@ -34,6 +34,7 @@ const VERSION: u32 = 1;
 
 pub const MAIN_DB_LABEL: &[u8] = b"ungov main.db v1";
 pub const MLS_DB_LABEL: &[u8] = b"ungov mls.db v1";
+pub const MEDIA_DB_LABEL: &[u8] = b"ungov/media-cache/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

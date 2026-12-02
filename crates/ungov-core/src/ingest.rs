@@ -3,6 +3,8 @@
 use nostr::event::{Event, EventId, Kind};
 use nostr::key::PublicKey;
 use rusqlite::{Transaction, params};
+use ungov_proto::OnionBlobUrl;
+use ungov_proto::media::{KIND_PICTURE, MAX_NOTE_ATTACHMENTS, MAX_PICTURE_IMAGES, PublicImeta};
 use ungov_proto::policy::kind_allowed;
 use ungov_proto::pow;
 
@@ -206,7 +208,7 @@ fn ingest_as(
 fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, Error> {
     match event.kind {
         Kind::Metadata => {
-            // Only `name` and `about`; every other profile field is ignored (guide 11.1).
+            // `name`, `about`, and onion-only `picture`/`banner` (guide 11.1, MEDIA_DESIGN §3.4).
             let json: serde_json::Value = serde_json::from_str(&event.content).unwrap_or_default();
             // Cut to our own limits, so one profile cannot bloat every view showing it.
             let field = |k, max| {
@@ -214,20 +216,45 @@ fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, E
                     .and_then(|v| v.as_str())
                     .map(|s| s.chars().take(max).collect::<String>())
             };
+            let imetas: Vec<PublicImeta> = event
+                .tags
+                .iter()
+                .filter_map(|t| PublicImeta::parse(t.as_slice()).ok())
+                .take(4)
+                .collect();
+            let picture = extract_profile_media(&json, "picture", event, &imetas);
+            let banner = extract_profile_media(&json, "banner", event, &imetas);
             tx.execute(
-                "INSERT OR REPLACE INTO profile (pubkey, event_rowid, name, about, updated_at)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO profile
+                   (pubkey, event_rowid, name, about, updated_at,
+                    picture_url, picture_sha256, banner_url, banner_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     event.pubkey.as_bytes().as_slice(),
                     rowid,
                     field("name", crate::social::MAX_NAME),
                     field("about", crate::social::MAX_ABOUT),
-                    event.created_at.as_secs() as i64
+                    event.created_at.as_secs() as i64,
+                    picture.as_ref().map(|(u, _, _)| u.to_string()),
+                    picture.as_ref().map(|(_, h, _)| h.as_str()),
+                    banner.as_ref().map(|(u, _, _)| u.to_string()),
+                    banner.as_ref().map(|(_, h, _)| h.as_str()),
                 ],
             )?;
+            if let Some((url, sha256, imeta)) = picture {
+                insert_profile_media_row(tx, rowid, &event.id, 0, "picture", &url, &sha256, imeta)?;
+            }
+            if let Some((url, sha256, imeta)) = banner {
+                insert_profile_media_row(tx, rowid, &event.id, 1, "banner", &url, &sha256, imeta)?;
+            }
+            Ok(vec![])
+        }
+        k if k == Kind::Custom(KIND_PICTURE) => {
+            derive_event_media(tx, rowid, event, MAX_PICTURE_IMAGES)?;
             Ok(vec![])
         }
         Kind::TextNote => {
+            derive_event_media(tx, rowid, event, MAX_NOTE_ATTACHMENTS)?;
             let (root, reply) = (marked(event, "root"), marked(event, "reply"));
             let Some(parent) = reply.or(root) else {
                 return Ok(vec![]);
@@ -270,6 +297,7 @@ fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, E
             Ok(vec![])
         }
         k if k == crate::community::KIND_COMMENT => {
+            derive_event_media(tx, rowid, event, MAX_NOTE_ATTACHMENTS)?;
             Ok(crate::community::derive_post(tx, rowid, event)?
                 .into_iter()
                 .collect())
@@ -284,6 +312,152 @@ fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, E
         }
         _ => Ok(vec![]),
     }
+}
+
+/// Extract up to `cap` valid public onion `imeta` tags into `event_media` (`role = 'attachment'`).
+/// Invalid or non-onion `imeta` tags are silently ignored so they never fail text event ingest.
+fn derive_event_media(
+    tx: &Transaction,
+    rowid: i64,
+    event: &Event,
+    cap: usize,
+) -> Result<(), Error> {
+    let mut ord: i64 = 0;
+    for tag in event.tags.iter() {
+        if ord as usize >= cap {
+            break;
+        }
+        let Ok(imeta) = PublicImeta::parse(tag.as_slice()) else {
+            continue;
+        };
+        let fallbacks: Vec<String> = imeta.fallbacks.iter().map(ToString::to_string).collect();
+        let fb_json = serde_json::to_string(&fallbacks).expect("fallback vec serializes");
+        tx.prepare_cached(
+            "INSERT INTO event_media
+               (event_rowid, event_id, ord, role, url, sha256, mime, size, width, height, alt, fallbacks_json)
+             VALUES (?1, ?2, ?3, 'attachment', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?
+        .execute(params![
+            rowid,
+            event.id.as_bytes().as_slice(),
+            ord,
+            imeta.url.to_string(),
+            imeta.sha256,
+            imeta.mime,
+            imeta.size.map(|s| s as i64),
+            imeta.dim.map(|(w, _)| i64::from(w)),
+            imeta.dim.map(|(_, h)| i64::from(h)),
+            imeta.alt,
+            fb_json,
+        ])?;
+        ord += 1;
+    }
+    Ok(())
+}
+
+/// Extract a validated onion-only `picture` or `banner` from `kind:0` JSON + optional matching
+/// `imeta` tag (`docs/MEDIA_DESIGN.md` §3.4). If any raw `imeta` tag targeting the same URL
+/// declares a conflicting `x` hash, the field is ignored.
+fn extract_profile_media<'a>(
+    json: &serde_json::Value,
+    field: &str,
+    event: &Event,
+    imetas: &'a [PublicImeta],
+) -> Option<(OnionBlobUrl, String, Option<&'a PublicImeta>)> {
+    let raw = json.get(field)?.as_str()?;
+    let url: OnionBlobUrl = raw.parse().ok()?;
+    let embedded = url.extracted_sha256().map(str::to_owned);
+    // Reject if any raw `imeta` tag for this URL carries an `x` hash conflicting with the URL hash.
+    if let Some(ref emb) = embedded
+        && has_conflicting_imeta_hash(event, &url, emb)
+    {
+        return None;
+    }
+    let matched = imetas.iter().find(|im| im.url == url);
+    match (embedded, matched) {
+        (Some(embedded), Some(im)) => {
+            if embedded == im.sha256 {
+                Some((url, im.sha256.clone(), Some(im)))
+            } else {
+                None
+            }
+        }
+        (None, Some(im)) => Some((url, im.sha256.clone(), Some(im))),
+        (Some(embedded), None) => Some((url, embedded, None)),
+        (None, None) => None,
+    }
+}
+
+fn has_conflicting_imeta_hash(event: &Event, target: &OnionBlobUrl, expected: &str) -> bool {
+    for tag in event.tags.iter() {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) != Some("imeta") {
+            continue;
+        }
+        let mut tag_url: Option<OnionBlobUrl> = None;
+        let mut tag_x: Option<&str> = None;
+        for item in &s[1..] {
+            if let Some((k, v)) = item.split_once(' ') {
+                match k {
+                    "url" => tag_url = v.parse().ok(),
+                    "x" => tag_x = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if tag_url.as_ref() == Some(target)
+            && let Some(x) = tag_x
+            && x != expected
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_profile_media_row(
+    tx: &Transaction,
+    rowid: i64,
+    event_id: &EventId,
+    ord: i64,
+    role: &str,
+    url: &OnionBlobUrl,
+    sha256: &str,
+    imeta: Option<&PublicImeta>,
+) -> Result<(), Error> {
+    let (mime, size, width, height, fb_json) = match imeta {
+        Some(im) => {
+            let fbs: Vec<String> = im.fallbacks.iter().map(ToString::to_string).collect();
+            (
+                im.mime.as_str(),
+                im.size.map(|s| s as i64),
+                im.dim.map(|(w, _)| i64::from(w)),
+                im.dim.map(|(_, h)| i64::from(h)),
+                serde_json::to_string(&fbs).expect("fallback vec serializes"),
+            )
+        }
+        None => ("", None, None, None, "[]".to_owned()),
+    };
+    tx.prepare_cached(
+        "INSERT INTO event_media
+           (event_rowid, event_id, ord, role, url, sha256, mime, size, width, height, alt, fallbacks_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
+    )?
+    .execute(params![
+        rowid,
+        event_id.as_bytes().as_slice(),
+        ord,
+        role,
+        url.to_string(),
+        sha256,
+        mime,
+        size,
+        width,
+        height,
+        fb_json,
+    ])?;
+    Ok(())
 }
 
 /// NIP-10 marked `e` tag: `["e", <id>, <relay>, <marker>, ...]`.
@@ -476,13 +650,20 @@ mod tests {
     }
 
     #[test]
-    fn profiles_replace_and_keep_only_name_and_about() {
+    fn profiles_replace_and_keep_only_safe_fields() {
         let (_d, mut s) = store();
         let k = Keys::generate();
         let content = r#"{"name":"ann","about":"hi","picture":"http://x/y.png","nip05":"a@b"}"#;
         let old = ev(&k, Kind::Metadata, content, vec![], NOW - 10, 0);
-        let new = ev(&k, Kind::Metadata, r#"{"name":"ann2"}"#, vec![], NOW, 0);
         put(&mut s, &old).unwrap();
+        // Clearnet picture URL is silently ignored (INV-1, P-3).
+        assert!(
+            s.profile_media(&k.public_key(), "picture")
+                .unwrap()
+                .is_none()
+        );
+
+        let new = ev(&k, Kind::Metadata, r#"{"name":"ann2"}"#, vec![], NOW, 0);
         put(&mut s, &new).unwrap();
         assert_eq!(put(&mut s, &old).unwrap(), Ingested::Superseded);
         let row: (Option<String>, Option<String>) = s
@@ -500,7 +681,129 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(cols, 5); // pubkey, event_rowid, name, about, updated_at: nothing else is kept
+        // pubkey, event_rowid, name, about, updated_at, picture_url, picture_sha256,
+        // banner_url, banner_sha256: no nip05/lud16/etc.
+        assert_eq!(cols, 9);
+    }
+
+    #[test]
+    fn profile_and_event_media_ingest_enforces_onion_and_cascades() {
+        let (_d, mut s) = store();
+        let k = Keys::generate();
+        let onion = ungov_proto::OnionV3Addr::from_public_key([9; 32]);
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let pic_url = format!("http://{onion}/{h1}.jpg");
+        let ban_url = format!("http://{onion}/{h2}.png");
+
+        // Onion picture with matching imeta + onion banner with embedded hash only.
+        let imeta = Tag::parse([
+            "imeta",
+            &format!("url {pic_url}"),
+            "m image/jpeg",
+            &format!("x {h1}"),
+            "size 1234",
+            "dim 256x256",
+        ])
+        .unwrap();
+        let prof_json = serde_json::json!({
+            "name": "bob",
+            "picture": pic_url,
+            "banner": ban_url,
+        })
+        .to_string();
+        let prof = ev(&k, Kind::Metadata, &prof_json, vec![imeta], NOW, 0);
+        put(&mut s, &prof).unwrap();
+        let pic = s
+            .profile_media(&k.public_key(), "picture")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pic.sha256, h1);
+        assert_eq!(pic.size, Some(1234));
+        assert_eq!(pic.dim, Some((256, 256)));
+        let ban = s.profile_media(&k.public_key(), "banner").unwrap().unwrap();
+        assert_eq!(ban.sha256, h2);
+        assert_eq!(ban.size, None);
+
+        // Kind 20 with 1 valid onion imeta and 1 clearnet imeta: clearnet ignored, valid kept.
+        let good_imeta = Tag::parse([
+            "imeta",
+            &format!("url {pic_url}"),
+            "m image/jpeg",
+            &format!("x {h1}"),
+            "size 555",
+            "dim 64x64",
+            "alt sunset",
+        ])
+        .unwrap();
+        let clearnet_imeta = Tag::parse([
+            "imeta",
+            &format!("url https://example.com/{h2}.jpg"),
+            "m image/jpeg",
+            &format!("x {h2}"),
+        ])
+        .unwrap();
+        let pic_post = ev(
+            &k,
+            Kind::Custom(KIND_PICTURE),
+            "caption",
+            vec![
+                Tag::parse(["title", "My Pic"]).unwrap(),
+                Tag::parse(["content-warning", "spoilers"]).unwrap(),
+                good_imeta.clone(),
+                clearnet_imeta,
+            ],
+            NOW,
+            0,
+        );
+        put(&mut s, &pic_post).unwrap();
+        let (author, att, has_cw) = s.event_media_by_id(&pic_post.id, 0).unwrap().unwrap();
+        assert_eq!(author, k.public_key());
+        assert_eq!(att.sha256, h1);
+        assert_eq!(att.alt.as_deref(), Some("sunset"));
+        assert!(has_cw);
+        assert!(s.event_media_by_id(&pic_post.id, 1).unwrap().is_none());
+
+        // NIP-09 deletion cascades event_media rows cleanly.
+        let del = ev(
+            &k,
+            Kind::EventDeletion,
+            "",
+            vec![Tag::event(pic_post.id)],
+            NOW + 1,
+            0,
+        );
+        put(&mut s, &del).unwrap();
+        assert!(s.event_media_by_id(&pic_post.id, 0).unwrap().is_none());
+
+        // Kind 1 root note (no reply/root tags) still derives event_media.
+        let note = ev(&k, Kind::TextNote, "with pic", vec![good_imeta], NOW, 0);
+        put(&mut s, &note).unwrap();
+        assert!(s.event_media_by_id(&note.id, 0).unwrap().is_some());
+
+        // Kind 0 with conflicting imeta `x` hash for the picture URL -> picture ignored (§3.4).
+        let k2 = Keys::generate();
+        let bad_imeta = Tag::parse([
+            "imeta",
+            &format!("url {pic_url}"),
+            "m image/jpeg",
+            &format!("x {h2}"),
+        ])
+        .unwrap();
+        let bad_prof = ev(
+            &k2,
+            Kind::Metadata,
+            &serde_json::json!({"name": "bad", "picture": pic_url}).to_string(),
+            vec![bad_imeta],
+            NOW,
+            0,
+        );
+        put(&mut s, &bad_prof).unwrap();
+        assert!(
+            s.profile_media(&k2.public_key(), "picture")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -14,11 +14,13 @@ use nostr::nips::nip19::{FromBech32, Nip19Coordinate, ToBech32};
 use nostr::types::RelayUrl;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 use ungov_proto::OnionUrl;
+use ungov_proto::media::MAX_NOTE_ATTACHMENTS;
 
 use crate::Error;
 use crate::ingest::LOCAL_MIN_POW;
+use crate::media::{MediaAttachment, UploadRef};
 use crate::social::{self, Author, MAX_NOTE, MAX_PAGE, MAX_THREAD, RESPONSE_TEXT};
-use crate::store::Store;
+use crate::store::{self, Store};
 use crate::sync::Draft;
 
 /// NIP-72 community definition (addressable, `30000..40000`).
@@ -278,6 +280,8 @@ pub struct PostView {
     pub approved: bool,
     /// Reported (kind 1984) by at least one effective trusted moderator.
     pub reported: bool,
+    /// Validated public onion media attachments from `event_media`.
+    pub media: Vec<MediaAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -623,22 +627,31 @@ pub(crate) fn definition_draft(
     ))
 }
 
-/// Kind 1111 community top-level post (`reply_to = None`) or nested reply (`reply_to = Some`).
-pub(crate) fn post_draft(
+/// Kind 1111 community post or nested reply with optional NIP-92 `imeta` attachments (`<= 4`).
+pub(crate) fn post_draft_with_media(
     store: &Store,
     identity: i64,
     community: &CommunityId,
     text: &str,
     reply_to: Option<&EventId>,
+    attachments: &[UploadRef],
 ) -> Result<Draft, Error> {
-    if text.trim().is_empty() || text.len() > MAX_NOTE {
+    if attachments.len() > MAX_NOTE_ATTACHMENTS {
+        return Err(Error::Invalid("too many image attachments"));
+    }
+    if attachments.is_empty() && (text.trim().is_empty() || text.len() > MAX_NOTE) {
         return Err(Error::Invalid("post text is empty or too long"));
     }
     let me = store.identity_pubkey(identity)?;
     not_linking(store, &me, &community.owner)?;
+    let mut imetas = Vec::with_capacity(attachments.len());
+    for uref in attachments {
+        imetas.push(social::resolve_upload_imeta(store, identity, uref)?);
+    }
+    let content = social::append_attachment_urls(text, &imetas)?;
     let coord = community.coord();
     let owner_hex = community.owner.to_hex();
-    let tags = match reply_to {
+    let mut tags = match reply_to {
         None => vec![
             tag(&["A", &coord]),
             tag(&["a", &coord]),
@@ -667,9 +680,12 @@ pub(crate) fn post_draft(
             ]
         }
     };
+    for im in &imetas {
+        tags.push(im.to_tag());
+    }
     Ok(Draft {
         kind: KIND_COMMENT,
-        content: text.to_owned(),
+        content,
         tags,
     })
 }
@@ -1072,6 +1088,10 @@ impl ViewCtx<'_> {
             .query_row([e.id.as_bytes().as_slice()], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
+        let media = match store::rowid(&self.store.conn, &e.id)? {
+            Some(rowid) => self.store.event_media_for_rowid(rowid, "attachment")?,
+            None => Vec::new(),
+        };
         Ok(PostView {
             id: e.id,
             community: self.community.clone(),
@@ -1089,6 +1109,7 @@ impl ViewCtx<'_> {
             replies_total: replies_total.max(0) as u32,
             approved,
             reported,
+            media,
         })
     }
 }
@@ -1253,11 +1274,17 @@ pub fn posts(
     let mut cut = false;
     for (_, _, raw, _, _) in &rows {
         let v = ctx.post_view(raw, None, 0)?;
-        let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len);
+        let media_json: usize = v
+            .media
+            .iter()
+            .map(|m| 320 + m.alt.as_deref().map_or(0, json_escaped_len) + m.fallbacks.len() * 160)
+            .sum();
+        let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len) + media_json;
         let json_size = POST_JSON_OVERHEAD
             + coord_json
             + json_escaped_len(&v.content)
-            + v.author.name.as_deref().map_or(0, json_escaped_len);
+            + v.author.name.as_deref().map_or(0, json_escaped_len)
+            + media_json;
         if !out.is_empty()
             && (used + size > RESPONSE_TEXT || json_used + json_size > RESPONSE_JSON_BUDGET)
         {
@@ -1483,11 +1510,17 @@ pub fn thread(
             .map(|b| EventId::from_slice(b).map_err(|_| Error::BadDatabase))
             .transpose()?;
         let v = ctx.post_view(raw, parent_id, *depth)?;
-        let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len);
+        let media_json: usize = v
+            .media
+            .iter()
+            .map(|m| 320 + m.alt.as_deref().map_or(0, json_escaped_len) + m.fallbacks.len() * 160)
+            .sum();
+        let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len) + media_json;
         let json_size = POST_JSON_OVERHEAD
             + coord_json
             + json_escaped_len(&v.content)
-            + v.author.name.as_deref().map_or(0, json_escaped_len);
+            + v.author.name.as_deref().map_or(0, json_escaped_len)
+            + media_json;
         if !out.is_empty()
             && (used + size > RESPONSE_TEXT || json_used + json_size > RESPONSE_JSON_BUDGET)
         {

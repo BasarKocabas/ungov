@@ -13,11 +13,19 @@ use nostr::filter::{Filter, MatchEventOptions};
 use nostr::key::{Keys, PublicKey, SecretKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use secrecy::{ExposeSecret, SecretBox};
-use ungov_proto::OnionUrl;
+use ungov_proto::media::{
+    KIND_BLOSSOM_SERVERS, MAX_BLOSSOM_SERVERS, MAX_IMETA_FALLBACKS, is_allowed_image_mime,
+    is_sha256_hex, parse_blossom_server_list,
+};
+use ungov_proto::{OnionBlobUrl, OnionHttpBase, OnionUrl};
 use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::groups::HistoryRule;
+use crate::media::{
+    BlossomAuthMode, BlossomServerEntry, DeleteTarget, MediaAttachment, ProfileMedia,
+    ServerUploadSuccess,
+};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS identity (
@@ -243,7 +251,8 @@ CREATE TABLE IF NOT EXISTS mls_invite (
 -- Derived data, rebuilt from `event` if lost. Rows go with their event (cascade).
 CREATE TABLE IF NOT EXISTS profile (
   pubkey BLOB PRIMARY KEY, event_rowid INTEGER NOT NULL REFERENCES event(rowid) ON DELETE CASCADE,
-  name TEXT, about TEXT, updated_at INTEGER NOT NULL
+  name TEXT, about TEXT, updated_at INTEGER NOT NULL,
+  picture_url TEXT, picture_sha256 TEXT, banner_url TEXT, banner_sha256 TEXT
 );
 CREATE TABLE IF NOT EXISTS thread_edge (
   child_rowid INTEGER PRIMARY KEY REFERENCES event(rowid) ON DELETE CASCADE,
@@ -315,6 +324,50 @@ CREATE TABLE IF NOT EXISTS community_mod_override (
   community TEXT NOT NULL, pubkey BLOB NOT NULL, trust INTEGER NOT NULL,
   PRIMARY KEY (identity_id, community, pubkey)
 );
+
+-- Media (Phase 8, docs/MEDIA_DESIGN.md §8.1).
+-- Per-identity configured onion Blossom servers (published as kind:10063).
+CREATE TABLE IF NOT EXISTS blossom_server (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  ord INTEGER NOT NULL,
+  auth_mode TEXT NOT NULL DEFAULT 'ephemeral',
+  PRIMARY KEY (identity_id, url)
+);
+CREATE INDEX IF NOT EXISTS blossom_server_ord ON blossom_server (identity_id, ord);
+-- Derived public media references from kind:20, kind:1, kind:1111, kind:0 (cascade with event).
+CREATE TABLE IF NOT EXISTS event_media (
+  event_rowid INTEGER NOT NULL REFERENCES event(rowid) ON DELETE CASCADE,
+  event_id BLOB NOT NULL,
+  ord INTEGER NOT NULL,
+  role TEXT NOT NULL DEFAULT 'attachment',
+  url TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER,
+  width INTEGER,
+  height INTEGER,
+  alt TEXT,
+  fallbacks_json TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (event_rowid, ord)
+);
+CREATE INDEX IF NOT EXISTS event_media_event_id ON event_media (event_id, ord);
+-- Per-identity uploads and per-(blob, server) ephemeral delete keys (inside SQLCipher main.db).
+CREATE TABLE IF NOT EXISTS media_upload (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL,
+  server_url TEXT NOT NULL,
+  blob_url TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  auth_mode TEXT NOT NULL DEFAULT 'ephemeral',
+  delete_key BLOB,
+  uploaded_at INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, sha256, server_url)
+);
+CREATE INDEX IF NOT EXISTS media_upload_lookup ON media_upload (identity_id, sha256);
 ";
 
 pub struct Store {
@@ -2664,6 +2717,489 @@ impl Store {
         )?;
         Ok(())
     }
+
+    // ── Media (Phase 8, docs/MEDIA_DESIGN.md §8.1) ──────────────────────────
+
+    /// Configured onion Blossom servers for `identity`, ordered by `ord`.
+    pub fn blossom_servers(&self, identity: i64) -> Result<Vec<BlossomServerEntry>, Error> {
+        self.identity_pubkey(identity)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT url, auth_mode FROM blossom_server WHERE identity_id = ? ORDER BY ord, url",
+        )?;
+        let rows = stmt
+            .query_map([identity], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (raw_url, raw_mode) in rows {
+            let url: OnionHttpBase = raw_url.parse().map_err(|_| Error::BadDatabase)?;
+            let auth_mode = BlossomAuthMode::parse(&raw_mode).unwrap_or_default();
+            out.push(BlossomServerEntry { url, auth_mode });
+        }
+        Ok(out)
+    }
+
+    /// Add or update one onion Blossom server for `identity` (capped at `MAX_BLOSSOM_SERVERS`).
+    pub fn blossom_server_add(
+        &mut self,
+        identity: i64,
+        url: &OnionHttpBase,
+        auth_mode: BlossomAuthMode,
+    ) -> Result<(), Error> {
+        self.identity_pubkey(identity)?;
+        let canonical = url.to_string();
+        let existing: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT ord FROM blossom_server WHERE identity_id = ?1 AND url = ?2")?
+            .query_row(params![identity, &canonical], |r| r.get(0))
+            .optional()?;
+        if existing.is_some() {
+            self.conn.execute(
+                "UPDATE blossom_server SET auth_mode = ?1 WHERE identity_id = ?2 AND url = ?3",
+                params![auth_mode.as_str(), identity, &canonical],
+            )?;
+            return Ok(());
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM blossom_server WHERE identity_id = ?",
+            [identity],
+            |r| r.get(0),
+        )?;
+        if count as usize >= MAX_BLOSSOM_SERVERS {
+            return Err(Error::Invalid("too many Blossom servers configured"));
+        }
+        let next_ord: i64 = self.conn.query_row(
+            "SELECT coalesce(max(ord) + 1, 0) FROM blossom_server WHERE identity_id = ?",
+            [identity],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO blossom_server (identity_id, url, ord, auth_mode) VALUES (?1, ?2, ?3, ?4)",
+            params![identity, &canonical, next_ord, auth_mode.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Remove an onion Blossom server for `identity`. Returns whether a row was deleted.
+    pub fn blossom_server_remove(
+        &mut self,
+        identity: i64,
+        url: &OnionHttpBase,
+    ) -> Result<bool, Error> {
+        self.identity_pubkey(identity)?;
+        let n = self.conn.execute(
+            "DELETE FROM blossom_server WHERE identity_id = ?1 AND url = ?2",
+            params![identity, url.to_string()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Onion Blossom servers published in `author`'s latest stored `kind:10063` event.
+    pub fn author_blossom_servers(&self, author: &PublicKey) -> Result<Vec<OnionHttpBase>, Error> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached("SELECT raw FROM event WHERE pubkey = ?1 AND kind = ?2")?
+            .query_row(
+                params![
+                    author.as_bytes().as_slice(),
+                    i64::from(KIND_BLOSSOM_SERVERS)
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        let event = Event::from_json(raw).map_err(|_| Error::BadDatabase)?;
+        Ok(parse_blossom_server_list(&event))
+    }
+
+    /// True if a `kind:10063` event for `author` is already stored locally (even if empty).
+    pub fn has_author_blossom_list(&self, author: &PublicKey) -> Result<bool, Error> {
+        let found: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT 1 FROM event WHERE pubkey = ?1 AND kind = ?2")?
+            .query_row(
+                params![
+                    author.as_bytes().as_slice(),
+                    i64::from(KIND_BLOSSOM_SERVERS)
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Derived media attachments for one stored event rowid and role (`'attachment'`).
+    pub fn event_media_for_rowid(
+        &self,
+        event_rowid: i64,
+        role: &str,
+    ) -> Result<Vec<MediaAttachment>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ord, url, sha256, mime, size, width, height, alt, fallbacks_json
+               FROM event_media
+              WHERE event_rowid = ?1 AND role = ?2
+              ORDER BY ord",
+        )?;
+        let rows = stmt
+            .query_map(params![event_rowid, role], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (ord, raw_url, sha256, mime, size, w, h, alt, fb_json) in rows {
+            let Ok(url) = raw_url.parse::<OnionBlobUrl>() else {
+                continue;
+            };
+            let fallbacks = parse_fallbacks_json(&fb_json);
+            let dim = match (w, h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+                _ => None,
+            };
+            out.push(MediaAttachment {
+                ord: ord.max(0) as u32,
+                url,
+                sha256,
+                mime,
+                size: size.and_then(|s| (s > 0).then_some(s as u64)),
+                dim,
+                alt,
+                fallbacks,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Look up one attachment by `(event_id, ord)` together with the event's author and whether
+    /// the event carries a `content-warning` tag (used by `prepare_public_fetch`).
+    pub fn event_media_by_id(
+        &self,
+        event_id: &EventId,
+        ord: u32,
+    ) -> Result<Option<(PublicKey, MediaAttachment, bool)>, Error> {
+        struct Row {
+            pk_bytes: Vec<u8>,
+            raw: String,
+            raw_url: String,
+            sha256: String,
+            mime: String,
+            size: Option<i64>,
+            w: Option<i64>,
+            h: Option<i64>,
+            alt: Option<String>,
+            fb_json: String,
+        }
+        let row: Option<Row> = self
+            .conn
+            .prepare_cached(
+                "SELECT e.pubkey, e.raw, m.url, m.sha256, m.mime, m.size, m.width, m.height,
+                            m.alt, m.fallbacks_json
+                       FROM event_media m
+                       JOIN event e ON e.rowid = m.event_rowid
+                      WHERE m.event_id = ?1 AND m.ord = ?2 AND m.role = 'attachment'",
+            )?
+            .query_row(
+                params![event_id.as_bytes().as_slice(), i64::from(ord)],
+                |r| {
+                    Ok(Row {
+                        pk_bytes: r.get(0)?,
+                        raw: r.get(1)?,
+                        raw_url: r.get(2)?,
+                        sha256: r.get(3)?,
+                        mime: r.get(4)?,
+                        size: r.get(5)?,
+                        w: r.get(6)?,
+                        h: r.get(7)?,
+                        alt: r.get(8)?,
+                        fb_json: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(Row {
+            pk_bytes,
+            raw,
+            raw_url,
+            sha256,
+            mime,
+            size,
+            w,
+            h,
+            alt,
+            fb_json,
+        }) = row
+        else {
+            return Ok(None);
+        };
+        let author = PublicKey::from_slice(&pk_bytes).map_err(|_| Error::BadDatabase)?;
+        let url: OnionBlobUrl = raw_url.parse().map_err(|_| Error::BadDatabase)?;
+        let ev = Event::from_json(&raw).map_err(|_| Error::BadDatabase)?;
+        let has_cw = ev
+            .tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("content-warning"));
+        let dim = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+            _ => None,
+        };
+        Ok(Some((
+            author,
+            MediaAttachment {
+                ord,
+                url,
+                sha256,
+                mime,
+                size: size.and_then(|s| (s > 0).then_some(s as u64)),
+                dim,
+                alt,
+                fallbacks: parse_fallbacks_json(&fb_json),
+            },
+            has_cw,
+        )))
+    }
+
+    /// Validated onion-only profile `picture` or `banner` metadata for `pubkey`.
+    pub fn profile_media(
+        &self,
+        pubkey: &PublicKey,
+        role: &str,
+    ) -> Result<Option<ProfileMedia>, Error> {
+        let row: Option<(i64, Option<String>, Option<String>)> = match role {
+            "picture" => self
+                .conn
+                .prepare_cached(
+                    "SELECT event_rowid, picture_url, picture_sha256 FROM profile WHERE pubkey = ?",
+                )?
+                .query_row([pubkey.as_bytes().as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?,
+            "banner" => self
+                .conn
+                .prepare_cached(
+                    "SELECT event_rowid, banner_url, banner_sha256 FROM profile WHERE pubkey = ?",
+                )?
+                .query_row([pubkey.as_bytes().as_slice()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?,
+            _ => return Ok(None),
+        };
+        let Some((event_rowid, Some(raw_url), Some(sha256))) = row else {
+            return Ok(None);
+        };
+        let Ok(url) = raw_url.parse::<OnionBlobUrl>() else {
+            return Ok(None);
+        };
+        if !is_sha256_hex(&sha256) {
+            return Ok(None);
+        }
+        // Enrich with optional size/dim/fallbacks from matching event_media row (if present).
+        let extra = self
+            .event_media_for_rowid(event_rowid, role)?
+            .into_iter()
+            .next();
+        Ok(Some(ProfileMedia {
+            url,
+            sha256,
+            size: extra.as_ref().and_then(|m| m.size),
+            dim: extra.as_ref().and_then(|m| m.dim),
+            fallbacks: extra.map_or_else(Vec::new, |m| m.fallbacks),
+        }))
+    }
+
+    /// Record a completed server upload and its per-(blob, server) ephemeral delete key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn media_upload_record(
+        &mut self,
+        identity: i64,
+        sha256: &str,
+        mime: &str,
+        size: u64,
+        width: u32,
+        height: u32,
+        success: &ServerUploadSuccess,
+        uploaded_at: u64,
+    ) -> Result<(), Error> {
+        self.identity_pubkey(identity)?;
+        let delete_key: Option<&[u8]> = success.delete_key.as_ref().map(|k| &k[..]);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO media_upload
+               (identity_id, sha256, server_url, blob_url, mime, size, width, height, auth_mode, delete_key, uploaded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                identity,
+                sha256,
+                success.server.to_string(),
+                success.descriptor.url.to_string(),
+                mime,
+                size as i64,
+                i64::from(width),
+                i64::from(height),
+                success.auth_mode.as_str(),
+                delete_key,
+                uploaded_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve a caller's [`crate::media::UploadRef`] against `identity`'s own verified
+    /// `media_upload` rows (INV-1, INV-6: refuses unknown, cross-identity, or non-onion refs).
+    pub fn media_upload_resolve(
+        &self,
+        identity: i64,
+        sha256: &str,
+    ) -> Result<Option<ResolvedUpload>, Error> {
+        if !is_sha256_hex(sha256) {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT u.blob_url, u.mime, u.size, u.width, u.height
+               FROM media_upload u
+               LEFT JOIN blossom_server s
+                 ON s.identity_id = u.identity_id AND s.url = u.server_url
+              WHERE u.identity_id = ?1 AND u.sha256 = ?2
+              ORDER BY coalesce(s.ord, 999999), u.uploaded_at DESC, u.server_url",
+        )?;
+        let rows = stmt
+            .query_map(params![identity, sha256], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut primary: Option<(OnionBlobUrl, String, u64, u32, u32)> = None;
+        let mut fallbacks = Vec::new();
+        for (raw_url, mime, size, w, h) in rows {
+            if !is_allowed_image_mime(&mime) || size <= 0 || w <= 0 || h <= 0 {
+                continue;
+            }
+            let Ok(url) = raw_url.parse::<OnionBlobUrl>() else {
+                continue;
+            };
+            if url.extracted_sha256().is_some_and(|h| h != sha256) {
+                continue;
+            }
+            match &primary {
+                None => primary = Some((url, mime, size as u64, w as u32, h as u32)),
+                Some((p, _, _, _, _)) => {
+                    if &url != p
+                        && !fallbacks.contains(&url)
+                        && fallbacks.len() < MAX_IMETA_FALLBACKS
+                    {
+                        fallbacks.push(url);
+                    }
+                }
+            }
+        }
+        Ok(
+            primary.map(|(url, mime, size, width, height)| ResolvedUpload {
+                sha256: sha256.to_owned(),
+                url,
+                fallbacks,
+                mime,
+                size,
+                dim: (width, height),
+            }),
+        )
+    }
+
+    /// Return all Blossom servers and stored delete keys for `(identity, sha256)`.
+    pub fn media_upload_delete_targets(
+        &self,
+        identity: i64,
+        sha256: &str,
+    ) -> Result<Vec<DeleteTarget>, Error> {
+        if !is_sha256_hex(sha256) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT server_url, auth_mode, delete_key
+               FROM media_upload
+              WHERE identity_id = ?1 AND sha256 = ?2
+              ORDER BY server_url",
+        )?;
+        let rows = stmt
+            .query_map(params![identity, sha256], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (raw_server, raw_mode, raw_key) in rows {
+            let Ok(server) = raw_server.parse::<OnionHttpBase>() else {
+                continue;
+            };
+            let auth_mode = BlossomAuthMode::parse(&raw_mode).unwrap_or_default();
+            let delete_key = raw_key.and_then(|bytes| {
+                let mut v = Zeroizing::new(bytes);
+                let arr: [u8; 32] = v.as_slice().try_into().ok()?;
+                v.clear();
+                Some(Zeroizing::new(arr))
+            });
+            out.push(DeleteTarget {
+                server,
+                auth_mode,
+                delete_key,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remove a `media_upload` row after successful server deletion.
+    pub fn media_upload_remove_server(
+        &mut self,
+        identity: i64,
+        sha256: &str,
+        server: &OnionHttpBase,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM media_upload WHERE identity_id = ?1 AND sha256 = ?2 AND server_url = ?3",
+            params![identity, sha256, server.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+/// Verified upload metadata resolved from `media_upload` for `UploadRef` publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUpload {
+    pub sha256: String,
+    pub url: OnionBlobUrl,
+    pub fallbacks: Vec<OnionBlobUrl>,
+    pub mime: String,
+    pub size: u64,
+    pub dim: (u32, u32),
+}
+
+fn parse_fallbacks_json(json: &str) -> Vec<OnionBlobUrl> {
+    let Ok(raw) = serde_json::from_str::<Vec<String>>(json) else {
+        return Vec::new();
+    };
+    raw.into_iter()
+        .filter_map(|s| s.parse::<OnionBlobUrl>().ok())
+        .take(MAX_IMETA_FALLBACKS)
+        .collect()
 }
 
 /// The `d_tag` column: `Some("")` for replaceable kinds, the `d` value for addressable kinds.
@@ -2923,6 +3459,15 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
             }
         }
         tx.commit()?;
+    }
+    // Phase 8 task 3: onion-only profile picture & banner columns.
+    if has("profile", "picture_url")? == Some(false) {
+        conn.execute_batch(
+            "ALTER TABLE profile ADD COLUMN picture_url TEXT;
+             ALTER TABLE profile ADD COLUMN picture_sha256 TEXT;
+             ALTER TABLE profile ADD COLUMN banner_url TEXT;
+             ALTER TABLE profile ADD COLUMN banner_sha256 TEXT;",
+        )?;
     }
     Ok(())
 }
@@ -3203,7 +3748,10 @@ mod tests {
              INSERT INTO mls_group VALUES (1, x'01', x'02', '', 5);
              CREATE TABLE mls_invite (wrap_id BLOB, identity_id INTEGER, inviter BLOB, raw TEXT,
              received_at INTEGER);
-             INSERT INTO mls_invite VALUES (x'01', 1, x'02', '{}', 5);",
+             INSERT INTO mls_invite VALUES (x'01', 1, x'02', '{}', 5);
+             CREATE TABLE profile (pubkey BLOB PRIMARY KEY, event_rowid INTEGER, name TEXT,
+             about TEXT, updated_at INTEGER);
+             INSERT INTO profile VALUES (x'01', 1, 'alice', 'hi', 5);",
         )
         .unwrap();
         migrate(&conn).unwrap();
@@ -3226,6 +3774,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, ("keep".to_owned(), None, None));
+        let pic: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT picture_url, picture_sha256, banner_url, banner_sha256 FROM profile",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(pic, (None, None, None, None));
         // A fresh database: nothing to migrate.
         let fresh = Connection::open_in_memory().unwrap();
         migrate(&fresh).unwrap();
