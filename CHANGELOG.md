@@ -145,6 +145,7 @@
 ### Phase 8 — Media
 
 - Phase start: pins refreshed — `nostr` `0.45.8` → `0.45.9` (crates.io, via `[patch."https://github.com/nostrdevkit/nostr"]`; local `fuzz/Cargo.lock` updated too). Rust toolchain `1.100.1`, MDK `v0.20.0` (`7b5f8426`), `arti-client` / `tor-rtcompat` `0.49.0`, `iced` `0.14.0`, and all other pins are already newest; `rusqlite` stays held at `0.40.2` for MDK `v0.20.0` (`RUSTSEC-2026-0459` stays ignored), and `RUSTSEC-2026-0192` stays ignored for `iced 0.14.0`. Also fixed a Linux `AF_UNIX` `ECONNRESET` race in `ungov-cored`'s `Daemon::notify` (`Zeroizing` 64-byte drain instead of 1 byte so short unexpected client writes don't leave unread bytes on close).
+- Specs and media design (task 1): vendored NIP-68, NIP-B7, NIP-92, NIP-94 (`nostr-protocol/nips` @ `bec0fc89`), Blossom BUDs `00`/`01`/`02`/`03`/`06`/`08`/`11`/`12` + `LICENSE.txt` (`hzrd149/blossom` @ `72ccc5dc`), and Marmot `features/encrypted-media*.md` (`marmot-protocol/marmot` @ `677a4b5c`), all verified against upstream git blob hashes; verified media kinds (`20`, `10063`, `24242`, `15`), MDK `v0.20.0` encrypted-media v2 APIs, and candidate crates in `docs/DECISIONS.md`; drafted `docs/MEDIA_DESIGN.md` for human approval before implementation.
 
 ### Phase 3 — Client daemon and social basics
 
