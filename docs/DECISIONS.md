@@ -34,7 +34,8 @@ Phase 8 refresh (2026-12-02): `nostr` `0.45.8` → `0.45.9` (crates.io, via `[pa
 | `tracing-subscriber` | 0.3.23 | 2026-11-18 | `default-features = false`; `fmt`, `std` in `ungov-relayd`. |
 | `futures-util` | 0.3.34 | 2026-11-18 | Already in the tree through `tokio-tungstenite`. Features `sink`, `std`. |
 | `argon2` / `hkdf` / `sha2` | 0.6.0 / 0.13.0 / 0.11.3 | 2026-11-30 | sha2 0.11.2 → 0.11.3 (0.11.2 yanked, found by `cargo deny`). Phase 6 refresh: sha2 0.11.1 → 0.11.2. Vault KDF and sub-keys (`ungov-core`). Dev profile builds argon2, blake2, scrypt, salsa20 at `opt-level = 3` so tests at the floor parameters stay fast. |
-| `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping only. |
+| `chacha20poly1305` | 0.11.0 | 2026-11-17 | Vault key wrapping and Marmot encrypted media (`encrypted-media-v2`, `0x8002` group avatars). |
+| `aes-gcm` | 0.11.1 | 2026-12-02 | `default-features = false`, features `["aes", "alloc", "zeroize"]` in `ungov-core` only; NIP-17 `kind:15` DM file AES-256-GCM encryption (Phase 8 task 4; Apache-2.0 OR MIT, pure RustCrypto matching `chacha20poly1305`, zero network crates). |
 | `zeroize` / `secrecy` | 1.9.2 / 0.10.3 | 2026-11-20 | Phase 2 refresh: zeroize 1.9.1 → 1.9.2 |
 | `serde` / `serde_json` / `toml` | 1.0.229 / 1.0.154 / 1.2.3 | 2026-11-27 | Phase 6 refresh: toml 1.2.2 → 1.2.3 |
 | `thiserror` / `tracing` | 2.0.21 / 0.1.44 | 2026-11-17 | |

@@ -18,8 +18,11 @@ use cgka_engine::key_package::{KeyPackageRequirements, key_package_metadata};
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::SystemWallClock;
 use cgka_traits::app_components::{
-    AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, decode_nostr_routing_v1,
-    default_group_components, encode_nostr_routing_v1,
+    AppComponentData, EncryptedMediaPolicyV2, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+    GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GroupBlossomImageV1, NOSTR_ROUTING_COMPONENT_ID,
+    NostrRoutingV1, decode_encrypted_media_policy_v2, decode_group_blossom_image_v1,
+    decode_nostr_routing_v1, default_group_components, encode_encrypted_media_policy_v2,
+    encode_group_blossom_image_v1, encode_nostr_routing_v1,
 };
 use cgka_traits::app_event::MarmotAppEvent;
 use cgka_traits::engine::{KeyPackage, OutboundWelcome, SendResult};
@@ -40,8 +43,11 @@ use transport_nostr_peeler::{
     KIND_MARMOT_WELCOME_RUMOR, NostrInboxSealer, NostrMlsPeeler, sealed_welcome_event_len,
 };
 
-use ungov_proto::OnionUrl;
+use ungov_proto::media::{
+    MARMOT_LOCATOR_BLOSSOM_V1, MAX_BLOSSOM_SERVERS, MAX_NOTE_ATTACHMENTS, MarmotImetaV2,
+};
 use ungov_proto::policy::Preset;
+use ungov_proto::{OnionHttpBase, OnionUrl};
 
 use crate::Error;
 use crate::store::{GroupMessage, GroupRow, Store};
@@ -118,12 +124,14 @@ impl Mls {
                 .identity(keys.public_key().to_bytes().to_vec())
                 .account_identity_proof_signer(Arc::new(ProofSigner(keys.clone())))
                 .feature_registry(feature_registry())
-                // MDK's defaults (profile, admin policy, lifecycle) plus Nostr routing.
-                .supported_app_components(
-                    default_group_components()
-                        .into_iter()
-                        .chain([NOSTR_ROUTING_COMPONENT_ID, HISTORY_COMPONENT_ID]),
-                )
+                // MDK's defaults (profile, admin policy, lifecycle) plus Nostr routing,
+                // encrypted media v2 (0x800b), group Blossom image (0x8002), and history rule.
+                .supported_app_components(default_group_components().into_iter().chain([
+                    NOSTR_ROUTING_COMPONENT_ID,
+                    GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                    GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+                    HISTORY_COMPONENT_ID,
+                ]))
                 .peeler(Box::new(NostrMlsPeeler::default()))
                 .build()
                 .map_err(|e| Error::Mls(e.to_string()))?;
@@ -520,10 +528,122 @@ pub fn history(engine: &MlsEngine, gid: &GroupId) -> Result<Option<HistoryRule>,
     })
 }
 
+/// Decoded `marmot.group.encrypted-media.v2` (`0x800b`) policy filtered to onion endpoints (INV-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMediaPolicy {
+    pub blossom_v1_allowed: bool,
+    pub endpoints: Vec<OnionHttpBase>,
+}
+
+/// Encode `marmot.group.encrypted-media.v2` (`0x800b`) with ordered, deduplicated onion Blossom
+/// server endpoints (up to [`MAX_BLOSSOM_SERVERS`]). Requires at least one server.
+pub fn media_policy_component(servers: &[OnionHttpBase]) -> Result<AppComponentData, Error> {
+    let mut urls = Vec::new();
+    for srv in servers {
+        let w = srv.to_whatwg_string();
+        if !urls.contains(&w) {
+            urls.push(w);
+            if urls.len() >= MAX_BLOSSOM_SERVERS {
+                break;
+            }
+        }
+    }
+    if urls.is_empty() {
+        return Err(Error::Invalid(
+            "at least one onion Blossom server is required for group media",
+        ));
+    }
+    let policy = EncryptedMediaPolicyV2::blossom_default(urls).map_err(Error::Mls)?;
+    let data = encode_encrypted_media_policy_v2(&policy).map_err(Error::Mls)?;
+    Ok(AppComponentData {
+        component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        data,
+    })
+}
+
+/// Read and decode a group's `0x800b` encrypted-media policy, filtering endpoints strictly to
+/// valid onion `OnionHttpBase` values (INV-1). Returns `Ok(None)` if `0x800b` is absent.
+pub fn media_policy(engine: &MlsEngine, gid: &GroupId) -> Result<Option<GroupMediaPolicy>, Error> {
+    use cgka_traits::engine::CgkaEngine;
+    let Some(bytes) = engine
+        .app_component(gid, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID)
+        .map_err(|e| Error::Mls(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let policy = decode_encrypted_media_policy_v2(&bytes).map_err(Error::Mls)?;
+    let blossom_v1_allowed = policy
+        .allowed_locator_kinds
+        .iter()
+        .any(|k| k == MARMOT_LOCATOR_BLOSSOM_V1);
+    let mut endpoints = Vec::new();
+    if blossom_v1_allowed {
+        for ep in &policy.default_blob_endpoints {
+            if ep.locator_kind != MARMOT_LOCATOR_BLOSSOM_V1 {
+                continue;
+            }
+            if let Ok(base) = ep.base_url.parse::<OnionHttpBase>()
+                && !endpoints.contains(&base)
+            {
+                endpoints.push(base);
+                if endpoints.len() >= MAX_BLOSSOM_SERVERS {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(GroupMediaPolicy {
+        blossom_v1_allowed,
+        endpoints,
+    }))
+}
+
+/// Encode `marmot.group.blossom.image.v1` (`0x8002`) — pass `GroupBlossomImageV1::default()` to clear.
+pub fn avatar_component(img: &GroupBlossomImageV1) -> Result<AppComponentData, Error> {
+    let data = encode_group_blossom_image_v1(img).map_err(Error::Mls)?;
+    Ok(AppComponentData {
+        component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+        data,
+    })
+}
+
+/// Read and decode a group's `0x8002` encrypted avatar state (`None` if absent or cleared).
+pub fn avatar(engine: &MlsEngine, gid: &GroupId) -> Result<Option<GroupBlossomImageV1>, Error> {
+    use cgka_traits::engine::CgkaEngine;
+    let Some(bytes) = engine
+        .app_component(gid, GROUP_BLOSSOM_IMAGE_COMPONENT_ID)
+        .map_err(|e| Error::Mls(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let img = decode_group_blossom_image_v1(&bytes).map_err(Error::Mls)?;
+    Ok(img.is_present().then_some(img))
+}
+
+/// Parse valid Marmot `encrypted-media-v2` `imeta` tags from an inner `kind:9` message.
+/// Validation is attachment-local: malformed `imeta` tags are skipped without dropping
+/// the message or sibling valid attachments, capped at [`MAX_NOTE_ATTACHMENTS`].
+pub fn parse_marmot_imeta_tags(tags: &[Vec<String>]) -> Vec<MarmotImetaV2> {
+    let mut out = Vec::new();
+    for tag in tags {
+        if tag.first().map(String::as_str) != Some("imeta") {
+            continue;
+        }
+        if let Ok(parsed) = MarmotImetaV2::parse(tag) {
+            out.push(parsed);
+            if out.len() >= MAX_NOTE_ATTACHMENTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Most tags kept of a received group message.
 pub const MAX_TAGS: usize = 32;
-/// Most bytes of tag values kept of a received group message.
-pub const MAX_TAG_BYTES: usize = 4096;
+/// Most bytes of tag values kept of a received group message (sized for up to 4
+/// `encrypted-media-v2` `imeta` tags with multiple onion locators and filenames).
+pub const MAX_TAG_BYTES: usize = 8192;
 
 /// A decrypted application message as stored: MDK's inner app event (Marmot
 /// `foundation/application-messages.md`). `None` if it does not decode or its kind is out of
@@ -579,6 +699,7 @@ pub fn message(
         content,
         created_at: event.created_at,
         channel,
+        media: Vec::new(),
     })
 }
 

@@ -14,17 +14,18 @@ use nostr::key::{Keys, PublicKey, SecretKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use secrecy::{ExposeSecret, SecretBox};
 use ungov_proto::media::{
-    KIND_BLOSSOM_SERVERS, MAX_BLOSSOM_SERVERS, MAX_IMETA_FALLBACKS, is_allowed_image_mime,
-    is_sha256_hex, parse_blossom_server_list,
+    KIND_BLOSSOM_SERVERS, MARMOT_LOCATOR_BLOSSOM_V1, MAX_BLOSSOM_SERVERS, MAX_IMETA_FALLBACKS,
+    MAX_MARMOT_LOCATORS, is_allowed_image_mime, is_sha256_hex, parse_blossom_server_list,
 };
 use ungov_proto::{OnionBlobUrl, OnionHttpBase, OnionUrl};
 use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::groups::HistoryRule;
+use crate::media::crypto::hex_decode_fixed;
 use crate::media::{
-    BlossomAuthMode, BlossomServerEntry, DeleteTarget, MediaAttachment, ProfileMedia,
-    ServerUploadSuccess,
+    BlossomAuthMode, BlossomServerEntry, DeleteTarget, DmMediaAttachment, GroupMediaAttachment,
+    MediaAttachment, ProfileMedia, ServerUploadSuccess,
 };
 
 const SCHEMA: &str = "
@@ -368,6 +369,43 @@ CREATE TABLE IF NOT EXISTS media_upload (
   PRIMARY KEY (identity_id, sha256, server_url)
 );
 CREATE INDEX IF NOT EXISTS media_upload_lookup ON media_upload (identity_id, sha256);
+-- Marmot encrypted-media-v2 per-message attachments (fork-safe: keyed by msg_id, not epoch).
+CREATE TABLE IF NOT EXISTS group_message_media (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  group_id BLOB NOT NULL,
+  msg_id BLOB NOT NULL,
+  ord INTEGER NOT NULL,
+  locator_urls_json TEXT NOT NULL,
+  ciphertext_sha256 TEXT NOT NULL,
+  plaintext_sha256 TEXT NOT NULL,
+  nonce_hex TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  file_key_blob BLOB,
+  PRIMARY KEY (identity_id, group_id, msg_id, ord)
+);
+CREATE INDEX IF NOT EXISTS group_message_media_msg
+  ON group_message_media (identity_id, msg_id);
+CREATE INDEX IF NOT EXISTS group_message_media_ct
+  ON group_message_media (identity_id, group_id, ciphertext_sha256);
+-- NIP-17 kind:15 encrypted DM file attachments (AES-256-GCM key + nonce inside SQLCipher main.db).
+CREATE TABLE IF NOT EXISTS dm_media (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  rumor_id BLOB NOT NULL,
+  url TEXT NOT NULL,
+  fallbacks_json TEXT NOT NULL DEFAULT '[]',
+  ciphertext_sha256 TEXT NOT NULL,
+  plaintext_sha256 TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER,
+  width INTEGER,
+  height INTEGER,
+  key_blob BLOB NOT NULL,
+  nonce_blob BLOB NOT NULL,
+  PRIMARY KEY (identity_id, rumor_id)
+);
 ";
 
 pub struct Store {
@@ -437,6 +475,8 @@ pub struct GroupMessage {
     pub created_at: u64,
     /// A chat message's channel id (`""`: the default channel); a kind 30078's `d` tag.
     pub channel: String,
+    /// Parsed Marmot `encrypted-media-v2` attachments (metadata only; never keys/nonces).
+    pub media: Vec<GroupMediaAttachment>,
 }
 
 impl std::fmt::Debug for GroupMessage {
@@ -722,6 +762,8 @@ pub struct DmMessage {
     pub truncated: bool,
     /// Our sent messages only (views only; see `dm::conversation`).
     pub delivery: Option<Delivery>,
+    /// Parsed NIP-17 `kind:15` encrypted image attachment (metadata only; never key/nonce).
+    pub media: Option<DmMediaAttachment>,
 }
 
 /// The peer's copy of a sent message, counted over the peer's inbox relays.
@@ -1060,8 +1102,13 @@ impl Store {
     }
 
     /// Delete everything this store holds of a group's history: its messages (chat, the
-    /// channel directory) and its past-group row. `secure_delete` overwrites them.
+    /// channel directory), their encrypted-media rows, and its past-group row.
+    /// `secure_delete` overwrites them.
     pub fn group_history_delete(&mut self, identity: i64, group_id: &[u8]) -> Result<u64, Error> {
+        self.conn.execute(
+            "DELETE FROM group_message_media WHERE identity_id = ? AND group_id = ?",
+            params![identity, group_id],
+        )?;
         let n = self.conn.execute(
             "DELETE FROM group_message WHERE identity_id = ? AND group_id = ?",
             params![identity, group_id],
@@ -1789,14 +1836,275 @@ impl Store {
         )? > 0)
     }
 
+    /// Withdraw a group message on fork/reorg rollback (`AppMessageInvalidated`): marks
+    /// `group_message.invalid = 1`, deletes its `group_message_media` rows, and returns every
+    /// `(group_id, ciphertext_sha256)` pair that is no longer referenced by any remaining row
+    /// for `(identity, group_id)` so the caller can purge it from `MediaCache`.
     pub fn group_message_invalidate(
         &mut self,
         identity: i64,
         message_id: &[u8],
-    ) -> Result<(), Error> {
-        self.conn.execute(
+    ) -> Result<Vec<(Vec<u8>, String)>, Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE group_message SET invalid = 1 WHERE identity_id = ? AND message_id = ?",
             params![identity, message_id],
+        )?;
+        let affected: Vec<(Vec<u8>, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT group_id, ciphertext_sha256
+                   FROM group_message_media
+                  WHERE identity_id = ?1 AND msg_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![identity, message_id], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM group_message_media WHERE identity_id = ?1 AND msg_id = ?2",
+            params![identity, message_id],
+        )?;
+        let mut unreferenced = Vec::new();
+        for (gid, ct_hash) in affected {
+            let still_used: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM group_message_media
+                        WHERE identity_id = ?1 AND group_id = ?2 AND ciphertext_sha256 = ?3
+                     )",
+                )?
+                .query_row(params![identity, gid.as_slice(), ct_hash.as_str()], |r| {
+                    r.get(0)
+                })?;
+            if !still_used {
+                unreferenced.push((gid, ct_hash));
+            }
+        }
+        tx.commit()?;
+        Ok(unreferenced)
+    }
+
+    /// Store parsed Marmot `encrypted-media-v2` attachments for a group message.
+    pub fn group_message_media_add(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        msg_id: &[u8],
+        entries: &[NewGroupMessageMedia],
+    ) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for e in entries {
+            let loc_json = serde_json::to_string(&e.locators).map_err(|_| Error::BadDatabase)?;
+            let (w, h) = match e.dim {
+                Some((w, h)) => (Some(i64::from(w)), Some(i64::from(h))),
+                None => (None, None),
+            };
+            let key_slice = e.file_key.as_ref().map(|k| k.as_slice());
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO group_message_media
+                   (identity_id, group_id, msg_id, ord, locator_urls_json, ciphertext_sha256,
+                    plaintext_sha256, nonce_hex, mime, filename, width, height, file_key_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?
+            .execute(params![
+                identity,
+                group_id,
+                msg_id,
+                i64::from(e.ord),
+                loc_json,
+                e.ciphertext_sha256,
+                e.plaintext_sha256,
+                e.nonce_hex,
+                e.mime,
+                e.filename,
+                w,
+                h,
+                key_slice,
+            ])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load public-view attachment metadata for one group message (no keys/nonces).
+    pub fn group_message_media_for_msg(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        msg_id: &[u8],
+    ) -> Result<Vec<GroupMediaAttachment>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ord, locator_urls_json, ciphertext_sha256, plaintext_sha256,
+                    mime, filename, width, height
+               FROM group_message_media
+              WHERE identity_id = ?1 AND group_id = ?2 AND msg_id = ?3
+              ORDER BY ord",
+        )?;
+        let rows = stmt
+            .query_map(params![identity, group_id, msg_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (ord, loc_json, ct_hash, pt_hash, mime, filename, w, h) in rows {
+            let Ok(ord) = u32::try_from(ord) else {
+                continue;
+            };
+            let pairs = parse_locator_pairs_json(&loc_json);
+            let locators = onion_blossom_locators_from_pairs(&pairs, &ct_hash);
+            let dim = match (w, h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => {
+                    Some((u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
+                        .filter(|(w, h)| *w > 0 && *h > 0)
+                }
+                _ => None,
+            };
+            out.push(GroupMediaAttachment {
+                ord,
+                locators,
+                ciphertext_sha256: ct_hash,
+                plaintext_sha256: pt_hash,
+                mime,
+                filename,
+                dim,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Load one valid group message's attachment metadata + optional stored `file_key` for fetch.
+    pub fn group_message_media_row(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        msg_id: &[u8],
+        ord: u32,
+    ) -> Result<Option<GroupMessageMediaSecretRow>, Error> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT m.epoch, gm.locator_urls_json, gm.ciphertext_sha256, gm.plaintext_sha256,
+                        gm.nonce_hex, gm.mime, gm.filename, gm.width, gm.height, gm.file_key_blob
+                   FROM group_message_media gm
+                   JOIN group_message m
+                     ON m.identity_id = gm.identity_id
+                    AND m.group_id = gm.group_id
+                    AND m.message_id = gm.msg_id
+                  WHERE gm.identity_id = ?1
+                    AND gm.group_id = ?2
+                    AND gm.msg_id = ?3
+                    AND gm.ord = ?4
+                    AND m.invalid = 0",
+            )?
+            .query_row(params![identity, group_id, msg_id, i64::from(ord)], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<Vec<u8>>>(9)?,
+                ))
+            })
+            .optional()?;
+        let Some((epoch, loc_json, ct_hash, pt_hash, nonce_hex, mime, filename, w, h, key_raw)) =
+            row
+        else {
+            return Ok(None);
+        };
+        let Some(nonce) = hex_decode_fixed::<12>(&nonce_hex) else {
+            return Err(Error::BadDatabase);
+        };
+        let file_key = match key_raw {
+            Some(bytes) => {
+                let mut v = Zeroizing::new(bytes);
+                let arr: [u8; 32] = v.as_slice().try_into().map_err(|_| Error::BadDatabase)?;
+                v.clear();
+                Some(Zeroizing::new(arr))
+            }
+            None => None,
+        };
+        let dim = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                Some((u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
+                    .filter(|(w, h)| *w > 0 && *h > 0)
+            }
+            _ => None,
+        };
+        Ok(Some(GroupMessageMediaSecretRow {
+            group_id: group_id.to_vec(),
+            msg_id: msg_id.to_vec(),
+            ord,
+            epoch: epoch.max(0) as u64,
+            locators: parse_locator_pairs_json(&loc_json),
+            ciphertext_sha256: ct_hash,
+            plaintext_sha256: pt_hash,
+            nonce,
+            mime,
+            filename,
+            dim,
+            file_key,
+        }))
+    }
+
+    /// True iff at least one non-invalidated group message for `(identity, group_id)` still
+    /// references `ciphertext_sha256` (TOCTOU guard for off-lock fetches vs `AppMessageInvalidated`).
+    pub fn group_message_media_has_valid(
+        &self,
+        identity: i64,
+        group_id: &[u8],
+        ciphertext_sha256: &str,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1
+                     FROM group_message_media gm
+                     JOIN group_message m
+                       ON m.identity_id = gm.identity_id
+                      AND m.group_id = gm.group_id
+                      AND m.message_id = gm.msg_id
+                    WHERE gm.identity_id = ?1
+                      AND gm.group_id = ?2
+                      AND gm.ciphertext_sha256 = ?3
+                      AND m.invalid = 0
+                 )",
+            )?
+            .query_row(params![identity, group_id, ciphertext_sha256], |r| r.get(0))?)
+    }
+
+    /// Backfill a lazily derived `file_key` for a stored group attachment row.
+    pub fn group_message_media_set_key(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        msg_id: &[u8],
+        ord: u32,
+        key: &[u8; 32],
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE group_message_media
+                SET file_key_blob = ?1
+              WHERE identity_id = ?2 AND group_id = ?3 AND msg_id = ?4 AND ord = ?5",
+            params![key.as_slice(), identity, group_id, msg_id, i64::from(ord)],
         )?;
         Ok(())
     }
@@ -1831,6 +2139,9 @@ impl Store {
             .map(|row| message_from(row?, group_id, channel))
             .collect::<Result<Vec<_>, Error>>()?;
         out.reverse();
+        for m in &mut out {
+            m.media = self.group_message_media_for_msg(identity, group_id, &m.message_id)?;
+        }
         Ok(out)
     }
 
@@ -2003,19 +2314,164 @@ impl Store {
                 r.get(4)?,
             ))
         })?;
-        rows.map(|row| {
+        let mut out = Vec::new();
+        for row in rows {
             let (id, sender, at, content, state) = row?;
-            Ok(DmMessage {
-                rumor_id: EventId::from_slice(&id).map_err(|_| Error::BadDatabase)?,
+            let rumor_id = EventId::from_slice(&id).map_err(|_| Error::BadDatabase)?;
+            let media = self.dm_media_for_msg(identity, &rumor_id)?;
+            out.push(DmMessage {
+                rumor_id,
                 sender: PublicKey::from_slice(&sender).map_err(|_| Error::BadDatabase)?,
                 created_at: at as u64,
                 content,
                 state,
                 truncated: false,
                 delivery: None,
+                media,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Public-view attachment metadata for one NIP-17 `kind:15` DM message (no key/nonce).
+    pub fn dm_media_for_msg(
+        &self,
+        identity: i64,
+        rumor_id: &EventId,
+    ) -> Result<Option<DmMediaAttachment>, Error> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT url, fallbacks_json, ciphertext_sha256, plaintext_sha256,
+                        mime, size, width, height
+                   FROM dm_media
+                  WHERE identity_id = ?1 AND rumor_id = ?2",
+            )?
+            .query_row(params![identity, rumor_id.as_bytes().as_slice()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
             })
-        })
-        .collect()
+            .optional()?;
+        let Some((raw_url, fb_json, ct_hash, pt_hash, mime, size, w, h)) = row else {
+            return Ok(None);
+        };
+        let Ok(url) = raw_url.parse::<OnionBlobUrl>() else {
+            return Ok(None);
+        };
+        let dim = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                Some((u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
+                    .filter(|(w, h)| *w > 0 && *h > 0)
+            }
+            _ => None,
+        };
+        Ok(Some(DmMediaAttachment {
+            url,
+            fallbacks: parse_fallbacks_json(&fb_json),
+            ciphertext_sha256: ct_hash,
+            plaintext_sha256: pt_hash,
+            mime,
+            size: size.filter(|&n| n > 0).map(|n| n as u64),
+            dim,
+        }))
+    }
+
+    /// Load a NIP-17 `kind:15` DM media row including its AES-256-GCM key & nonce for fetch.
+    pub fn dm_media_row(
+        &self,
+        identity: i64,
+        rumor_id: &EventId,
+    ) -> Result<Option<DmMediaSecretRow>, Error> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT m.peer, m.sender, dm.url, dm.fallbacks_json, dm.ciphertext_sha256,
+                        dm.plaintext_sha256, dm.mime, dm.size, dm.width, dm.height,
+                        dm.key_blob, dm.nonce_blob
+                   FROM dm_media dm
+                   JOIN dm_message m
+                     ON m.identity_id = dm.identity_id
+                    AND m.rumor_id = dm.rumor_id
+                  WHERE dm.identity_id = ?1 AND dm.rumor_id = ?2",
+            )?
+            .query_row(params![identity, rumor_id.as_bytes().as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Vec<u8>>(10)?,
+                    r.get::<_, Vec<u8>>(11)?,
+                ))
+            })
+            .optional()?;
+        let Some((
+            peer_raw,
+            sender_raw,
+            raw_url,
+            fb_json,
+            ct_hash,
+            pt_hash,
+            mime,
+            size,
+            w,
+            h,
+            key_raw,
+            nonce_raw,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let peer = PublicKey::from_slice(&peer_raw).map_err(|_| Error::BadDatabase)?;
+        let sender = PublicKey::from_slice(&sender_raw).map_err(|_| Error::BadDatabase)?;
+        let url: OnionBlobUrl = raw_url.parse().map_err(|_| Error::BadDatabase)?;
+        let mut key_vec = Zeroizing::new(key_raw);
+        let key_arr: [u8; 32] = key_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::BadDatabase)?;
+        key_vec.clear();
+        let mut nonce_vec = Zeroizing::new(nonce_raw);
+        let nonce_arr: [u8; 12] = nonce_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::BadDatabase)?;
+        nonce_vec.clear();
+        let dim = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                Some((u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
+                    .filter(|(w, h)| *w > 0 && *h > 0)
+            }
+            _ => None,
+        };
+        Ok(Some(DmMediaSecretRow {
+            rumor_id: *rumor_id,
+            peer,
+            sender,
+            url,
+            fallbacks: parse_fallbacks_json(&fb_json),
+            ciphertext_sha256: ct_hash,
+            plaintext_sha256: pt_hash,
+            mime,
+            size: size.filter(|&n| n > 0).map(|n| n as u64),
+            dim,
+            key: Zeroizing::new(key_arr),
+            nonce: nonce_arr,
+        }))
     }
 
     /// Links a sent message to the wrap addressed to the peer.
@@ -3192,6 +3648,150 @@ pub struct ResolvedUpload {
     pub dim: (u32, u32),
 }
 
+/// New Marmot `encrypted-media-v2` attachment row to store in `group_message_media`.
+pub struct NewGroupMessageMedia {
+    pub ord: u32,
+    pub locators: Vec<(String, String)>,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub nonce_hex: String,
+    pub mime: String,
+    pub filename: String,
+    pub dim: Option<(u32, u32)>,
+    pub file_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl std::fmt::Debug for NewGroupMessageMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewGroupMessageMedia")
+            .field("ord", &self.ord)
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("mime", &self.mime)
+            .field("has_file_key", &self.file_key.is_some())
+            .finish()
+    }
+}
+
+/// Stored group message attachment with secret `file_key` & `nonce` (redacted in `Debug`).
+pub struct GroupMessageMediaSecretRow {
+    pub group_id: Vec<u8>,
+    pub msg_id: Vec<u8>,
+    pub ord: u32,
+    pub epoch: u64,
+    pub locators: Vec<(String, String)>,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub nonce: [u8; 12],
+    pub mime: String,
+    pub filename: String,
+    pub dim: Option<(u32, u32)>,
+    pub file_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl std::fmt::Debug for GroupMessageMediaSecretRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupMessageMediaSecretRow")
+            .field("ord", &self.ord)
+            .field("epoch", &self.epoch)
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("mime", &self.mime)
+            .field("has_file_key", &self.file_key.is_some())
+            .finish()
+    }
+}
+
+/// Stored NIP-17 `kind:15` DM attachment with secret AES-256-GCM key & nonce (redacted in `Debug`).
+pub struct DmMediaSecretRow {
+    pub rumor_id: EventId,
+    pub peer: PublicKey,
+    pub sender: PublicKey,
+    pub url: OnionBlobUrl,
+    pub fallbacks: Vec<OnionBlobUrl>,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub mime: String,
+    pub size: Option<u64>,
+    pub dim: Option<(u32, u32)>,
+    pub key: Zeroizing<[u8; 32]>,
+    pub nonce: [u8; 12],
+}
+
+impl std::fmt::Debug for DmMediaSecretRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmMediaSecretRow")
+            .field("rumor_id", &self.rumor_id)
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("mime", &self.mime)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+/// Insert a NIP-17 `kind:15` DM attachment row inside `dm::ingest_wrap`'s transaction.
+pub(crate) fn dm_media_add(
+    tx: &Transaction,
+    identity: i64,
+    rumor_id: &EventId,
+    att: &ungov_proto::media::DmFileAttachment,
+) -> Result<(), Error> {
+    let key = Zeroizing::new(hex_decode_fixed::<32>(&att.key_hex).ok_or(Error::BadDatabase)?);
+    let nonce = hex_decode_fixed::<12>(&att.nonce_hex).ok_or(Error::BadDatabase)?;
+    let fb_strings: Vec<String> = att.fallbacks.iter().map(ToString::to_string).collect();
+    let fb_json = serde_json::to_string(&fb_strings).map_err(|_| Error::BadDatabase)?;
+    let (w, h) = match att.dim {
+        Some((w, h)) => (Some(i64::from(w)), Some(i64::from(h))),
+        None => (None, None),
+    };
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO dm_media
+           (identity_id, rumor_id, url, fallbacks_json, ciphertext_sha256, plaintext_sha256,
+            mime, size, width, height, key_blob, nonce_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?
+    .execute(params![
+        identity,
+        rumor_id.as_bytes().as_slice(),
+        att.url.to_string(),
+        fb_json,
+        att.ciphertext_sha256,
+        att.plaintext_sha256,
+        att.mime,
+        att.size.map(|n| n as i64),
+        w,
+        h,
+        key.as_slice(),
+        nonce.as_slice(),
+    ])?;
+    Ok(())
+}
+
+fn parse_locator_pairs_json(json: &str) -> Vec<(String, String)> {
+    serde_json::from_str::<Vec<(String, String)>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_MARMOT_LOCATORS)
+        .collect()
+}
+
+pub(crate) fn onion_blossom_locators_from_pairs(
+    pairs: &[(String, String)],
+    ciphertext_sha256: &str,
+) -> Vec<OnionBlobUrl> {
+    let mut out = Vec::new();
+    for (kind, val) in pairs {
+        if kind != MARMOT_LOCATOR_BLOSSOM_V1 {
+            continue;
+        }
+        if let Ok(u) = val.parse::<OnionBlobUrl>()
+            && u.extracted_sha256().is_none_or(|h| h == ciphertext_sha256)
+            && !out.contains(&u)
+        {
+            out.push(u);
+        }
+    }
+    out
+}
+
 fn parse_fallbacks_json(json: &str) -> Vec<OnionBlobUrl> {
     let Ok(raw) = serde_json::from_str::<Vec<String>>(json) else {
         return Vec::new();
@@ -3398,6 +3998,7 @@ fn message_from(row: MessageRow, group_id: &[u8], channel: &str) -> Result<Group
         content,
         created_at: at as u64,
         channel: channel.to_owned(),
+        media: Vec::new(),
     })
 }
 
@@ -3646,6 +4247,7 @@ mod tests {
             content: "hi".into(),
             created_at: at,
             channel: "c".into(),
+            media: Vec::new(),
         };
         assert!(s.group_message_add(a.id, &m(2, 20)).unwrap());
         assert!(s.group_message_add(a.id, &m(1, 10)).unwrap());
@@ -3808,6 +4410,7 @@ mod tests {
             content: format!("m{id}"),
             created_at: 7,
             channel: String::new(),
+            media: Vec::new(),
         };
         for (id, ms) in [(9, "5"), (8, "40"), (7, "999"), (6, "x"), (5, "1000")] {
             assert!(s.group_message_add(a.id, &m(id, ms)).unwrap());
@@ -3854,6 +4457,7 @@ mod tests {
             content: "x".into(),
             created_at: u64::from(id),
             channel: String::new(),
+            media: Vec::new(),
         };
         for m in [msg(1, 1, 9), msg(1, 2, 9), msg(1, 3, 30078), msg(2, 1, 9)] {
             s.group_message_add(a.id, &m).unwrap();
@@ -3926,6 +4530,7 @@ mod tests {
             content: "x".into(),
             created_at: 1,
             channel: String::new(),
+            media: Vec::new(),
         };
         s.group_message_add(a.id, &m).unwrap();
         s.group_message_app_id(a.id, &m.message_id, &[9; 32])
@@ -4252,6 +4857,7 @@ mod tests {
             content: secret_text.into(),
             created_at: 100,
             channel: String::new(),
+            media: Vec::new(),
         };
         let d = format!("{msg:?}");
         assert!(!d.contains(secret_text), "{d}");
@@ -4389,5 +4995,173 @@ mod tests {
         assert_eq!(vote_of(&up.id), 1);
         assert_eq!(vote_of(&down.id), -1);
         assert_eq!(vote_of(&other.id), 0);
+    }
+
+    #[test]
+    fn group_message_media_invalidate_and_history_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 1).unwrap();
+        let gid = vec![0x11; 16];
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let h3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let nonce = "00112233445566778899aabb";
+        let onion = format!(
+            "http://{}/{h1}",
+            ungov_proto::OnionV3Addr::from_public_key([9; 32])
+        );
+        let mk_msg = |id: u8| GroupMessage {
+            group_id: gid.clone(),
+            message_id: vec![id; 32],
+            sender: vec![2; 32],
+            epoch: 3,
+            kind: 9,
+            tags: Vec::new(),
+            content: format!("msg {id}"),
+            created_at: u64::from(id),
+            channel: String::new(),
+            media: Vec::new(),
+        };
+        s.group_message_add(a.id, &mk_msg(1)).unwrap();
+        s.group_message_add(a.id, &mk_msg(2)).unwrap();
+
+        let mk_entry = |ord: u32, ct: &str, key_opt: Option<[u8; 32]>| NewGroupMessageMedia {
+            ord,
+            locators: vec![("blossom-v1".into(), onion.clone())],
+            ciphertext_sha256: ct.into(),
+            plaintext_sha256: h3.into(),
+            nonce_hex: nonce.into(),
+            mime: "image/jpeg".into(),
+            filename: "photo.jpg".into(),
+            dim: Some((640, 480)),
+            file_key: key_opt.map(Zeroizing::new),
+        };
+        // msg 1 has unique h1 and shared h2; msg 2 also references h2.
+        s.group_message_media_add(
+            a.id,
+            &gid,
+            &[1; 32],
+            &[mk_entry(0, h1, None), mk_entry(1, h2, Some([0x55; 32]))],
+        )
+        .unwrap();
+        s.group_message_media_add(a.id, &gid, &[2; 32], &[mk_entry(0, h2, Some([0x55; 32]))])
+            .unwrap();
+
+        // Backfill lazy key on msg 1 ord 0.
+        assert!(
+            s.group_message_media_row(a.id, &gid, &[1; 32], 0)
+                .unwrap()
+                .unwrap()
+                .file_key
+                .is_none()
+        );
+        s.group_message_media_set_key(a.id, &gid, &[1; 32], 0, &[0x44; 32])
+            .unwrap();
+        assert_eq!(
+            *s.group_message_media_row(a.id, &gid, &[1; 32], 0)
+                .unwrap()
+                .unwrap()
+                .file_key
+                .unwrap(),
+            [0x44; 32]
+        );
+
+        // group_messages populates media views (without exposing keys).
+        let msgs = s.group_messages(a.id, &gid, "", None, 10).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].media.len(), 2);
+        assert_eq!(msgs[0].media[0].ciphertext_sha256, h1);
+        assert_eq!(msgs[0].media[0].dim, Some((640, 480)));
+
+        // Invalidating msg 1 deletes its rows and returns ONLY h1 (h2 is still used by msg 2).
+        let unref = s.group_message_invalidate(a.id, &[1; 32]).unwrap();
+        assert_eq!(unref, vec![(gid.clone(), h1.to_owned())]);
+        assert!(
+            s.group_message_media_row(a.id, &gid, &[1; 32], 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.group_message_media_row(a.id, &gid, &[2; 32], 0)
+                .unwrap()
+                .is_some()
+        );
+
+        // group_history_delete removes remaining group_message_media rows too.
+        s.group_history_delete(a.id, &gid).unwrap();
+        assert!(
+            s.group_message_media_for_msg(a.id, &gid, &[2; 32])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn dm_media_crud_and_cascade_on_identity_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("main.db"), &key(1)).unwrap();
+        let a = s.identity_create(None, 1).unwrap();
+        let peer = Keys::generate().public_key();
+        let rumor_id = EventId::from_byte_array([0x33; 32]);
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let khex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let nhex = "00112233445566778899aabb";
+        let onion = format!(
+            "http://{}/{h1}",
+            ungov_proto::OnionV3Addr::from_public_key([7; 32])
+        );
+        let att = ungov_proto::media::DmFileAttachment {
+            url: onion.parse().unwrap(),
+            mime: "image/png".into(),
+            ciphertext_sha256: h1.into(),
+            plaintext_sha256: h2.into(),
+            key_hex: khex.into(),
+            nonce_hex: nhex.into(),
+            size: Some(2048),
+            dim: Some((320, 240)),
+            fallbacks: Vec::new(),
+        };
+        {
+            let tx = s.conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO dm_message (identity_id, peer, rumor_id, sender, created_at, content, state)
+                 VALUES (?1, ?2, ?3, ?4, 100, '', 'received')",
+                params![
+                    a.id,
+                    peer.as_bytes().as_slice(),
+                    rumor_id.as_bytes().as_slice(),
+                    peer.as_bytes().as_slice(),
+                ],
+            )
+            .unwrap();
+            dm_media_add(&tx, a.id, &rumor_id, &att).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let msgs = s.dm_messages(a.id, &peer).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let view = msgs[0].media.as_ref().unwrap();
+        assert_eq!(view.ciphertext_sha256, h1);
+        assert_eq!(view.plaintext_sha256, h2);
+        assert_eq!(view.mime, "image/png");
+        assert_eq!(view.size, Some(2048));
+        assert_eq!(view.dim, Some((320, 240)));
+
+        let secret = s.dm_media_row(a.id, &rumor_id).unwrap().unwrap();
+        assert_eq!(*secret.key, [0x11; 32]);
+        assert_eq!(
+            secret.nonce,
+            [
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb
+            ]
+        );
+        let dbg = format!("{secret:?}");
+        assert!(!dbg.contains("111111"));
+
+        // Identity deletion cascades to dm_media.
+        s.identity_delete(a.id).unwrap();
+        assert!(s.dm_media_row(a.id, &rumor_id).unwrap().is_none());
     }
 }

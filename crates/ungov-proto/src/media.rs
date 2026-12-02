@@ -10,15 +10,21 @@ use std::collections::HashSet;
 use std::fmt;
 
 use nostr::event::{Event, Tag};
+use zeroize::Zeroize;
 
 use crate::onion::{OnionBlobUrl, OnionHttpBase};
 
+/// NIP-17 encrypted DM file message kind (inner NIP-59 rumor only; relays MUST reject bare).
+pub const KIND_DM_FILE: u16 = 15;
 /// NIP-68 picture-first post kind (regular, visible on relays).
 pub const KIND_PICTURE: u16 = 20;
 /// NIP-B7 / BUD-03 user Blossom server list kind (replaceable, visible on relays).
 pub const KIND_BLOSSOM_SERVERS: u16 = 10063;
 /// BUD-11 Blossom HTTP authorization token kind (HTTP header only; relays MUST reject).
 pub const KIND_BLOSSOM_AUTH: u16 = 24242;
+
+/// Encryption algorithm identifier required in NIP-17 `kind:15` DM file messages.
+pub const DM_ENCRYPTION_AES_GCM: &str = "aes-gcm";
 
 /// Hard maximum blob size in bytes (8 MiB, `docs/MEDIA_DESIGN.md` §3–§5).
 pub const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
@@ -654,6 +660,263 @@ impl MarmotImetaV2 {
     }
 }
 
+/// Validated NIP-17 `kind:15` encrypted DM image attachment (`docs/specs/nips/17.md`,
+/// `docs/MEDIA_DESIGN.md` §7).
+///
+/// Key and nonce material are redacted in `Debug` (INV-3, R-10) and zeroized on drop.
+/// `thumb` is never emitted and always ignored on receive to prevent AES-GCM nonce reuse.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DmFileAttachment {
+    pub url: OnionBlobUrl,
+    pub mime: String,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub key_hex: String,
+    pub nonce_hex: String,
+    pub size: Option<u64>,
+    pub dim: Option<(u32, u32)>,
+    pub fallbacks: Vec<OnionBlobUrl>,
+}
+
+impl fmt::Debug for DmFileAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmFileAttachment")
+            .field("url", &self.url)
+            .field("mime", &self.mime)
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("plaintext_sha256", &self.plaintext_sha256)
+            .field("key_hex", &"[redacted]")
+            .field("nonce_hex", &"[redacted]")
+            .field("size", &self.size)
+            .field("dim", &self.dim)
+            .field("fallbacks", &self.fallbacks)
+            .finish()
+    }
+}
+
+impl Drop for DmFileAttachment {
+    fn drop(&mut self) {
+        self.key_hex.zeroize();
+        self.nonce_hex.zeroize();
+    }
+}
+
+impl DmFileAttachment {
+    /// Parse a NIP-17 `kind:15` rumor's `content` (primary onion blob URL) and `tags`.
+    ///
+    /// Enforces onion-only URLs (INV-1), allowlisted static image MIME types, `aes-gcm`,
+    /// 32-byte key + 12-byte nonce lowercase hex, required `x` and `ox` SHA-256 hashes,
+    /// duplicate-tag rejection, and URL-hash consistency. `thumb` is explicitly ignored.
+    pub fn parse(content: &str, tags: &[Vec<String>]) -> Result<Self, MediaError> {
+        let url: OnionBlobUrl = content
+            .trim()
+            .parse()
+            .map_err(|_| MediaError::InvalidField("url"))?;
+
+        let mut mime: Option<String> = None;
+        let mut algo: Option<&str> = None;
+        let mut key_hex: Option<String> = None;
+        let mut nonce_hex: Option<String> = None;
+        let mut ciphertext_sha256: Option<String> = None;
+        let mut plaintext_sha256: Option<String> = None;
+        let mut size: Option<u64> = None;
+        let mut dim: Option<(u32, u32)> = None;
+
+        for tag in tags {
+            let Some(name) = tag.first().map(String::as_str) else {
+                continue;
+            };
+            match name {
+                "file-type" => {
+                    if mime.is_some() {
+                        return Err(MediaError::DuplicateField("file-type"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("file-type"))?;
+                    if !is_allowed_image_mime(v) {
+                        return Err(MediaError::UnsupportedMime);
+                    }
+                    mime = Some(v.to_owned());
+                }
+                "encryption-algorithm" => {
+                    if algo.is_some() {
+                        return Err(MediaError::DuplicateField("encryption-algorithm"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("encryption-algorithm"))?;
+                    if v != DM_ENCRYPTION_AES_GCM {
+                        return Err(MediaError::InvalidField("encryption-algorithm"));
+                    }
+                    algo = Some(DM_ENCRYPTION_AES_GCM);
+                }
+                "decryption-key" => {
+                    if key_hex.is_some() {
+                        return Err(MediaError::DuplicateField("decryption-key"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("decryption-key"))?;
+                    if !is_sha256_hex(v) {
+                        return Err(MediaError::InvalidField("decryption-key"));
+                    }
+                    key_hex = Some(v.to_owned());
+                }
+                "decryption-nonce" => {
+                    if nonce_hex.is_some() {
+                        return Err(MediaError::DuplicateField("decryption-nonce"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("decryption-nonce"))?;
+                    if !is_nonce12_hex(v) {
+                        return Err(MediaError::InvalidField("decryption-nonce"));
+                    }
+                    nonce_hex = Some(v.to_owned());
+                }
+                "x" => {
+                    if ciphertext_sha256.is_some() {
+                        return Err(MediaError::DuplicateField("x"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("x"))?;
+                    if !is_sha256_hex(v) {
+                        return Err(MediaError::InvalidField("x"));
+                    }
+                    ciphertext_sha256 = Some(v.to_owned());
+                }
+                "ox" => {
+                    if plaintext_sha256.is_some() {
+                        return Err(MediaError::DuplicateField("ox"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("ox"))?;
+                    if !is_sha256_hex(v) {
+                        return Err(MediaError::InvalidField("ox"));
+                    }
+                    plaintext_sha256 = Some(v.to_owned());
+                }
+                "size" => {
+                    if size.is_some() {
+                        return Err(MediaError::DuplicateField("size"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("size"))?;
+                    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(MediaError::InvalidField("size"));
+                    }
+                    let n: u64 = v.parse().map_err(|_| MediaError::InvalidField("size"))?;
+                    if n == 0 || n > MAX_BLOB_BYTES as u64 {
+                        return Err(MediaError::InvalidField("size"));
+                    }
+                    size = Some(n);
+                }
+                "dim" => {
+                    if dim.is_some() {
+                        return Err(MediaError::DuplicateField("dim"));
+                    }
+                    let v = tag
+                        .get(1)
+                        .map(String::as_str)
+                        .ok_or(MediaError::InvalidField("dim"))?;
+                    dim = Some(parse_dim(v).ok_or(MediaError::InvalidField("dim"))?);
+                }
+                // `fallback` is collected in the bounded second pass below once `x` is known;
+                // `thumb` is intentionally ignored (AES-GCM nonce reuse hazard in NIP-17);
+                // `p`, `e`, `subject`, `blurhash`, `thumbhash`, and unknown tags are ignored here.
+                _ => {}
+            }
+        }
+
+        let mime = mime.ok_or(MediaError::MissingField("file-type"))?;
+        if algo.is_none() {
+            return Err(MediaError::MissingField("encryption-algorithm"));
+        }
+        let key_hex = key_hex.ok_or(MediaError::MissingField("decryption-key"))?;
+        let nonce_hex = nonce_hex.ok_or(MediaError::MissingField("decryption-nonce"))?;
+        let ciphertext_sha256 = ciphertext_sha256.ok_or(MediaError::MissingField("x"))?;
+        let plaintext_sha256 = plaintext_sha256.ok_or(MediaError::MissingField("ox"))?;
+
+        if let Some(url_hash) = url.extracted_sha256()
+            && url_hash != ciphertext_sha256
+        {
+            return Err(MediaError::HashMismatch);
+        }
+
+        // Collect at most MAX_IMETA_FALLBACKS valid, hash-matching onion fallbacks in O(N) time
+        // and O(1) memory so a hostile 2 MiB wrap cannot trigger quadratic parsing (INV-5).
+        let mut fallbacks: Vec<OnionBlobUrl> = Vec::with_capacity(MAX_IMETA_FALLBACKS);
+        let mut seen: HashSet<OnionBlobUrl> = HashSet::with_capacity(MAX_IMETA_FALLBACKS + 1);
+        seen.insert(url.clone());
+        for tag in tags {
+            if fallbacks.len() >= MAX_IMETA_FALLBACKS {
+                break;
+            }
+            if tag.first().map(String::as_str) != Some("fallback") {
+                continue;
+            }
+            if let Some(v) = tag.get(1)
+                && let Ok(fb) = v.parse::<OnionBlobUrl>()
+                && fb
+                    .extracted_sha256()
+                    .is_none_or(|h| h == ciphertext_sha256.as_str())
+                && seen.insert(fb.clone())
+            {
+                fallbacks.push(fb);
+            }
+        }
+
+        Ok(Self {
+            url,
+            mime,
+            ciphertext_sha256,
+            plaintext_sha256,
+            key_hex,
+            nonce_hex,
+            size,
+            dim,
+            fallbacks,
+        })
+    }
+
+    /// Encode into NIP-17 `kind:15` tags (excluding the caller's `p` tag). Never emits `thumb`.
+    pub fn to_tags(&self) -> Vec<Tag> {
+        let mut out = Vec::with_capacity(8 + self.fallbacks.len());
+        out.push(Tag::parse(["file-type", &self.mime]).expect("valid file-type tag"));
+        out.push(
+            Tag::parse(["encryption-algorithm", DM_ENCRYPTION_AES_GCM])
+                .expect("valid encryption-algorithm tag"),
+        );
+        out.push(Tag::parse(["decryption-key", &self.key_hex]).expect("valid decryption-key tag"));
+        out.push(
+            Tag::parse(["decryption-nonce", &self.nonce_hex]).expect("valid decryption-nonce tag"),
+        );
+        out.push(Tag::parse(["x", &self.ciphertext_sha256]).expect("valid x tag"));
+        out.push(Tag::parse(["ox", &self.plaintext_sha256]).expect("valid ox tag"));
+        if let Some(size) = self.size {
+            out.push(Tag::parse(["size", &size.to_string()]).expect("valid size tag"));
+        }
+        if let Some((w, h)) = self.dim {
+            out.push(Tag::parse(["dim", &format!("{w}x{h}")]).expect("valid dim tag"));
+        }
+        for fb in &self.fallbacks {
+            out.push(Tag::parse(["fallback", &fb.to_string()]).expect("valid fallback tag"));
+        }
+        out
+    }
+}
+
 /// Extract up to [`MAX_BLOSSOM_SERVERS`] unique, ordered onion Blossom server roots from a
 /// `kind:10063` event (NIP-B7 / BUD-03). Non-onion or malformed `server` tags are ignored.
 pub fn parse_blossom_server_list(event: &Event) -> Vec<OnionHttpBase> {
@@ -893,5 +1156,99 @@ mod tests {
             format!("http://{DDG}.onion/")
         );
         assert_eq!(servers[1].to_string(), format!("http://{TOR}.onion:8080"));
+    }
+
+    #[test]
+    fn dm_file_attachment_round_trips_and_enforces_rules() {
+        const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let content = format!("http://{DDG}.onion/{H1}");
+        let tags = vec![
+            vec!["p".into(), H2.into()],
+            vec!["file-type".into(), "image/jpeg".into()],
+            vec!["encryption-algorithm".into(), "aes-gcm".into()],
+            vec!["decryption-key".into(), KEY.into()],
+            vec!["decryption-nonce".into(), NONCE.into()],
+            vec!["x".into(), H1.into()],
+            vec!["ox".into(), H2.into()],
+            vec!["size".into(), "4096".into()],
+            vec!["dim".into(), "640x480".into()],
+            vec!["fallback".into(), format!("http://{TOR}.onion/{H1}")],
+            vec!["fallback".into(), format!("https://clearnet.example/{H1}")],
+            vec!["fallback".into(), format!("http://{TOR}.onion/{H2}")],
+            vec!["thumb".into(), format!("http://{DDG}.onion/{H2}")],
+        ];
+        let parsed = DmFileAttachment::parse(&content, &tags).unwrap();
+        assert_eq!(parsed.mime, "image/jpeg");
+        assert_eq!(parsed.ciphertext_sha256, H1);
+        assert_eq!(parsed.plaintext_sha256, H2);
+        assert_eq!(parsed.size, Some(4096));
+        assert_eq!(parsed.dim, Some((640, 480)));
+        assert_eq!(parsed.fallbacks.len(), 1);
+        assert_eq!(
+            parsed.fallbacks[0].to_string(),
+            format!("http://{TOR}.onion/{H1}")
+        );
+
+        // Debug redacts secret key and nonce (INV-3, R-10).
+        let dbg = format!("{parsed:?}");
+        assert!(!dbg.contains(KEY), "key leaked in Debug: {dbg}");
+        assert!(!dbg.contains(NONCE), "nonce leaked in Debug: {dbg}");
+
+        // Round-trip through to_tags; `thumb` is never emitted.
+        let encoded: Vec<Vec<String>> = parsed
+            .to_tags()
+            .into_iter()
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        assert!(
+            encoded
+                .iter()
+                .all(|t| t.first().map(String::as_str) != Some("thumb"))
+        );
+        let reparsed = DmFileAttachment::parse(&parsed.url.to_string(), &encoded).unwrap();
+        assert_eq!(reparsed, parsed);
+
+        // Clearnet primary URL rejected (INV-1).
+        assert_eq!(
+            DmFileAttachment::parse(&format!("https://example.com/{H1}"), &tags),
+            Err(MediaError::InvalidField("url"))
+        );
+
+        // Non-aes-gcm rejected.
+        let mut bad_algo = tags.clone();
+        bad_algo[2] = vec!["encryption-algorithm".into(), "chacha20".into()];
+        assert_eq!(
+            DmFileAttachment::parse(&content, &bad_algo),
+            Err(MediaError::InvalidField("encryption-algorithm"))
+        );
+
+        // Disallowed MIME rejected.
+        let mut bad_mime = tags.clone();
+        bad_mime[1] = vec!["file-type".into(), "image/svg+xml".into()];
+        assert_eq!(
+            DmFileAttachment::parse(&content, &bad_mime),
+            Err(MediaError::UnsupportedMime)
+        );
+
+        // URL hash mismatch against `x` rejected.
+        assert_eq!(
+            DmFileAttachment::parse(&format!("http://{DDG}.onion/{H2}"), &tags),
+            Err(MediaError::HashMismatch)
+        );
+
+        // Missing `ox` rejected.
+        let no_ox: Vec<Vec<String>> = tags.iter().filter(|t| t[0] != "ox").cloned().collect();
+        assert_eq!(
+            DmFileAttachment::parse(&content, &no_ox),
+            Err(MediaError::MissingField("ox"))
+        );
+
+        // Duplicate single-occurrence tag rejected.
+        let mut dup_x = tags.clone();
+        dup_x.push(vec!["x".into(), H1.into()]);
+        assert_eq!(
+            DmFileAttachment::parse(&content, &dup_x),
+            Err(MediaError::DuplicateField("x"))
+        );
     }
 }

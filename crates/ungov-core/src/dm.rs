@@ -14,6 +14,7 @@ use nostr::nips::nip59::{GiftWrapSealBuilder, UnwrappedGift};
 use nostr::types::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, params};
 use ungov_proto::OnionUrl;
+use ungov_proto::media::{DmFileAttachment, KIND_DM_FILE};
 use ungov_proto::policy::Preset;
 use ungov_proto::pow;
 use zeroize::Zeroizing;
@@ -134,6 +135,27 @@ pub fn rumor(
     Ok(r)
 }
 
+/// A NIP-17 `kind:15` encrypted file message to `peer`, dated exactly.
+pub fn file_rumor(
+    sender: &PublicKey,
+    peer: &PublicKey,
+    att: &DmFileAttachment,
+    now: u64,
+) -> Result<UnsignedEvent, Error> {
+    let mut tags = Vec::with_capacity(1 + 9 + att.fallbacks.len());
+    tags.push(Tag::public_key(*peer));
+    tags.extend(att.to_tags());
+    let mut r = EventBuilder::new(Kind::Custom(KIND_DM_FILE), att.url.to_string())
+        .tags(tags)
+        .custom_created_at(Timestamp::from_secs(now))
+        .finalize_unsigned(*sender);
+    if r.as_json().len() > MAX_RUMOR_JSON {
+        return Err(Error::Invalid("file message is too long once encoded"));
+    }
+    r.ensure_id();
+    Ok(r)
+}
+
 /// Seal `rumor` by `sender` for `receiver`, then gift-wrap it with a fresh one-time key, a
 /// random `created_at` up to [`BACKDATE`] back and `pow_bits` of PoW (guide 11.2 steps 3-4).
 /// The library's own wrap builder signs with a key it hides, so it cannot carry PoW.
@@ -185,7 +207,14 @@ pub fn gift_wrap(
         .map_err(|_| Error::Sign)
 }
 
-/// A received or self-copied chat message. `Debug` leaves out the text (R-10).
+/// Decoded body of an unwrapped NIP-17 direct message (`kind:14` text or `kind:15` image).
+#[derive(Clone, PartialEq, Eq)]
+pub enum OpenedBody {
+    Text(String),
+    File(Box<DmFileAttachment>),
+}
+
+/// A received or self-copied chat message. `Debug` leaves out the text and attachment secrets (R-10).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Opened {
     pub sender: PublicKey,
@@ -194,7 +223,7 @@ pub struct Opened {
     /// Recomputed from the rumor, never taken from it.
     pub rumor_id: EventId,
     pub created_at: u64,
-    pub content: String,
+    pub body: OpenedBody,
 }
 
 impl std::fmt::Debug for Opened {
@@ -211,8 +240,10 @@ impl std::fmt::Debug for Opened {
 pub enum Dropped {
     /// Bad wrap or seal signature, wrong key, tampered payload, or rumor author ≠ seal author.
     Unreadable,
-    /// Not a kind-14 chat message.
+    /// Not a kind-14 chat message or kind-15 file message.
     NotChat,
+    /// Kind-15 file message failed onion/MIME/AES-GCM/hash validation.
+    InvalidFile,
     /// More than one other participant.
     Group,
     TooNew,
@@ -223,9 +254,13 @@ pub enum Dropped {
 pub fn open(me: &Keys, wrap: &Event, now: u64) -> Result<Opened, Dropped> {
     let gift = UnwrappedGift::from_gift_wrap(me, wrap).map_err(|_| Dropped::Unreadable)?;
     let rumor = gift.rumor;
-    if rumor.kind != Kind::PrivateDirectMessage {
+    let is_file = if rumor.kind == Kind::PrivateDirectMessage {
+        false
+    } else if rumor.kind == Kind::Custom(KIND_DM_FILE) {
+        true
+    } else {
         return Err(Dropped::NotChat);
-    }
+    };
     if rumor.created_at.as_secs() > now + FUTURE_SECS {
         return Err(Dropped::TooNew);
     }
@@ -246,12 +281,22 @@ pub fn open(me: &Keys, wrap: &Event, now: u64) -> Result<Opened, Dropped> {
         }
         gift.sender
     };
+    let rumor_id = rumor.compute_id();
+    let created_at = rumor.created_at.as_secs();
+    let body = if is_file {
+        let tag_vecs: Vec<Vec<String>> = rumor.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        let att =
+            DmFileAttachment::parse(&rumor.content, &tag_vecs).map_err(|_| Dropped::InvalidFile)?;
+        OpenedBody::File(Box::new(att))
+    } else {
+        OpenedBody::Text(rumor.content)
+    };
     Ok(Opened {
         sender: gift.sender,
         peer,
-        rumor_id: rumor.compute_id(),
-        created_at: rumor.created_at.as_secs(),
-        content: rumor.content,
+        rumor_id,
+        created_at,
+        body,
     })
 }
 
@@ -307,17 +352,22 @@ pub(crate) fn ingest_wrap(
     } else {
         "received"
     };
-    // A wrap can now carry about 1.1 MiB of text; we keep at most MAX_STORED_TEXT of it.
-    let mut content = m.content;
-    if content.len() > MAX_STORED_TEXT {
-        let mut end = MAX_STORED_TEXT;
-        while !content.is_char_boundary(end) {
-            end -= 1;
+    let (content, file_att) = match m.body {
+        OpenedBody::Text(mut content) => {
+            // A wrap can now carry about 1.1 MiB of text; we keep at most MAX_STORED_TEXT of it.
+            if content.len() > MAX_STORED_TEXT {
+                let mut end = MAX_STORED_TEXT;
+                while !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                content.truncate(end);
+                // Said in the text, so a cut message never reads as the whole one.
+                content.push_str(CUT_MARK);
+            }
+            (content, None)
         }
-        content.truncate(end);
-        // Said in the text, so a cut message never reads as the whole one.
-        content.push_str(CUT_MARK);
-    }
+        OpenedBody::File(att) => (String::new(), Some(att)),
+    };
     let stored = tx
         .prepare_cached(
             "INSERT OR IGNORE INTO dm_message
@@ -333,6 +383,11 @@ pub(crate) fn ingest_wrap(
             content,
             state
         ])?;
+    if stored > 0
+        && let Some(att) = &file_att
+    {
+        crate::store::dm_media_add(tx, identity, &m.rumor_id, att)?;
+    }
     Ok(if stored == 0 {
         Ingested::Duplicate
     } else {
@@ -432,8 +487,14 @@ pub struct Mined {
     to_self: (Event, Vec<OnionUrl>),
 }
 
+impl Mined {
+    pub(crate) fn identity(&self) -> i64 {
+        self.identity
+    }
+}
+
 /// Check the peer can receive (their kind 10050 must already be stored: [`crate::Core`]
-/// fetches it first) and build the rumor.
+/// fetches it first) and build a `kind:14` text rumor.
 pub(crate) fn prepare(
     store: &Store,
     identity: i64,
@@ -443,6 +504,32 @@ pub(crate) fn prepare(
     now: u64,
 ) -> Result<Pending, Error> {
     let keys = Keys::new(store.identity_secret(identity)?);
+    let r = rumor(&keys.public_key(), peer, text, now)?;
+    prepare_rumor(store, identity, keys, peer, r, pow_bits)
+}
+
+/// Check the peer can receive and build a `kind:15` encrypted file rumor.
+pub(crate) fn prepare_file(
+    store: &Store,
+    identity: i64,
+    peer: &PublicKey,
+    att: &DmFileAttachment,
+    pow_bits: u8,
+    now: u64,
+) -> Result<Pending, Error> {
+    let keys = Keys::new(store.identity_secret(identity)?);
+    let r = file_rumor(&keys.public_key(), peer, att, now)?;
+    prepare_rumor(store, identity, keys, peer, r, pow_bits)
+}
+
+fn prepare_rumor(
+    store: &Store,
+    identity: i64,
+    keys: Keys,
+    peer: &PublicKey,
+    rumor: UnsignedEvent,
+    pow_bits: u8,
+) -> Result<Pending, Error> {
     // Our own other identity: the message would tie the two together (INV-6).
     if store.identity_by_pubkey(peer)?.is_some() {
         return Err(Error::LinksIdentities);
@@ -463,7 +550,7 @@ pub(crate) fn prepare(
         .collect();
     Ok(Pending {
         identity,
-        rumor: rumor(&keys.public_key(), peer, text, now)?,
+        rumor,
         keys,
         peer: *peer,
         to_peer,
@@ -542,11 +629,23 @@ pub fn conversation(
             m.content.truncate(m.content.floor_char_boundary(MAX_TEXT));
             m.truncated = true;
         }
-        if !out.is_empty() && used + m.content.len() > crate::social::RESPONSE_TEXT {
+        let media_bytes = m.media.as_ref().map_or(0, |att| {
+            att.url.to_string().len()
+                + att.ciphertext_sha256.len()
+                + att.plaintext_sha256.len()
+                + att.mime.len()
+                + att
+                    .fallbacks
+                    .iter()
+                    .map(|u| u.to_string().len())
+                    .sum::<usize>()
+        });
+        let cost = m.content.len() + media_bytes;
+        if !out.is_empty() && used + cost > crate::social::RESPONSE_TEXT {
             out.reverse();
             return Ok((out, true));
         }
-        used += m.content.len();
+        used += cost;
         if m.state == "sent" {
             m.delivery = store.dm_delivery(identity, &m.rumor_id)?;
         }
@@ -860,13 +959,21 @@ mod tests {
             Ingested::Unsupported
         ));
 
-        // Not a kind-14 chat message.
+        // Malformed kind-15 file message is dropped as InvalidFile; non-DM kinds as NotChat.
         let mut file = r.clone();
         file.kind = Kind::Custom(15);
         file.id = None;
         file.ensure_id();
         assert_eq!(
             open_b(&wrap0(&a, &file, &b.public_key())),
+            Err(Dropped::InvalidFile)
+        );
+        let mut note = r.clone();
+        note.kind = Kind::TextNote;
+        note.id = None;
+        note.ensure_id();
+        assert_eq!(
+            open_b(&wrap0(&a, &note, &b.public_key())),
             Err(Dropped::NotChat)
         );
 
@@ -1062,6 +1169,55 @@ mod tests {
         let stored = s.dm_messages(bob, &a.public_key()).unwrap();
         let shown = format!("{opened:?}{stored:?}");
         assert!(!shown.contains("secret"), "{shown}");
+    }
+
+    #[test]
+    fn kind15_file_message_round_trips_and_redacts_secrets() {
+        let (a, b) = (Keys::generate(), Keys::generate());
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let khex = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let nhex = "0102030405060708090a0b0c";
+        let url = format!(
+            "http://{}/{h1}",
+            ungov_proto::OnionV3Addr::from_public_key([4; 32])
+        );
+        let att = DmFileAttachment {
+            url: url.parse().unwrap(),
+            mime: "image/jpeg".into(),
+            ciphertext_sha256: h1.into(),
+            plaintext_sha256: h2.into(),
+            key_hex: khex.into(),
+            nonce_hex: nhex.into(),
+            size: Some(1234),
+            dim: Some((320, 240)),
+            fallbacks: Vec::new(),
+        };
+        let r = file_rumor(&a.public_key(), &b.public_key(), &att, NOW).unwrap();
+        let w = wrap0(&a, &r, &b.public_key());
+        let opened = open(&b, &w, NOW).unwrap();
+        assert!(matches!(opened.body, OpenedBody::File(_)));
+
+        let (_d, mut s, bob) = vault(&b);
+        assert!(matches!(
+            deliver(&mut s, &w).unwrap(),
+            Ingested::Message { .. }
+        ));
+        let msgs = s.dm_messages(bob, &a.public_key()).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].content.is_empty());
+        let media = msgs[0].media.as_ref().unwrap();
+        assert_eq!(media.ciphertext_sha256, h1);
+        assert_eq!(media.plaintext_sha256, h2);
+        assert_eq!(media.dim, Some((320, 240)));
+
+        let shown = format!("{opened:?}{msgs:?}");
+        assert!(!shown.contains(khex), "{shown}");
+        assert!(!shown.contains(nhex), "{shown}");
+
+        let secret = s.dm_media_row(bob, &msgs[0].rumor_id).unwrap().unwrap();
+        assert_eq!(crate::media::crypto::hex_encode(&secret.key[..]), khex);
+        assert_eq!(crate::media::crypto::hex_encode(&secret.nonce), nhex);
     }
 
     #[test]

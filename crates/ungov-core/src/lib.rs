@@ -29,9 +29,12 @@ use nostr::nips::nip19::ToBech32;
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{oneshot, watch};
-use ungov_proto::media::{KIND_BLOSSOM_SERVERS, KIND_PICTURE, MAX_BLOB_BYTES};
+use ungov_proto::media::{
+    KIND_BLOSSOM_SERVERS, KIND_PICTURE, MAX_BLOB_BYTES, MAX_NOTE_ATTACHMENTS,
+};
 use ungov_proto::policy::Preset;
 use ungov_proto::{OnionBlobUrl, OnionHttpBase, OnionUrl};
+use zeroize::Zeroizing;
 
 pub use ingest::Rejected;
 pub use store::{Identity, Store};
@@ -285,6 +288,11 @@ impl Core {
     /// Set proactive NIP-13 PoW bits mined on Blossom BUD-11 upload tokens (`0..=24`).
     pub fn set_blossom_pow_bits(&mut self, bits: u8) {
         self.blossom_pow_bits = bits.min(media::MAX_CLIENT_POW_BITS);
+    }
+
+    /// Proactive NIP-13 PoW bits mined on Blossom BUD-11 upload tokens.
+    pub fn blossom_pow_bits(&self) -> u8 {
+        self.blossom_pow_bits
     }
 
     /// Clone the active transport if sync is running (for off-lock Blossom requests).
@@ -1834,6 +1842,290 @@ impl Core {
         self.dm_finish(mined)
     }
 
+    /// Step 1 of NIP-17 `kind:15` DM image send (brief lock): collect this identity's configured
+    /// onion Blossom servers for off-lock AES-256-GCM encryption + ephemeral upload.
+    pub fn prepare_dm_media_upload(&self, identity: i64) -> Result<media::DmMediaUploadJob, Error> {
+        let store = self.store()?;
+        store.identity_pubkey(identity)?;
+        let servers: Vec<OnionHttpBase> = store
+            .blossom_servers(identity)?
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        if servers.is_empty() {
+            return Err(Error::Invalid(
+                "no Blossom servers configured for this identity",
+            ));
+        }
+        Ok(media::DmMediaUploadJob {
+            identity,
+            servers,
+            default_pow_bits: self.blossom_pow_bits,
+        })
+    }
+
+    /// Step 2 of NIP-17 `kind:15` DM image send (brief lock): build the kind-15 rumor for
+    /// off-lock NIP-59 sealing & PoW mining (`dm::Pending::mine`).
+    pub fn prepare_dm_media_wrap(
+        &self,
+        identity: i64,
+        peer: &PublicKey,
+        attachment: &ungov_proto::media::DmFileAttachment,
+    ) -> Result<dm::Pending, Error> {
+        let store = self.store()?;
+        dm::prepare_file(
+            &store,
+            identity,
+            peer,
+            attachment,
+            self.policy.wrap_pow_bits,
+            now_ms() / 1000,
+        )
+    }
+
+    /// Step 3 of NIP-17 `kind:15` DM image send (brief lock): store our copy, queue both wraps,
+    /// and cache our sanitized plaintext under `CacheScope::Dm`.
+    pub fn dm_finish_media(
+        &self,
+        mined: dm::Mined,
+        ciphertext_sha256: String,
+        clean: media::CleanImage,
+    ) -> Result<EventId, Error> {
+        let identity = mined.identity();
+        let now_ms_val = now_ms();
+        let rumor_id = dm::finish(
+            &mut *self.store()?,
+            mined,
+            self.policy.preset,
+            now_ms_val,
+            &mut sync::outbox::os_rng,
+        )?;
+        let max_bytes = self.media_cache_max_bytes();
+        let scope = media::CacheScope::Dm {
+            dm_id_hex: rumor_id.to_hex(),
+            ciphertext_sha256,
+        };
+        self.media_cache()?.put(
+            identity,
+            media::NewCacheEntry {
+                scope,
+                plaintext_sha256: clean.sha256,
+                mime: clean.mime,
+                width: clean.width,
+                height: clean.height,
+                bytes: clean.bytes,
+            },
+            max_bytes,
+            now_ms_val / 1000,
+        )?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(rumor_id)
+    }
+
+    /// Convenience all-in-one NIP-17 `kind:15` DM image send: lookup peer inbox -> sanitize &
+    /// AES-256-GCM encrypt & ephemeral Blossom upload -> NIP-59 wrap & PoW mine -> store/queue/cache.
+    pub async fn dm_send_media(
+        &mut self,
+        identity: i64,
+        contact: &str,
+        raw: Vec<u8>,
+    ) -> Result<EventId, Error> {
+        let (peer, rx) = self.dm_lookup(identity, contact)?;
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        // Check peer eligibility BEFORE touching any Blossom server (INV-6, avoids wasted uploads).
+        {
+            let store = self.store()?;
+            store.identity_pubkey(identity)?;
+            if store.identity_by_pubkey(&peer)?.is_some() {
+                return Err(Error::LinksIdentities);
+            }
+            if store.inbox_relays(&peer)?.is_empty() {
+                return Err(Error::Invalid(
+                    "this contact has no inbox relays and cannot receive messages yet",
+                ));
+            }
+        }
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        let job = self.prepare_dm_media_upload(identity)?;
+        let done = media::run_dm_media_upload(&transport, job, raw).await?;
+        let mined = self
+            .prepare_dm_media_wrap(identity, &peer, &done.attachment)?
+            .mine()?;
+        self.dm_finish_media(mined, done.attachment.ciphertext_sha256.clone(), done.clean)
+    }
+
+    /// Step 1 of NIP-17 `kind:15` DM image fetch (brief lock): enforce download gating (INV-4),
+    /// check `<data_dir>/media/<id>.db`, and build ordered onion candidate URLs + key material.
+    pub fn prepare_dm_media_fetch(
+        &self,
+        identity: i64,
+        target: &media::DmMediaTarget,
+        mode: media::FetchMode,
+    ) -> Result<media::DmFetchPlan, Error> {
+        let store = self.store()?;
+        let me = store.identity_pubkey(identity)?;
+        let row = store
+            .dm_media_row(identity, &target.rumor_id)?
+            .ok_or(Error::NoSuchEvent)?;
+        let scope = media::CacheScope::Dm {
+            dm_id_hex: target.rumor_id.to_hex(),
+            ciphertext_sha256: row.ciphertext_sha256.clone(),
+        };
+        if let Some(meta) = self.media_cache()?.get_meta(identity, &scope)? {
+            return Ok(media::DmFetchPlan::Cached(meta));
+        }
+
+        let max_bytes = match mode {
+            media::FetchMode::Explicit => MAX_BLOB_BYTES,
+            media::FetchMode::Auto { max_bytes } => {
+                if max_bytes == 0 {
+                    return Ok(media::DmFetchPlan::Denied(
+                        media::FetchDenyReason::AutoFetchDisabled,
+                    ));
+                }
+                let is_followed =
+                    row.sender == me || store.follows(identity)?.contains(&row.sender);
+                if !is_followed {
+                    return Ok(media::DmFetchPlan::Denied(
+                        media::FetchDenyReason::StrangerRequiresClick,
+                    ));
+                }
+                let Some(size) = row.size else {
+                    return Ok(media::DmFetchPlan::Denied(
+                        media::FetchDenyReason::SizeUnknownRequiresClick,
+                    ));
+                };
+                if size > max_bytes || size > MAX_BLOB_BYTES as u64 {
+                    return Ok(media::DmFetchPlan::Denied(
+                        media::FetchDenyReason::ExceedsAutoFetchCap,
+                    ));
+                }
+                (max_bytes as usize).min(MAX_BLOB_BYTES)
+            }
+        };
+
+        let pt_bytes = media::crypto::hex_decode_fixed::<32>(&row.plaintext_sha256)
+            .ok_or(Error::BadDatabase)?;
+        let is_vault_id = store.identity_by_pubkey(&row.sender)?.is_some();
+        let author_servers = if row.sender != me && is_vault_id {
+            Vec::new()
+        } else {
+            store.author_blossom_servers(&row.sender)?
+        };
+        let has_10063 = store.has_author_blossom_list(&row.sender)?;
+        let candidates = media::build_public_candidates(
+            &row.url,
+            &row.fallbacks,
+            &author_servers,
+            &row.ciphertext_sha256,
+        );
+
+        Ok(media::DmFetchPlan::Download(media::DmMediaFetchJob {
+            identity,
+            rumor_id: target.rumor_id,
+            author: row.sender,
+            ciphertext_sha256: row.ciphertext_sha256,
+            plaintext_sha256: row.plaintext_sha256,
+            plaintext_sha256_bytes: pt_bytes,
+            key: row.key,
+            nonce: row.nonce,
+            mime: row.mime,
+            candidates,
+            max_bytes,
+            allow_10063_lookup: matches!(mode, media::FetchMode::Explicit)
+                && !has_10063
+                && !is_vault_id,
+        }))
+    }
+
+    /// Step 3 of NIP-17 `kind:15` DM image fetch (brief lock): store verified decrypted plaintext
+    /// in `<data_dir>/media/<id>.db` under `CacheScope::Dm`.
+    pub fn finish_dm_media_fetch(
+        &self,
+        done: media::DmMediaFetchDone,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        self.store()?.identity_pubkey(done.identity)?;
+        let now = now_ms() / 1000;
+        let scope = media::CacheScope::Dm {
+            dm_id_hex: done.rumor_id.to_hex(),
+            ciphertext_sha256: done.ciphertext_sha256,
+        };
+        let meta = media::CachedBlobMeta {
+            scope: scope.clone(),
+            plaintext_sha256: done.plaintext_sha256.clone(),
+            mime: done.verified.mime.clone(),
+            size: done.bytes.len() as u64,
+            width: done.verified.width,
+            height: done.verified.height,
+        };
+        let max_bytes = self.media_cache_max_bytes();
+        self.media_cache()?.put(
+            done.identity,
+            media::NewCacheEntry {
+                scope,
+                plaintext_sha256: done.plaintext_sha256,
+                mime: done.verified.mime,
+                width: done.verified.width,
+                height: done.verified.height,
+                bytes: done.bytes,
+            },
+            max_bytes,
+            now,
+        )?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(meta)
+    }
+
+    /// Convenience all-in-one NIP-17 `kind:15` DM image fetch (gating -> Oneshot download +
+    /// optional bounded `kind:10063` fallback -> AES-256-GCM decrypt + `ox` + image verify -> cache).
+    pub async fn media_fetch_dm(
+        &mut self,
+        identity: i64,
+        target: &media::DmMediaTarget,
+        mode: media::FetchMode,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        let job = match self.prepare_dm_media_fetch(identity, target, mode)? {
+            media::DmFetchPlan::Cached(meta) => return Ok(meta),
+            media::DmFetchPlan::Denied(reason) => {
+                return Err(media::MediaError::Denied(reason).into());
+            }
+            media::DmFetchPlan::Download(job) => job,
+        };
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        match media::run_dm_media_fetch(&transport, &job, &job.candidates).await {
+            Ok(done) => self.finish_dm_media_fetch(done),
+            Err(first_err) => {
+                if !job.allow_10063_lookup
+                    || matches!(
+                        first_err,
+                        media::MediaError::Sanitize(_) | media::MediaError::Crypto(_)
+                    )
+                {
+                    return Err(first_err.into());
+                }
+                if let Some(rx) = self.fetch_author_blossom_servers(identity, &job.author)? {
+                    let _ = rx.await;
+                }
+                let extra = self.blossom_fallback_candidates(
+                    &job.author,
+                    &job.ciphertext_sha256,
+                    &job.candidates,
+                )?;
+                if extra.is_empty() {
+                    return Err(first_err.into());
+                }
+                let done = media::run_dm_media_fetch(&transport, &job, &extra).await?;
+                self.finish_dm_media_fetch(done)
+            }
+        }
+    }
+
     /// One conversation, see [`dm::conversation`].
     pub fn dm_list(
         &self,
@@ -2073,7 +2365,7 @@ impl Core {
         if peers.len() > MAX_GROUP_CONTACTS {
             return Err(Error::Invalid("at most 20 members at a time"));
         }
-        let (keys, relays) = {
+        let (keys, relays, blossom_servers) = {
             let store = self.store()?;
             let keys = nostr::key::Keys::new(store.identity_secret(identity)?);
             let relays: Vec<OnionUrl> = store
@@ -2082,7 +2374,12 @@ impl Core {
                 .filter(|r| r.write)
                 .map(|r| r.url)
                 .collect();
-            (keys, relays)
+            let blossom_servers: Vec<OnionHttpBase> = store
+                .blossom_servers(identity)?
+                .into_iter()
+                .map(|e| e.url)
+                .collect();
+            (keys, relays, blossom_servers)
         };
         if relays.is_empty() {
             return Err(Error::Invalid(
@@ -2090,6 +2387,10 @@ impl Core {
             ));
         }
         let (component, mut row) = groups::routing_component(Vec::new(), &relays)?;
+        let mut optional_components = vec![groups::history_component(history)];
+        if !blossom_servers.is_empty() {
+            optional_components.push(groups::media_policy_component(&blossom_servers)?);
+        }
         let mut req = CreateGroupRequest {
             name: name.to_string(),
             description: String::new(),
@@ -2112,14 +2413,14 @@ impl Core {
             now,
         )?;
         req.members = kps;
-        // The history rule is optional group state (MDK cannot require an app-owned
-        // component); members are picked by key packages that advertise it.
+        // The history rule and optional 0x800b encrypted-media policy are installed as optional
+        // group components; members are picked by key packages that advertise the history rule.
         let (group_id, created) = session
             .mls
             .engine(identity, &keys)?
             .create_group_with_optional_app_components_and_audit_context(
                 req,
-                vec![groups::history_component(history)],
+                optional_components,
                 None,
                 None,
             )
@@ -2399,10 +2700,805 @@ impl Core {
                 content: content.to_owned(),
                 created_at,
                 channel,
+                media: Vec::new(),
             },
         )?;
         store.group_message_app_id(identity, &message_id, &app_id)?;
         Ok(())
+    }
+
+    /// Admin-only: install or replace the group's `marmot.group.encrypted-media.v2` (`0x800b`)
+    /// onion Blossom server list via `SendIntent::UpdateAppComponents`. Returns `true` if MDK
+    /// queued the commit while the group settles.
+    pub async fn group_media_servers_set(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        servers: &[OnionHttpBase],
+    ) -> Result<bool, Error> {
+        use cgka_traits::engine::{SendIntent, SendResult};
+        if !self.group_admins(identity, group_id)?.1 {
+            return Err(Error::Invalid(
+                "only a group admin can change group media servers",
+            ));
+        }
+        let comp = groups::media_policy_component(servers)?;
+        let (sent, _, _) = self
+            .group_intent(identity, group_id, |group_id| {
+                SendIntent::UpdateAppComponents {
+                    group_id,
+                    updates: vec![comp],
+                }
+            })
+            .await?;
+        Ok(matches!(sent, SendResult::Queued { .. }))
+    }
+
+    /// Step 1 of atomic Marmot encrypted group media send (brief lock): verify `0x800b` onion
+    /// Blossom endpoints and snapshot the live `(EpochPin, media_secret)`.
+    pub fn prepare_group_media_send(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<media::GroupMediaSendCtx, Error> {
+        use cgka_traits::app_components::GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY;
+        use cgka_traits::engine::CgkaEngine;
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let pow_bits = self.blossom_pow_bits;
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let policy = groups::media_policy(engine, &gid)?.ok_or(Error::Invalid(
+            "this group has no onion Blossom media servers configured",
+        ))?;
+        if !policy.blossom_v1_allowed || policy.endpoints.is_empty() {
+            return Err(Error::Invalid(
+                "this group has no onion Blossom media servers configured",
+            ));
+        }
+        let epoch_pin = engine
+            .epoch_pin(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let ctx = engine
+            .group_context(&gid)
+            .map_err(|e| Error::Mls(e.to_string()))?;
+        let secret = ctx
+            .exporter_secret(GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY, 32)
+            .ok_or_else(|| Error::Mls("missing encrypted-media exporter secret".into()))?;
+        let raw: [u8; 32] = secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Mls("invalid encrypted-media exporter secret length".into()))?;
+        Ok(media::GroupMediaSendCtx {
+            identity,
+            group_id: group.group_id,
+            epoch_pin,
+            media_secret: Zeroizing::new(raw),
+            endpoints: policy.endpoints,
+            default_pow_bits: pow_bits,
+        })
+    }
+
+    /// Step 3 of atomic Marmot encrypted group media send (brief lock): build inner `kind:9`
+    /// with `encrypted-media-v2` `imeta` tags and send with `expected_epoch: Some(expected_epoch)`.
+    ///
+    /// Returns [`media::GroupMediaSendOutcome::EpochChanged`] (without storing or publishing) if
+    /// the group epoch advanced or forked while uploading, so the caller can re-encrypt with the
+    /// new epoch secret + a fresh nonce and retry.
+    pub async fn finish_group_media_send(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        channel: Option<&str>,
+        caption: &str,
+        expected_epoch: cgka_traits::engine::EpochPin,
+        uploaded: &[media::UploadedGroupAttachment],
+    ) -> Result<media::GroupMediaSendOutcome, Error> {
+        use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
+        use cgka_traits::error::EngineError;
+        if caption.len() > dm::MAX_TEXT {
+            return Err(Error::Invalid("a message is at most 16384 bytes"));
+        }
+        if uploaded.is_empty() || uploaded.len() > MAX_NOTE_ATTACHMENTS {
+            return Err(Error::Invalid("attach 1 to 4 images"));
+        }
+        let channel = channel.unwrap_or_default();
+        let mut tags = if channel.is_empty() {
+            Vec::new()
+        } else {
+            let dir = self.group_channels(identity, group_id)?;
+            if dir.get(channel).is_none_or(|c| c.private_group.is_some()) {
+                return Err(Error::Invalid("no such channel in the group"));
+            }
+            vec![vec!["channel".to_owned(), channel.to_owned()]]
+        };
+        let now = now_ms();
+        let (at, mut ms) = (now / 1000, (now % 1000) as u16);
+        let (keys, group, last) = {
+            let (keys, group) = self.group_row(identity, group_id)?;
+            let store = self.store()?;
+            let me = keys.public_key().to_bytes();
+            let last = store.group_last_sent(identity, group_id, channel, &me)?;
+            (keys, group, last)
+        };
+        if let Some((last, last_ms)) = last
+            && last == at
+            && last_ms >= ms
+        {
+            ms = last_ms.saturating_add(1).min(groups::MAX_MS);
+        }
+        tags.push(vec!["ms".to_owned(), format!("{ms:03}")]);
+        for u in uploaded {
+            tags.push(u.imeta.to_tag().as_slice().to_vec());
+        }
+
+        let me = keys.public_key();
+        let event = cgka_traits::app_event::MarmotAppEvent::new(
+            me.to_hex(),
+            at,
+            u64::from(groups::KIND_CHAT),
+            tags.clone(),
+            caption,
+        );
+        let payload = event
+            .encode()
+            .map_err(|_| Error::Mls("the message does not encode".into()))?;
+        let app_id = EventId::from_hex(&event.id)
+            .map_err(|_| Error::Mls("bad app event id".into()))?
+            .to_bytes();
+
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let preset = self.policy.preset;
+        let max_cache_bytes = self.media_cache_max_bytes();
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let sent = match engine
+            .send(SendIntent::AppMessage {
+                group_id: gid.clone(),
+                payload,
+                expected_epoch: Some(expected_epoch),
+                only_to_members: None,
+            })
+            .await
+        {
+            Ok(s) => s,
+            Err(EngineError::AppMessageEpochMismatch { .. }) => {
+                return Ok(media::GroupMediaSendOutcome::EpochChanged);
+            }
+            Err(EngineError::AppMessageEpochUnsettled { .. }) => {
+                return Err(Error::Invalid(
+                    "group epoch is still settling; retry shortly",
+                ));
+            }
+            Err(e) => return Err(Error::Mls(e.to_string())),
+        };
+        let SendResult::ApplicationMessage { .. } = &sent else {
+            return Err(Error::Mls("unexpected epoch-pinned send result".into()));
+        };
+        let epoch = engine.epoch(&gid).map_err(|e| Error::Mls(e.to_string()))?.0;
+        let mut store = sync::engine::lock(&session.store);
+        let msg_id = groups::publish_result(&mut store, identity, &keys, &group, &sent, preset)?
+            .ok_or_else(|| Error::Mls("missing transport message id".into()))?
+            .into_bytes();
+        store.group_message_add(
+            identity,
+            &store::GroupMessage {
+                group_id: group.group_id.clone(),
+                message_id: msg_id.clone(),
+                sender: me.to_bytes().to_vec(),
+                epoch,
+                kind: groups::KIND_CHAT,
+                tags,
+                content: caption.to_owned(),
+                created_at: at,
+                channel: channel.to_owned(),
+                media: Vec::new(),
+            },
+        )?;
+        store.group_message_app_id(identity, &msg_id, &app_id)?;
+        let entries: Vec<store::NewGroupMessageMedia> = uploaded
+            .iter()
+            .enumerate()
+            .map(|(i, u)| store::NewGroupMessageMedia {
+                ord: i as u32,
+                locators: u.imeta.locators.clone(),
+                ciphertext_sha256: u.imeta.ciphertext_sha256.clone(),
+                plaintext_sha256: u.imeta.plaintext_sha256.clone(),
+                nonce_hex: u.imeta.nonce_hex.clone(),
+                mime: u.imeta.mime.clone(),
+                filename: u.imeta.filename.clone(),
+                dim: u.imeta.dim,
+                file_key: Some(u.file_key.clone()),
+            })
+            .collect();
+        store.group_message_media_add(identity, &group.group_id, &msg_id, &entries)?;
+        drop(store);
+
+        // Cache sender's own sanitized plaintexts under `CacheScope::Group`.
+        let gid_hex = vault::hex(&group.group_id);
+        let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+        for u in uploaded {
+            let scope = media::CacheScope::Group {
+                group_id_hex: gid_hex.clone(),
+                ciphertext_sha256: u.imeta.ciphertext_sha256.clone(),
+            };
+            media_cache.put(
+                identity,
+                media::NewCacheEntry {
+                    scope,
+                    plaintext_sha256: u.plaintext_sha256.clone(),
+                    mime: u.imeta.mime.clone(),
+                    width: u.width,
+                    height: u.height,
+                    bytes: u.plaintext_bytes.clone(),
+                },
+                max_cache_bytes,
+                at,
+            )?;
+        }
+        drop(media_cache);
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(media::GroupMediaSendOutcome::Sent(msg_id))
+    }
+
+    /// Convenience all-in-one atomic Marmot encrypted group media send: sanitize once off-lock,
+    /// snapshot `(EpochPin, media_secret)`, encrypt + upload with ephemeral keys, and send with
+    /// `expected_epoch: Some(pin)` (retrying at most once with fresh nonce on `EpochChanged`).
+    pub async fn group_send_media(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        channel: Option<&str>,
+        caption: &str,
+        attachments: Vec<media::StagedAttachment>,
+    ) -> Result<Vec<u8>, Error> {
+        if caption.len() > dm::MAX_TEXT {
+            return Err(Error::Invalid("a message is at most 16384 bytes"));
+        }
+        if attachments.is_empty() || attachments.len() > MAX_NOTE_ATTACHMENTS {
+            return Err(Error::Invalid("attach 1 to 4 images"));
+        }
+        if let Some(ch) = channel
+            && !ch.is_empty()
+        {
+            let dir = self.group_channels(identity, group_id)?;
+            if dir.get(ch).is_none_or(|c| c.private_group.is_some()) {
+                return Err(Error::Invalid("no such channel in the group"));
+            }
+        }
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        // Verify group & 0x800b policy before spending CPU decoding images.
+        let mut ctx = self.prepare_group_media_send(identity, group_id)?;
+        let sanitized = media::sanitize_group_attachments(attachments).await?;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                ctx = self.prepare_group_media_send(identity, group_id)?;
+            }
+            let uploaded = media::run_group_media_upload(&transport, &ctx, &sanitized).await?;
+            match self
+                .finish_group_media_send(
+                    identity,
+                    group_id,
+                    channel,
+                    caption,
+                    ctx.epoch_pin,
+                    &uploaded,
+                )
+                .await?
+            {
+                media::GroupMediaSendOutcome::Sent(id) => return Ok(id),
+                media::GroupMediaSendOutcome::EpochChanged if attempt == 0 => continue,
+                media::GroupMediaSendOutcome::EpochChanged => {
+                    return Err(Error::Invalid(
+                        "group epoch changed repeatedly during upload; please retry",
+                    ));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    /// Step 1 of Marmot encrypted group media fetch (brief lock): check cache, enforce
+    /// `GroupFetchMode`, evaluate current `0x800b` `allowed_locator_kinds`, resolve `file_key`
+    /// (stored or lazy `retained_encrypted_media_exporter_secret`), and build candidate onion URLs.
+    pub fn prepare_group_media_fetch(
+        &mut self,
+        identity: i64,
+        target: &media::GroupMediaTarget,
+        mode: media::GroupFetchMode,
+    ) -> Result<media::GroupFetchPlan, Error> {
+        use cgka_traits::types::{EpochId, GroupId};
+        let active = self.group_row(identity, &target.group_id).ok();
+        let is_past = self.store()?.group_past_has(identity, &target.group_id)?;
+        if active.is_none() && !is_past {
+            return Err(Error::Invalid("no such group"));
+        }
+        let row = self
+            .store()?
+            .group_message_media_row(identity, &target.group_id, &target.message_id, target.ord)?
+            .ok_or(Error::NoSuchEvent)?;
+
+        let gid_hex = vault::hex(&target.group_id);
+        let scope = media::CacheScope::Group {
+            group_id_hex: gid_hex,
+            ciphertext_sha256: row.ciphertext_sha256.clone(),
+        };
+        if let Some(meta) = self.media_cache()?.get_meta(identity, &scope)? {
+            return Ok(media::GroupFetchPlan::Cached(meta));
+        }
+        if !ungov_proto::media::is_allowed_image_mime(&row.mime) {
+            return Err(
+                media::MediaError::Sanitize(media::SanitizeError::UnsupportedFormat).into(),
+            );
+        }
+
+        let max_bytes = match mode {
+            media::GroupFetchMode::Explicit => MAX_BLOB_BYTES,
+            media::GroupFetchMode::Auto {
+                max_bytes,
+                allow_stream_cap,
+            } => {
+                if max_bytes == 0 {
+                    return Ok(media::GroupFetchPlan::Denied(
+                        media::FetchDenyReason::AutoFetchDisabled,
+                    ));
+                }
+                if !allow_stream_cap {
+                    return Ok(media::GroupFetchPlan::Denied(
+                        media::FetchDenyReason::SizeUnknownRequiresClick,
+                    ));
+                }
+                (max_bytes as usize).min(MAX_BLOB_BYTES)
+            }
+        };
+
+        let pt_bytes = media::crypto::hex_decode_fixed::<32>(&row.plaintext_sha256)
+            .ok_or(Error::BadDatabase)?;
+        let keys = nostr::key::Keys::new(self.store()?.identity_secret(identity)?);
+        let gid = GroupId::new(target.group_id.clone());
+
+        let (policy_opt, lazy_secret) = {
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            let engine = session.mls.engine(identity, &keys)?;
+            let policy_opt = groups::media_policy(engine, &gid).ok().flatten();
+            let lazy_secret = if row.file_key.is_none() {
+                engine
+                    .retained_encrypted_media_exporter_secret(&gid, EpochId(row.epoch))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            (policy_opt, lazy_secret)
+        };
+
+        // Spec: fetchability of blossom-v1 locators is evaluated against the group's current
+        // 0x800b allowed_locator_kinds; an active group with no 0x800b policy disallows fetching.
+        if active.is_some() {
+            if !policy_opt.as_ref().is_some_and(|p| p.blossom_v1_allowed) {
+                return Err(Error::Invalid(
+                    "group media policy does not allow blossom-v1 locators",
+                ));
+            }
+        } else if let Some(p) = &policy_opt
+            && !p.blossom_v1_allowed
+        {
+            return Err(Error::Invalid(
+                "group media policy does not allow blossom-v1 locators",
+            ));
+        }
+
+        let file_key = match row.file_key {
+            Some(k) => k,
+            None => {
+                let sec = lazy_secret.ok_or_else(|| {
+                    Error::Mls("missing media decryption key for that epoch".into())
+                })?;
+                let derived = media::crypto::derive_marmot_v2_file_key(
+                    sec.as_slice(),
+                    &pt_bytes,
+                    &row.mime,
+                    &row.filename,
+                )
+                .map_err(media::MediaError::Crypto)?;
+                self.store()?.group_message_media_set_key(
+                    identity,
+                    &target.group_id,
+                    &target.message_id,
+                    target.ord,
+                    &derived,
+                )?;
+                derived
+            }
+        };
+
+        let locators =
+            store::onion_blossom_locators_from_pairs(&row.locators, &row.ciphertext_sha256);
+        let endpoints = policy_opt.map(|p| p.endpoints).unwrap_or_default();
+        let candidates =
+            media::build_group_candidates(&locators, &endpoints, &row.ciphertext_sha256);
+        if candidates.is_empty() {
+            return Err(media::MediaError::NotFound.into());
+        }
+
+        Ok(media::GroupFetchPlan::Download(media::GroupMediaFetchJob {
+            identity,
+            group_id: target.group_id.clone(),
+            message_id: target.message_id.clone(),
+            ord: target.ord,
+            ciphertext_sha256: row.ciphertext_sha256,
+            plaintext_sha256: row.plaintext_sha256,
+            plaintext_sha256_bytes: pt_bytes,
+            file_key,
+            nonce: row.nonce,
+            mime: row.mime,
+            filename: row.filename,
+            candidates,
+            max_bytes,
+        }))
+    }
+
+    /// Step 3 of Marmot encrypted group media fetch (brief lock): store verified decrypted
+    /// plaintext in `<data_dir>/media/<id>.db` under `CacheScope::Group`.
+    pub fn finish_group_media_fetch(
+        &self,
+        done: media::GroupMediaFetchDone,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        if self.group_row(done.identity, &done.group_id).is_err()
+            && !self
+                .store()?
+                .group_past_has(done.identity, &done.group_id)?
+        {
+            return Err(Error::Invalid("no such group"));
+        }
+        // TOCTOU guard: refuse to resurrect a blob whose message was invalidated (`AppMessageInvalidated`)
+        // or purged while the off-lock Tor download was in flight (INV-5, INV-8).
+        if !self.store()?.group_message_media_has_valid(
+            done.identity,
+            &done.group_id,
+            &done.ciphertext_sha256,
+        )? {
+            return Err(Error::NoSuchEvent);
+        }
+        let now = now_ms() / 1000;
+        let scope = media::CacheScope::Group {
+            group_id_hex: vault::hex(&done.group_id),
+            ciphertext_sha256: done.ciphertext_sha256,
+        };
+        let meta = media::CachedBlobMeta {
+            scope: scope.clone(),
+            plaintext_sha256: done.plaintext_sha256.clone(),
+            mime: done.verified.mime.clone(),
+            size: done.bytes.len() as u64,
+            width: done.verified.width,
+            height: done.verified.height,
+        };
+        let max_bytes = self.media_cache_max_bytes();
+        self.media_cache()?.put(
+            done.identity,
+            media::NewCacheEntry {
+                scope,
+                plaintext_sha256: done.plaintext_sha256,
+                mime: done.verified.mime,
+                width: done.verified.width,
+                height: done.verified.height,
+                bytes: done.bytes,
+            },
+            max_bytes,
+            now,
+        )?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(meta)
+    }
+
+    /// Convenience all-in-one Marmot encrypted group media fetch.
+    pub async fn media_fetch_group(
+        &mut self,
+        identity: i64,
+        target: &media::GroupMediaTarget,
+        mode: media::GroupFetchMode,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        let job = match self.prepare_group_media_fetch(identity, target, mode)? {
+            media::GroupFetchPlan::Cached(meta) => return Ok(meta),
+            media::GroupFetchPlan::Denied(reason) => {
+                return Err(media::MediaError::Denied(reason).into());
+            }
+            media::GroupFetchPlan::Download(job) => job,
+        };
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        let done = media::run_group_media_fetch(&transport, job).await?;
+        self.finish_group_media_fetch(done)
+    }
+
+    /// Step 1 of admin-only encrypted group avatar (`0x8002`) update (brief lock).
+    pub fn prepare_group_avatar_set(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<media::GroupAvatarUploadJob, Error> {
+        if !self.group_admins(identity, group_id)?.1 {
+            return Err(Error::Invalid(
+                "only a group admin can set the group avatar",
+            ));
+        }
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let pow_bits = self.blossom_pow_bits;
+        let session = self.session.as_mut().ok_or(Error::Locked)?;
+        let engine = session.mls.engine(identity, &keys)?;
+        let policy = groups::media_policy(engine, &gid)?.ok_or(Error::Invalid(
+            "this group has no onion Blossom media servers configured",
+        ))?;
+        if !policy.blossom_v1_allowed || policy.endpoints.is_empty() {
+            return Err(Error::Invalid(
+                "this group has no onion Blossom media servers configured",
+            ));
+        }
+        Ok(media::GroupAvatarUploadJob {
+            identity,
+            group_id: group.group_id,
+            endpoints: policy.endpoints,
+            default_pow_bits: pow_bits,
+        })
+    }
+
+    /// Step 3 of admin-only encrypted group avatar (`0x8002`) update (brief lock): commit the
+    /// `0x8002` component via `UpdateAppComponents` and cache the sanitized avatar plaintext.
+    pub async fn finish_group_avatar_set(
+        &mut self,
+        done: media::GroupAvatarUploadDone,
+    ) -> Result<bool, Error> {
+        use cgka_traits::engine::{SendIntent, SendResult};
+        if !self.group_admins(done.identity, &done.group_id)?.1 {
+            return Err(Error::Invalid(
+                "only a group admin can set the group avatar",
+            ));
+        }
+        let comp = groups::avatar_component(&done.component)?;
+        let (sent, _, _) = self
+            .group_intent(done.identity, &done.group_id, |group_id| {
+                SendIntent::UpdateAppComponents {
+                    group_id,
+                    updates: vec![comp],
+                }
+            })
+            .await?;
+        let gid_hex = vault::hex(&done.group_id);
+        let max_bytes = self.media_cache_max_bytes();
+        let now = now_ms() / 1000;
+        {
+            let mut cache = self.media_cache()?;
+            cache.delete_scope_prefix(done.identity, &["group_avatar"], &gid_hex)?;
+            let scope = media::CacheScope::GroupAvatar {
+                group_id_hex: gid_hex,
+                image_hash: done.image_hash_hex,
+            };
+            cache.put(
+                done.identity,
+                media::NewCacheEntry {
+                    scope,
+                    plaintext_sha256: done.clean.sha256,
+                    mime: done.clean.mime,
+                    width: done.clean.width,
+                    height: done.clean.height,
+                    bytes: done.clean.bytes,
+                },
+                max_bytes,
+                now,
+            )?;
+        }
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(matches!(sent, SendResult::Queued { .. }))
+    }
+
+    /// Convenience all-in-one admin encrypted group avatar set (`0x8002`).
+    pub async fn group_avatar_set(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        raw: Vec<u8>,
+    ) -> Result<bool, Error> {
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        let job = self.prepare_group_avatar_set(identity, group_id)?;
+        let done = media::run_group_avatar_upload(&transport, job, raw).await?;
+        self.finish_group_avatar_set(done).await
+    }
+
+    /// Admin-only: clear the group's `0x8002` encrypted avatar and purge local avatar cache.
+    pub async fn group_avatar_clear(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+    ) -> Result<bool, Error> {
+        use cgka_traits::app_components::GroupBlossomImageV1;
+        use cgka_traits::engine::{SendIntent, SendResult};
+        if !self.group_admins(identity, group_id)?.1 {
+            return Err(Error::Invalid(
+                "only a group admin can clear the group avatar",
+            ));
+        }
+        let comp = groups::avatar_component(&GroupBlossomImageV1::default())?;
+        let (sent, _, _) = self
+            .group_intent(identity, group_id, |group_id| {
+                SendIntent::UpdateAppComponents {
+                    group_id,
+                    updates: vec![comp],
+                }
+            })
+            .await?;
+        let gid_hex = vault::hex(group_id);
+        self.media_cache()?
+            .delete_scope_prefix(identity, &["group_avatar"], &gid_hex)?;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(matches!(sent, SendResult::Queued { .. }))
+    }
+
+    /// Step 1 of encrypted group avatar (`0x8002`) fetch (brief lock).
+    pub fn prepare_group_avatar_fetch(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        mode: media::GroupFetchMode,
+    ) -> Result<media::GroupAvatarFetchPlan, Error> {
+        let (keys, group) = self.group_row(identity, group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id.clone());
+        let (img, policy) = {
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            let engine = session.mls.engine(identity, &keys)?;
+            let img = groups::avatar(engine, &gid)?.ok_or(Error::NoSuchEvent)?;
+            let policy = groups::media_policy(engine, &gid)?.ok_or(Error::Invalid(
+                "this group has no onion Blossom media servers configured",
+            ))?;
+            (img, policy)
+        };
+        if img.image_hash.len() != 32 {
+            return Err(Error::Mls("invalid group avatar hash length".into()));
+        }
+        let image_hash_hex = media::crypto::hex_encode(&img.image_hash);
+        let gid_hex = vault::hex(&group.group_id);
+        let scope = media::CacheScope::GroupAvatar {
+            group_id_hex: gid_hex,
+            image_hash: image_hash_hex.clone(),
+        };
+        if let Some(meta) = self.media_cache()?.get_meta(identity, &scope)? {
+            return Ok(media::GroupAvatarFetchPlan::Cached(meta));
+        }
+        if !ungov_proto::media::is_allowed_image_mime(&img.media_type) {
+            return Err(
+                media::MediaError::Sanitize(media::SanitizeError::UnsupportedFormat).into(),
+            );
+        }
+        let max_bytes = match mode {
+            media::GroupFetchMode::Explicit => MAX_BLOB_BYTES,
+            media::GroupFetchMode::Auto {
+                max_bytes,
+                allow_stream_cap,
+            } => {
+                if max_bytes == 0 {
+                    return Ok(media::GroupAvatarFetchPlan::Denied(
+                        media::FetchDenyReason::AutoFetchDisabled,
+                    ));
+                }
+                if !allow_stream_cap {
+                    return Ok(media::GroupAvatarFetchPlan::Denied(
+                        media::FetchDenyReason::SizeUnknownRequiresClick,
+                    ));
+                }
+                (max_bytes as usize).min(MAX_BLOB_BYTES)
+            }
+        };
+        if !policy.blossom_v1_allowed || policy.endpoints.is_empty() {
+            return Err(media::MediaError::NotFound.into());
+        }
+        let key_arr: [u8; 32] = img
+            .image_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Mls("invalid group avatar key length".into()))?;
+        let nonce_arr: [u8; 12] = img
+            .image_nonce
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Mls("invalid group avatar nonce length".into()))?;
+        let candidates = media::build_group_candidates(&[], &policy.endpoints, &image_hash_hex);
+        if candidates.is_empty() {
+            return Err(media::MediaError::NotFound.into());
+        }
+        Ok(media::GroupAvatarFetchPlan::Download(
+            media::GroupAvatarFetchJob {
+                identity,
+                group_id: group.group_id,
+                image_hash_hex,
+                image_key: Zeroizing::new(key_arr),
+                image_nonce: nonce_arr,
+                mime: img.media_type.clone(),
+                candidates,
+                max_bytes,
+            },
+        ))
+    }
+
+    /// Step 3 of encrypted group avatar (`0x8002`) fetch (brief lock).
+    pub fn finish_group_avatar_fetch(
+        &mut self,
+        done: media::GroupAvatarFetchDone,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        let (keys, group) = self.group_row(done.identity, &done.group_id)?;
+        let gid = cgka_traits::types::GroupId::new(group.group_id);
+        // TOCTOU guard: verify the group's live 0x8002 avatar still matches `done.image_hash_hex`
+        // so an in-flight fetch cannot resurrect a cleared or superseded avatar (INV-5, INV-8).
+        let still_current = {
+            let session = self.session.as_mut().ok_or(Error::Locked)?;
+            let engine = session.mls.engine(done.identity, &keys)?;
+            groups::avatar(engine, &gid)?.is_some_and(|img| {
+                img.image_hash.len() == 32
+                    && media::crypto::hex_encode(&img.image_hash) == done.image_hash_hex
+            })
+        };
+        if !still_current {
+            return Err(Error::NoSuchEvent);
+        }
+        let now = now_ms() / 1000;
+        let gid_hex = vault::hex(&done.group_id);
+        let scope = media::CacheScope::GroupAvatar {
+            group_id_hex: gid_hex.clone(),
+            image_hash: done.image_hash_hex,
+        };
+        let meta = media::CachedBlobMeta {
+            scope: scope.clone(),
+            plaintext_sha256: done.plaintext_sha256.clone(),
+            mime: done.verified.mime.clone(),
+            size: done.bytes.len() as u64,
+            width: done.verified.width,
+            height: done.verified.height,
+        };
+        let max_bytes = self.media_cache_max_bytes();
+        {
+            let mut cache = self.media_cache()?;
+            cache.delete_scope_prefix(done.identity, &["group_avatar"], &gid_hex)?;
+            cache.put(
+                done.identity,
+                media::NewCacheEntry {
+                    scope,
+                    plaintext_sha256: done.plaintext_sha256,
+                    mime: done.verified.mime,
+                    width: done.verified.width,
+                    height: done.verified.height,
+                    bytes: done.bytes,
+                },
+                max_bytes,
+                now,
+            )?;
+        }
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(meta)
+    }
+
+    /// Convenience all-in-one encrypted group avatar (`0x8002`) fetch.
+    pub async fn media_fetch_group_avatar(
+        &mut self,
+        identity: i64,
+        group_id: &[u8],
+        mode: media::GroupFetchMode,
+    ) -> Result<media::CachedBlobMeta, Error> {
+        let job = match self.prepare_group_avatar_fetch(identity, group_id, mode)? {
+            media::GroupAvatarFetchPlan::Cached(meta) => return Ok(meta),
+            media::GroupAvatarFetchPlan::Denied(reason) => {
+                return Err(media::MediaError::Denied(reason).into());
+            }
+            media::GroupAvatarFetchPlan::Download(job) => job,
+        };
+        let transport = self
+            .transport()?
+            .ok_or(Error::Invalid("sync transport is not running"))?;
+        let done = media::run_group_avatar_fetch(&transport, job).await?;
+        self.finish_group_avatar_fetch(done)
     }
 
     /// The group's current admins (MDK, from signed group state) and whether we are one.
@@ -2736,6 +3832,8 @@ impl Core {
                     rule_changed: false,
                     broken: true,
                     rule_set: true,
+                    media_servers: Vec::new(),
+                    avatar: None,
                 }),
                 Err(e) => return Err(e),
             }
@@ -2764,6 +3862,7 @@ impl Core {
             .admin_pubkeys(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
         let key = |b: &[u8]| PublicKey::from_slice(b).ok();
+        let (media_servers, avatar) = group_media_summary(engine, &gid);
         Ok(GroupSummary {
             group_id: group.group_id,
             name: record.name,
@@ -2779,6 +3878,8 @@ impl Core {
             history,
             broken: false,
             rule_set: now.is_some(),
+            media_servers,
+            avatar,
         })
     }
 
@@ -2817,11 +3918,26 @@ impl Core {
         let mut out = Vec::with_capacity(list.len());
         let mut used = 0usize;
         for m in list.into_iter().rev() {
-            if !out.is_empty() && used + m.content.len() > social::RESPONSE_TEXT {
+            let media_bytes: usize = m
+                .media
+                .iter()
+                .map(|a| {
+                    a.locators
+                        .iter()
+                        .map(|u| u.to_string().len())
+                        .sum::<usize>()
+                        + a.ciphertext_sha256.len()
+                        + a.plaintext_sha256.len()
+                        + a.mime.len()
+                        + a.filename.len()
+                })
+                .sum();
+            let cost = m.content.len() + media_bytes;
+            if !out.is_empty() && used + cost > social::RESPONSE_TEXT {
                 more = true;
                 break;
             }
-            used += m.content.len();
+            used += cost;
             out.push(m);
         }
         out.reverse();
@@ -2852,6 +3968,9 @@ impl Core {
             .forget_group_local(&gid)
             .map_err(|e| Error::Mls(e.to_string()))?;
         sync::engine::lock(&session.store).group_history_delete(identity, group_id)?;
+        let gid_hex = vault::hex(group_id);
+        let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+        media_cache.delete_scope_prefix(identity, &["group", "group_avatar"], &gid_hex)?;
         Ok(())
     }
 
@@ -2963,14 +4082,24 @@ impl Core {
         let preset = self.policy.preset;
         let session = self.session.as_mut().ok_or(Error::Locked)?;
         let engine = session.mls.engine(identity, &keys)?;
-        // MDK copies of delete-rule groups whose forget failed before: again.
+        // MDK copies of delete-rule (or forced-forget) groups whose forget failed before: again.
         let pending = sync::engine::lock(&session.store).mls_forget_list(identity)?;
         for gid in pending {
             if engine
                 .forget_group_local(&GroupId::new(gid.clone()))
                 .is_ok()
             {
-                sync::engine::lock(&session.store).mls_forget_done(identity, &gid)?;
+                let mut store = sync::engine::lock(&session.store);
+                if !store.group_past_has(identity, &gid)? {
+                    let gid_hex = vault::hex(&gid);
+                    let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = media_cache.delete_scope_prefix(
+                        identity,
+                        &["group", "group_avatar"],
+                        &gid_hex,
+                    );
+                }
+                store.mls_forget_done(identity, &gid)?;
             }
         }
         for (id, raw) in &rows {
@@ -3097,16 +4226,70 @@ impl Core {
                     sender,
                     epoch,
                     payload,
+                    encrypted_media_secret,
                     ..
                 } => {
                     if let Some(m) =
                         groups::message(&group_id, &message_id, &sender, epoch.0, &payload)
                     {
-                        store.group_message_add(identity, &m)?;
+                        let inserted = store.group_message_add(identity, &m)?;
+                        if inserted && m.kind == groups::KIND_CHAT {
+                            let imetas = groups::parse_marmot_imeta_tags(&m.tags);
+                            if !imetas.is_empty() {
+                                let entries: Vec<store::NewGroupMessageMedia> = imetas
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, imeta)| {
+                                        let file_key =
+                                            encrypted_media_secret.as_ref().and_then(|sec| {
+                                                let pt = media::crypto::hex_decode_fixed::<32>(
+                                                    &imeta.plaintext_sha256,
+                                                )?;
+                                                media::crypto::derive_marmot_v2_file_key(
+                                                    sec.as_bytes(),
+                                                    &pt,
+                                                    &imeta.mime,
+                                                    &imeta.filename,
+                                                )
+                                                .ok()
+                                            });
+                                        store::NewGroupMessageMedia {
+                                            ord: i as u32,
+                                            locators: imeta.locators,
+                                            ciphertext_sha256: imeta.ciphertext_sha256,
+                                            plaintext_sha256: imeta.plaintext_sha256,
+                                            nonce_hex: imeta.nonce_hex,
+                                            mime: imeta.mime,
+                                            filename: imeta.filename,
+                                            dim: imeta.dim,
+                                            file_key,
+                                        }
+                                    })
+                                    .collect();
+                                store.group_message_media_add(
+                                    identity,
+                                    group_id.as_slice(),
+                                    message_id.as_slice(),
+                                    &entries,
+                                )?;
+                            }
+                        }
                     }
                 }
                 GroupEvent::AppMessageInvalidated { message_id, .. } => {
-                    store.group_message_invalidate(identity, message_id.as_slice())?;
+                    let unreferenced =
+                        store.group_message_invalidate(identity, message_id.as_slice())?;
+                    if !unreferenced.is_empty() {
+                        let mut media_cache =
+                            session.media.lock().unwrap_or_else(|e| e.into_inner());
+                        for (gid, ct_hash) in unreferenced {
+                            let scope = media::CacheScope::Group {
+                                group_id_hex: vault::hex(&gid),
+                                ciphertext_sha256: ct_hash,
+                            };
+                            media_cache.delete_one(identity, &scope)?;
+                        }
+                    }
                 }
                 // We left, were removed, or the group was disbanded: its history rule decides
                 // what stays (owner, 2026-11-30). One failure is reported, not let to drop the
@@ -3115,7 +4298,17 @@ impl Core {
                     group_id,
                     voluntary,
                 } => {
-                    let r = group_ended(engine, &mut store, identity, &group_id, voluntary, false);
+                    let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+                    let r = group_ended(
+                        engine,
+                        &mut store,
+                        &mut media_cache,
+                        identity,
+                        &group_id,
+                        voluntary,
+                        false,
+                    );
+                    drop(media_cache);
                     match r {
                         Ok(changed) => *resync |= changed,
                         Err(e) => failed = failed.or(Some(e)),
@@ -3126,10 +4319,23 @@ impl Core {
                     group_id,
                     change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
                     ..
-                } => match group_ended(engine, &mut store, identity, &group_id, false, false) {
-                    Ok(changed) => *resync |= changed,
-                    Err(e) => failed = failed.or(Some(e)),
-                },
+                } => {
+                    let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+                    let r = group_ended(
+                        engine,
+                        &mut store,
+                        &mut media_cache,
+                        identity,
+                        &group_id,
+                        false,
+                        false,
+                    );
+                    drop(media_cache);
+                    match r {
+                        Ok(changed) => *resync |= changed,
+                        Err(e) => failed = failed.or(Some(e)),
+                    }
+                }
                 _ => {}
             }
         }
@@ -3150,7 +4356,16 @@ impl Core {
                 store::Follow::LinksIdentities => {
                     // Under the group's rule, like any other ending; MDK's copy goes either
                     // way, as another identity of the vault now follows the group.
-                    if let Err(e) = group_ended(engine, &mut store, identity, &gid, false, true) {
+                    let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = group_ended(
+                        engine,
+                        &mut store,
+                        &mut media_cache,
+                        identity,
+                        &gid,
+                        false,
+                        true,
+                    ) {
                         failed = failed.or(Some(e));
                     }
                     *resync = true;
@@ -3319,6 +4534,7 @@ impl Core {
             .map_err(|e| Error::Mls(e.to_string()))?;
         let key = |b: &[u8]| PublicKey::from_slice(b).ok();
         let rule = groups::history(engine, &gid)?;
+        let (media_servers, avatar) = group_media_summary(engine, &gid);
         Ok(GroupSummary {
             group_id: gid.as_slice().to_vec(),
             name: record.name,
@@ -3335,6 +4551,8 @@ impl Core {
             rule_changed: false,
             broken: false,
             rule_set: rule.is_some(),
+            media_servers,
+            avatar,
         })
     }
 
@@ -3516,6 +4734,31 @@ pub struct GroupSummary {
     /// The group's state carries a history rule. `false`: none (another client, or made
     /// before the rule existed), applied as keep.
     pub rule_set: bool,
+    /// Onion Blossom servers from `0x800b` (`marmot.group.encrypted-media.v2`), empty if unset.
+    pub media_servers: Vec<OnionHttpBase>,
+    /// Public metadata of the group's `0x8002` encrypted avatar (never keys/nonces), if set.
+    pub avatar: Option<media::GroupAvatarInfo>,
+}
+
+fn group_media_summary(
+    engine: &groups::MlsEngine,
+    gid: &cgka_traits::types::GroupId,
+) -> (Vec<OnionHttpBase>, Option<media::GroupAvatarInfo>) {
+    let media_servers = groups::media_policy(engine, gid)
+        .ok()
+        .flatten()
+        .map(|p| p.endpoints)
+        .unwrap_or_default();
+    let avatar = groups::avatar(engine, gid).ok().flatten().and_then(|img| {
+        if img.image_hash.len() != 32 {
+            return None;
+        }
+        Some(media::GroupAvatarInfo {
+            image_hash: media::crypto::hex_encode(&img.image_hash),
+            mime: img.media_type.clone(),
+        })
+    });
+    (media_servers, avatar)
 }
 
 /// What one [`Core::group_process`] run left: when to run again, and the first error an
@@ -3536,6 +4779,7 @@ pub struct GroupPass {
 fn group_ended(
     engine: &mut groups::MlsEngine,
     store: &mut Store,
+    media_cache: &mut media::MediaCache,
     identity: i64,
     gid: &cgka_traits::types::GroupId,
     voluntary: bool,
@@ -3569,6 +4813,10 @@ fn group_ended(
         }
         s.mls_group_remove(identity, id)
     })?;
+    if rule == groups::HistoryRule::Delete {
+        let gid_hex = vault::hex(id);
+        media_cache.delete_scope_prefix(identity, &["group", "group_avatar"], &gid_hex)?;
+    }
     if forget {
         engine
             .forget_group_local(gid)
@@ -4333,6 +5581,7 @@ mod tests {
                             content: payload.clone(),
                             created_at: 100 + i,
                             channel: String::new(),
+                            media: Vec::new(),
                         },
                     )
                     .unwrap();

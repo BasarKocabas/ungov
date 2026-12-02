@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 sha3.workspace = true
 nostr.workspace = true
+zeroize.workspace = true
