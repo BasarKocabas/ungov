@@ -186,12 +186,14 @@ depths=$(b community thread 1 "$COORD" "$P1" | jq -c '[.posts[].depth]')
 [[ $depths == "[0,1,2,3,4,5]" ]] && ok "5-deep thread depths $depths" || bad "unexpected depths: $depths"
 
 h "3: votes and followed-first ranking"
+# P2 was posted after P1 (newer). Have followed author A upvote the older P1 and unfollowed
+# author C upvote the newer P2, then verify both votes arrive and P1 jumps ahead of P2.
 check "B follows A" b follow add 1 "$A_NPUB"
-check "A upvotes P2" timed a community vote 1 "$P2" up
-check "C upvotes P1" timed c community vote 1 "$P1" up
-waitfor "b community posts 1 '$COORD' | jq -r '.posts[0].id'" "$P2" 180
-first=$(b community posts 1 "$COORD" | jq -r '.posts[0].id')
-[[ $first == "$P2" ]] && ok "followed vote ranks P2 first" || bad "expected P2 first, got $first"
+check "A upvotes older P1" timed a community vote 1 "$P1" up
+check "C upvotes newer P2" timed c community vote 1 "$P2" up
+waitfor "b community posts 1 '$COORD' | jq -c '{first:.posts[0].id,sf:.posts[0].score_followed,st1:.posts[1].score_total_unverified}'" \
+  "\"first\":\"$P1\",\"sf\":1,\"st1\":1" 180 \
+  && ok "followed vote ranks older P1 ahead of newer P2 (sf=1, st1=1)"
 
 h "4: moderation views (approve + report, never deletion)"
 check "A approves P1" timed a community approve 1 "$COORD" "$P1"
