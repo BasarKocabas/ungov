@@ -68,7 +68,7 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# MDK and OpenMLS (owner, 2026-11-27; nostr patched back to crates.io 0.45.8, 2026-12-01).
+# MDK and OpenMLS (owner, 2026-11-27; nostr patched back to crates.io 0.45.9, refreshed 2026-12-02).
 allow-git = [
   "https://github.com/marmot-protocol/mdk",
   "https://github.com/openmls/openmls.git",

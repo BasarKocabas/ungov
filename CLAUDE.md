@@ -57,7 +57,7 @@ rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where t
   feature; a release build with it must fail (INV-11).
 
 ## Library API notes (pinned versions; R-4: check docs, not memory — context7 helps)
-- nostr 0.45.8 (crates.io, patched onto MDK's git `nostrdevkit/nostr` pin via `[patch]` so the
+- nostr 0.45.9 (crates.io, patched onto MDK's git `nostrdevkit/nostr` pin via `[patch]` so the
   workspace keeps one `nostr`): no root re-exports. Import by module: `nostr::event::{Event, EventId, Kind, Tag,
   EventBuilder, FinalizeEvent}`, `nostr::filter::{Filter, SingleLetterTag}`,
   `nostr::key::{Keys, PublicKey, SecretKey}`, `nostr::types::Timestamp`,

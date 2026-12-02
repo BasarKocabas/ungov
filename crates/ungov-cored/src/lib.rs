@@ -460,17 +460,20 @@ impl Daemon {
         mut w: tokio::net::unix::OwnedWriteHalf,
         mut watch: Watch,
     ) {
-        let mut byte = [0u8; 1];
+        // Drain more than one byte so a short unexpected write (like `"x\n"`) does not
+        // leave unread bytes in the kernel socket buffer on close (which raises ECONNRESET
+        // instead of EOF on Linux AF_UNIX). Zeroized in case a client sends sensitive text.
+        let mut discard = Zeroizing::new([0u8; 64]);
         loop {
             // `changed` marks what it saw as seen: remember which one woke us.
             let mut data = tokio::select! {
                 c = watch.bump.changed() => if c.is_err() { return } else { false },
                 c = watch.data.changed() => if c.is_err() { return } else { true },
-                _ = r.read(&mut byte) => return,
+                _ = r.read(&mut discard[..]) => return,
             };
             tokio::select! {
                 () = tokio::time::sleep(COALESCE) => {}
-                _ = r.read(&mut byte) => return,
+                _ = r.read(&mut discard[..]) => return,
             }
             data |= watch.data.has_changed().unwrap_or(false);
             watch.data.mark_unchanged();
