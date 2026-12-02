@@ -846,6 +846,257 @@ pub struct Channels {
     pub channels: Vec<ChannelInfo>,
 }
 
+// ---- communities (phase 7) ----
+//
+// Communities are public (NIP-72 + NIP-22 + NIP-56). A community is named by its canonical
+// coordinate `"34550:<64-lowercase-hex>:<d>"` or a NIP-19 `naddr1…` (onion relay hints in an
+// `naddr` are used only for explicit `community.fetch` Oneshot reads, never promoted to
+// standing relays).
+
+/// Client-side moderation view for a community (guide 11.4). Never deletes stored events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModerationView {
+    #[default]
+    AllExceptHidden,
+    ApprovedOnly,
+    Everything,
+}
+
+/// Vote direction on a community post or reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Vote {
+    Up,
+    Down,
+    #[default]
+    None,
+}
+
+/// NIP-56 report type string for `community.report`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportReason {
+    Nudity,
+    Malware,
+    Profanity,
+    Illegal,
+    Spam,
+    Impersonation,
+    #[default]
+    Other,
+}
+
+/// `community.get`, `community.join`, `community.leave`, `community.fetch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityRef {
+    pub identity: i64,
+    /// `"34550:<hex>:<d>"` or `naddr1…`.
+    pub community: String,
+}
+
+/// `community.create`: publish (or update) a kind-34550 community definition and track it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityCreate {
+    pub identity: i64,
+    pub d: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Additional moderator keys (`npub`, hex or `nprofile`); the creator is always included.
+    #[serde(default)]
+    pub moderators: Vec<String>,
+    /// Preferred onion relay URLs (`ws://….onion[:port]`). Clearnet URLs are refused.
+    #[serde(default)]
+    pub relays: Vec<String>,
+}
+
+/// `community.posts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityPosts {
+    pub identity: i64,
+    pub community: String,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `community.thread`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityThreadRef {
+    pub identity: i64,
+    pub community: String,
+    pub post_id: String,
+}
+
+/// `community.post`: kind-1111 top-level post (`reply_to = None`) or nested reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityPostPublish {
+    pub identity: i64,
+    pub community: String,
+    pub content: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
+
+/// `community.vote`: cast, change, or withdraw a `+` / `-` vote on a community post or reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityVote {
+    pub identity: i64,
+    pub target: String,
+    pub vote: Vote,
+}
+
+/// `community.approve`: publish a kind-4550 moderator approval for a post or reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityApprove {
+    pub identity: i64,
+    pub community: String,
+    pub post_id: String,
+}
+
+/// `community.report`: publish a kind-1984 NIP-56 report (moderator hide signal).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityReport {
+    pub identity: i64,
+    pub community: String,
+    pub post_id: String,
+    #[serde(default)]
+    pub reason: Option<ReportReason>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `community.view_set`: local moderation view for one community (never deletes events).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityViewSet {
+    pub identity: i64,
+    pub community: String,
+    pub view: ModerationView,
+}
+
+/// `community.moderator_set`: locally add (`Some(true)`), remove (`Some(false)`), or reset
+/// (`None`) a trusted moderator override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityModeratorSet {
+    pub identity: i64,
+    pub community: String,
+    /// `npub`, hex or `nprofile`.
+    pub moderator: String,
+    #[serde(default)]
+    pub trust: Option<bool>,
+}
+
+/// `community.discover`: fetch recent kind-34550 definitions on Oneshot from one of the
+/// identity's relays or all of its read relays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommunityDiscover {
+    pub identity: i64,
+    #[serde(default)]
+    pub relay: Option<String>,
+}
+
+/// Compact summary of one community in `community.list` (keeps list responses bounded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityInfo {
+    /// Canonical coordinate `"34550:<hex>:<d>"`.
+    pub id: String,
+    /// Shareable NIP-19 `naddr1…` with onion relay hints.
+    pub naddr: String,
+    pub d: String,
+    pub owner: Author,
+    pub name: String,
+    pub description: String,
+    pub relays: Vec<String>,
+    /// Number of effective local trusted moderators.
+    pub moderator_count: u32,
+    pub view: ModerationView,
+    pub joined: bool,
+    pub updated_at: u64,
+}
+
+/// `community.list`: joined communities first, then newest updated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Communities {
+    pub communities: Vec<CommunityInfo>,
+    /// Additional known communities were omitted to keep the response bounded.
+    pub more: bool,
+}
+
+/// `community.get`: one community with its full definition and local trusted moderator lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityDetail {
+    pub info: CommunityInfo,
+    pub definition_moderators: Vec<Author>,
+    pub trusted_moderators: Vec<Author>,
+}
+
+/// `community.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityCreated {
+    /// Canonical coordinate `"34550:<hex>:<d>"`.
+    pub id: String,
+    /// Shareable `naddr1…`.
+    pub naddr: String,
+    /// Event ID of the published kind-34550 definition.
+    pub event_id: String,
+}
+
+/// One community post or nested reply, enriched with local vote tallies and moderation flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityPost {
+    pub id: String,
+    pub community: String,
+    pub author: Author,
+    pub created_at: u64,
+    pub content: String,
+    pub truncated: bool,
+    pub parent_id: Option<String>,
+    pub depth: u32,
+    /// Net vote score from followed authors (and self).
+    pub score_followed: i64,
+    /// Net vote score from all non-muted authors meeting the local PoW floor.
+    pub score_total_unverified: i64,
+    pub upvotes_total_unverified: u32,
+    pub downvotes_total_unverified: u32,
+    pub my_vote: Vote,
+    pub replies_total_unverified: u32,
+    /// Approved (kind 4550) by at least one effective trusted moderator.
+    pub approved: bool,
+    /// Reported (kind 1984) by at least one effective trusted moderator.
+    pub reported: bool,
+    /// Our own posts: over our write relays. `None` for others' posts.
+    pub delivery: Option<Delivery>,
+}
+
+/// `community.posts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityPage {
+    pub posts: Vec<CommunityPost>,
+    pub next: Option<String>,
+}
+
+/// `community.thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityThread {
+    pub community: String,
+    pub root: String,
+    pub posts: Vec<CommunityPost>,
+    pub more: bool,
+}
+
 // ---- client ----
 
 /// `$XDG_RUNTIME_DIR/ungov/core.sock`; `None` without `XDG_RUNTIME_DIR` (no `/tmp` fallback,
@@ -1335,5 +1586,106 @@ mod tests {
         let old = r#"{"url":"ws://x.onion","read":true,"write":true,"inbox":true,"last_synced_at":null,"queued":0,"failed":0,"last_error":null,"fail_streak":0}"#;
         let r: RelayInfo = serde_json::from_str(old).unwrap();
         assert!(r.inbox_error.is_none());
+    }
+
+    #[test]
+    fn community_types_roundtrip_and_refuse_extra_fields() {
+        let create: CommunityCreate =
+            serde_json::from_str(r#"{"identity":1,"d":"rust","name":"Rust"}"#).unwrap();
+        assert_eq!(create.description, None);
+        assert!(create.moderators.is_empty());
+        assert!(create.relays.is_empty());
+        assert!(
+            serde_json::from_str::<CommunityCreate>(
+                r#"{"identity":1,"d":"rust","name":"Rust","extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CommunityRef>(r#"{"identity":1,"community":"x","extra":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CommunityVote>(r#"{"identity":1,"target":"aa","vote":"maybe"}"#)
+                .is_err()
+        );
+        let vote: CommunityVote =
+            serde_json::from_str(r#"{"identity":1,"target":"aa","vote":"down"}"#).unwrap();
+        assert_eq!(vote.vote, Vote::Down);
+        let view: CommunityViewSet = serde_json::from_str(
+            r#"{"identity":1,"community":"34550:aa:rust","view":"approved_only"}"#,
+        )
+        .unwrap();
+        assert_eq!(view.view, ModerationView::ApprovedOnly);
+        let rep: CommunityReport = serde_json::from_str(
+            r#"{"identity":1,"community":"34550:aa:rust","post_id":"bb","reason":"spam"}"#,
+        )
+        .unwrap();
+        assert_eq!(rep.reason, Some(ReportReason::Spam));
+        assert_eq!(rep.note, None);
+        let mod_set: CommunityModeratorSet = serde_json::from_str(
+            r#"{"identity":1,"community":"34550:aa:rust","moderator":"npub1x"}"#,
+        )
+        .unwrap();
+        assert_eq!(mod_set.trust, None);
+        let author = Author {
+            npub: "npub1x".into(),
+            name: Some("Alice".into()),
+            fingerprint: "dead beef".into(),
+        };
+        let info = CommunityInfo {
+            id: format!("34550:{}:rust", "a".repeat(64)),
+            naddr: "naddr1x".into(),
+            d: "rust".into(),
+            owner: author.clone(),
+            name: "Rust".into(),
+            description: "Systems".into(),
+            relays: vec!["ws://x.onion".into()],
+            moderator_count: 1,
+            view: ModerationView::AllExceptHidden,
+            joined: true,
+            updated_at: 42,
+        };
+        let detail = CommunityDetail {
+            info: info.clone(),
+            definition_moderators: vec![author.clone()],
+            trusted_moderators: vec![author.clone()],
+        };
+        assert_eq!(
+            serde_json::from_str::<CommunityDetail>(&serde_json::to_string(&detail).unwrap())
+                .unwrap(),
+            detail
+        );
+        let post = CommunityPost {
+            id: "00".repeat(32),
+            community: info.id.clone(),
+            author,
+            created_at: 100,
+            content: "hello".into(),
+            truncated: false,
+            parent_id: None,
+            depth: 0,
+            score_followed: 2,
+            score_total_unverified: 5,
+            upvotes_total_unverified: 6,
+            downvotes_total_unverified: 1,
+            my_vote: Vote::Up,
+            replies_total_unverified: 3,
+            approved: true,
+            reported: false,
+            delivery: Some(Delivery {
+                queued: 0,
+                sent: 1,
+                failed: 0,
+            }),
+        };
+        let page = CommunityPage {
+            posts: vec![post],
+            next: Some("cur".into()),
+        };
+        assert_eq!(
+            serde_json::from_str::<CommunityPage>(&serde_json::to_string(&page).unwrap()).unwrap(),
+            page
+        );
     }
 }

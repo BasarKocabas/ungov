@@ -236,3 +236,22 @@ Every identity has id 1 in its own vault. Send a message with `echo 'text' | a g
 Write down in DECISIONS (Measurements): the commit, the time from `group create` to the
 invite showing at B, from `invite` to C's invite, and from `send` to the other side reading.
 Then stop the daemons and the relay, and delete `$T`.
+
+---
+
+# Manual test script: communities over Tor (phase 7)
+
+**Scripted:** `scripts/tor-communities.sh` runs the full phase 7 end-to-end flow over real Tor
+with three fresh throwaway vaults (**A** owner/moderator, **B** reader/poster, **C** second
+moderator) through the local onion relay (`sudo systemctl start tor ungov-relayd`).
+
+It checks:
+
+1. Clearnet preferred relay refusal (INV-1), `community create`, `community discover`, `community join` and `community fetch` via `naddr1…`.
+2. Top-level posts and a 5-deep nested reply chain (`depths [0,1,2,3,4,5]`).
+3. `+` voting and followed-first ranking (`follow add` + `community vote`).
+4. Moderator `community approve` (kind 4550) and `community report` (kind 1984) across all three views (`all-except-hidden`, `approved-only`, `everything`), verifying moderation never deletes stored events.
+5. Local trusted-moderator overrides (`community mod … remove|add|reset`).
+6. Cross-identity refusal (INV-6) and restart persistence.
+
+Record the date, commit, pass/fail summary, and timings in `docs/DECISIONS.md` (Measurements).

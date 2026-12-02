@@ -42,9 +42,14 @@ pub const MAX_REPORT_NOTE: usize = 1024;
 const MAX_COMMUNITY_D_INGEST: usize = 128;
 const MAX_COMMUNITY_MODS_INGEST: usize = 100;
 const MAX_COMMUNITY_RELAYS_INGEST: usize = 10;
+const MAX_COMMUNITY_RELAY_LEN: usize = 256;
 const MAX_APPROVAL_TARGETS: usize = 16;
 const MAX_REPORT_TARGETS: usize = 16;
 const MAX_REPORT_REASON: usize = 32;
+/// Serialized-JSON byte budget for `posts()` and `thread()` so IPC responses stay well under
+/// `MAX_LINE` (1 MiB) even with worst-case JSON escaping (`\u00xx`) and fixed field overhead.
+const RESPONSE_JSON_BUDGET: usize = 512 * 1024;
+const POST_JSON_OVERHEAD: usize = 768;
 
 /// Cap for embedding the approved post JSON inside kind 4550 `.content` (well under the
 /// relay's 65,536-byte `max_event_bytes` even after JSON escaping).
@@ -343,6 +348,20 @@ fn cut_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// Upper bound on the byte length of `s` when JSON-escaped (`\u00xx` for ASCII controls,
+/// `\"` / `\\` for quote and backslash).
+fn json_escaped_len(s: &str) -> usize {
+    let mut n = s.len();
+    for b in s.bytes() {
+        if b < 0x20 {
+            n += 5;
+        } else if b == b'"' || b == b'\\' {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Refuse to point one of this vault's identities at another (INV-6, P-11).
 pub(crate) fn not_linking(store: &Store, me: &PublicKey, other: &PublicKey) -> Result<(), Error> {
     if other != me && store.identity_by_pubkey(other)?.is_some() {
@@ -366,7 +385,8 @@ pub(crate) fn derive_definition(tx: &Transaction, rowid: i64, event: &Event) -> 
     let description = first_tag_value(event, "description")
         .map(|s| cut_chars(s, MAX_COMMUNITY_DESC))
         .unwrap_or_default();
-    // Preferred relays: onion-only, deduplicated, capped (INV-1, INV-4, P-7). `image` ignored.
+    // Preferred relays: onion-only, bounded URL length, deduplicated, capped (INV-1, INV-4,
+    // INV-5, P-7). `image` ignored.
     let mut relays = Vec::new();
     for t in event.tags.iter() {
         if let [k, url, ..] = t.as_slice()
@@ -374,7 +394,7 @@ pub(crate) fn derive_definition(tx: &Transaction, rowid: i64, event: &Event) -> 
             && let Ok(u) = url.trim_end_matches('/').parse::<OnionUrl>()
         {
             let s = u.to_string();
-            if !relays.contains(&s) {
+            if s.len() <= MAX_COMMUNITY_RELAY_LEN && !relays.contains(&s) {
                 relays.push(s);
                 if relays.len() == MAX_COMMUNITY_RELAYS_INGEST {
                     break;
@@ -568,6 +588,9 @@ pub(crate) fn definition_draft(
     }
     let mut clean_relays = Vec::new();
     for r in relays {
+        if r.to_string().len() > MAX_COMMUNITY_RELAY_LEN {
+            return Err(Error::Invalid("preferred relay URL is too long"));
+        }
         if !clean_relays.contains(r) {
             clean_relays.push(r.clone());
         }
@@ -801,6 +824,69 @@ fn post_community(store: &Store, id: &EventId) -> Result<Option<String>, Error> 
         .optional()?)
 }
 
+fn summary(
+    store: &Store,
+    identity: i64,
+    me: &PublicKey,
+    id: CommunityId,
+) -> Result<CommunitySummary, Error> {
+    let coord = id.coord();
+    let def: Option<(String, String, String, i64)> = store
+        .conn
+        .prepare_cached(
+            "SELECT name, description, relays, updated_at
+               FROM community_def WHERE community = ?",
+        )?
+        .query_row([&coord], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let (name, description, relays, updated_at) = match def {
+        Some((n, desc, rel, at)) => (
+            n,
+            desc,
+            rel.lines()
+                .filter(|l| l.len() <= MAX_COMMUNITY_RELAY_LEN)
+                .filter_map(|l| l.parse::<OnionUrl>().ok())
+                .collect(),
+            at.max(0) as u64,
+        ),
+        None => (id.d.clone(), String::new(), Vec::new(), 0),
+    };
+    let view = store
+        .community_view_get(identity, &coord)?
+        .parse::<ModerationView>()
+        .unwrap_or_default();
+    let joined = store.community_is_joined(identity, &coord)?;
+    // INV-6: never reveal another identity of this vault in `definition_moderators`.
+    let mut definition_moderators = Vec::new();
+    for pk in store.community_def_mods(&coord)? {
+        if &pk == me || store.identity_by_pubkey(&pk)?.is_none() {
+            definition_moderators.push(pk);
+        }
+    }
+    let trusted_moderators = store.community_trusted_mods(identity, &coord)?;
+    Ok(CommunitySummary {
+        id,
+        name,
+        description,
+        relays,
+        definition_moderators,
+        trusted_moderators,
+        view,
+        joined,
+        updated_at,
+    })
+}
+
+/// Summary and moderator lists for one community as seen by `identity` (INV-6: refuses
+/// communities owned by another identity of the same vault).
+pub fn get(store: &Store, identity: i64, id: &CommunityId) -> Result<CommunitySummary, Error> {
+    let me = store.identity_pubkey(identity)?;
+    not_linking(store, &me, &id.owner)?;
+    summary(store, identity, &me, id.clone())
+}
+
 /// All communities known to this vault for `identity` (stored definitions plus any tracked in
 /// `community_sub`), excluding communities owned by other identities of this vault (INV-6).
 pub fn list(store: &Store, identity: i64) -> Result<Vec<CommunitySummary>, Error> {
@@ -824,49 +910,12 @@ pub fn list(store: &Store, identity: i64) -> Result<Vec<CommunitySummary>, Error
         let Some(id) = CommunityId::parse_coord(&coord) else {
             continue;
         };
-        let def: Option<(String, String, String, i64)> = store
-            .conn
-            .prepare_cached(
-                "SELECT name, description, relays, updated_at
-                   FROM community_def WHERE community = ?",
-            )?
-            .query_row([&coord], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .optional()?;
-        let (name, description, relays, updated_at) = match def {
-            Some((n, desc, rel, at)) => (
-                n,
-                desc,
-                rel.lines()
-                    .filter_map(|l| l.parse::<OnionUrl>().ok())
-                    .collect(),
-                at.max(0) as u64,
-            ),
-            None => (id.d.clone(), String::new(), Vec::new(), 0),
-        };
-        let view = store
-            .community_view_get(identity, &coord)?
-            .parse::<ModerationView>()
-            .unwrap_or_default();
-        let joined = store.community_is_joined(identity, &coord)?;
-        let definition_moderators = store.community_def_mods(&coord)?;
-        let trusted_moderators = store.community_trusted_mods(identity, &coord)?;
-        out.push(CommunitySummary {
-            id,
-            name,
-            description,
-            relays,
-            definition_moderators,
-            trusted_moderators,
-            view,
-            joined,
-            updated_at,
-        });
+        out.push(summary(store, identity, &me, id)?);
     }
     out.sort_by(|a, b| {
         b.joined
             .cmp(&a.joined)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -1066,6 +1115,7 @@ pub fn posts(
     limit: usize,
 ) -> Result<CommunityPage, Error> {
     let me = store.identity_pubkey(identity)?;
+    not_linking(store, &me, &community.owner)?;
     let coord = community.coord();
     let view = store
         .community_view_get(identity, &coord)?
@@ -1192,15 +1242,24 @@ pub fn posts(
     };
     let mut out = Vec::new();
     let mut used = 0usize;
+    let mut json_used = 0usize;
+    let coord_json = json_escaped_len(&coord);
     let mut cut = false;
     for (_, _, raw, _, _) in &rows {
         let v = ctx.post_view(raw, None, 0)?;
         let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len);
-        if !out.is_empty() && used + size > RESPONSE_TEXT {
+        let json_size = POST_JSON_OVERHEAD
+            + coord_json
+            + json_escaped_len(&v.content)
+            + v.author.name.as_deref().map_or(0, json_escaped_len);
+        if !out.is_empty()
+            && (used + size > RESPONSE_TEXT || json_used + json_size > RESPONSE_JSON_BUDGET)
+        {
             cut = true;
             break;
         }
         used += size;
+        json_used += json_size;
         out.push(v);
     }
     let next = (cut || rows.len() == limit)
@@ -1245,6 +1304,51 @@ pub fn root_post_of(
     Ok(cur)
 }
 
+/// Walk up from `id` within `community` to its top-level post (depth 0), bounded by [`MAX_DEPTH`],
+/// never walking onto a parent authored by another identity of this vault (INV-6).
+fn root_post_of_for(
+    store: &Store,
+    me: &PublicKey,
+    community: &CommunityId,
+    id: &EventId,
+) -> Result<EventId, Error> {
+    let coord = community.coord();
+    let mut cur = *id;
+    let mut seen = HashSet::from([cur]);
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT cp.parent_id FROM community_post cp JOIN event e ON e.rowid = cp.event_rowid
+          WHERE e.id = ?1 AND cp.community = ?2
+            AND (e.pubkey = ?3 OR e.pubkey NOT IN (SELECT pubkey FROM identity))",
+    )?;
+    for _ in 0..MAX_DEPTH {
+        let parent: Option<Option<Vec<u8>>> = stmt
+            .query_row(
+                params![cur.as_bytes().as_slice(), &coord, me.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match parent.flatten() {
+            Some(bytes) => {
+                let Ok(pid) = EventId::from_slice(&bytes) else {
+                    break;
+                };
+                if let Some(ev) = store.event(&pid)?
+                    && &ev.pubkey != me
+                    && store.identity_by_pubkey(&ev.pubkey)?.is_some()
+                {
+                    break;
+                }
+                if !seen.insert(pid) {
+                    break;
+                }
+                cur = pid;
+            }
+            None => break,
+        }
+    }
+    Ok(cur)
+}
+
 /// A community post and all nested replies under it (up to [`MAX_DEPTH`]), filtered by
 /// `identity`'s active moderation view. Structural traversal runs before filtering so a hidden
 /// intermediate reply never silently drops visible deeper replies.
@@ -1255,8 +1359,12 @@ pub fn thread(
     post_id: &EventId,
 ) -> Result<CommunityThread, Error> {
     let me = store.identity_pubkey(identity)?;
+    not_linking(store, &me, &community.owner)?;
+    if let Some(ev) = store.event(post_id)? {
+        not_linking(store, &me, &ev.pubkey)?;
+    }
     let coord = community.coord();
-    let root = root_post_of(store, community, post_id)?;
+    let root = root_post_of_for(store, &me, community, post_id)?;
     let view = store
         .community_view_get(identity, &coord)?
         .parse::<ModerationView>()
@@ -1361,6 +1469,8 @@ pub fn thread(
     };
     let mut out = Vec::new();
     let mut used = 0usize;
+    let mut json_used = 0usize;
+    let coord_json = json_escaped_len(&coord);
     for (raw, parent, depth) in &rows {
         let parent_id = parent
             .as_deref()
@@ -1368,11 +1478,18 @@ pub fn thread(
             .transpose()?;
         let v = ctx.post_view(raw, parent_id, *depth)?;
         let size = v.content.len() + v.author.name.as_ref().map_or(0, String::len);
-        if !out.is_empty() && used + size > RESPONSE_TEXT {
+        let json_size = POST_JSON_OVERHEAD
+            + coord_json
+            + json_escaped_len(&v.content)
+            + v.author.name.as_deref().map_or(0, json_escaped_len);
+        if !out.is_empty()
+            && (used + size > RESPONSE_TEXT || json_used + json_size > RESPONSE_JSON_BUDGET)
+        {
             more = true;
             break;
         }
         used += size;
+        json_used += json_size;
         out.push(v);
     }
     Ok(CommunityThread {

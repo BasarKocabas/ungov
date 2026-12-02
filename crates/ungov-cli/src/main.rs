@@ -16,10 +16,13 @@ use secrecy::SecretString;
 use serde_json::Value;
 use ungov_ipc::{
     AuthorPage, ChangePassphrase, ChannelAdd, ChannelPrivate, ChannelRef, ChannelRename, Client,
-    Contact, DmRef, DmSend, EventRef, FeedPage, GroupCreate, GroupMembers, GroupPage, GroupRef,
-    GroupSend, HistoryRule, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport,
-    IdentityRef, InviteRef, KeyRef, NoParams, NotePublish, PassParams, Passphrase, ProfileSet,
-    ReactionSet, RelayAdd, RelayRef,
+    CommunityApprove, CommunityCreate, CommunityDiscover, CommunityModeratorSet,
+    CommunityPostPublish, CommunityPosts, CommunityRef, CommunityReport, CommunityThreadRef,
+    CommunityViewSet, CommunityVote, Contact, DmRef, DmSend, EventRef, FeedPage, GroupCreate,
+    GroupMembers, GroupPage, GroupRef, GroupSend, HistoryRule, IdentityCreate, IdentityDelete,
+    IdentityExport, IdentityImport, IdentityRef, InviteRef, KeyRef, ModerationView, NoParams,
+    NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef, ReportReason,
+    Vote,
 };
 use zeroize::Zeroizing;
 
@@ -96,6 +99,9 @@ enum Cmd {
     /// Channels of a group. The default channel is always there and has no id.
     #[command(subcommand)]
     Channel(Channel),
+    /// Public communities (NIP-72 + NIP-22). Communities are public, not private.
+    #[command(subcommand)]
+    Community(Community),
     /// Development commands that bypass the client daemon.
     #[cfg(feature = "dev")]
     #[command(subcommand)]
@@ -309,6 +315,136 @@ enum Channel {
         #[arg(required = true)]
         members: Vec<String>,
     },
+}
+
+/// Communities are public (never private). A community is named by `"34550:<hex>:<d>"` or
+/// `naddr1…`; moderators are `npub`, hex or `nprofile`.
+#[derive(Subcommand)]
+enum Community {
+    /// Known and tracked communities for the identity (joined first).
+    List { identity: i64 },
+    /// Full details and moderator lists for one community.
+    Get { identity: i64, community: String },
+    /// Create (or update) a public community and track it locally.
+    Create {
+        identity: i64,
+        /// Short identifier (`d` tag, 1–64 non-whitespace chars without `:`).
+        d: String,
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// Additional moderator keys (`npub`, hex or `nprofile`). May be repeated.
+        #[arg(long = "mod")]
+        moderators: Vec<String>,
+        /// Preferred onion relay URLs (`ws://….onion[:port]`). May be repeated.
+        #[arg(long = "relay")]
+        relays: Vec<String>,
+    },
+    /// Track a community locally so Feed connections follow its posts and moderation signals.
+    Join { identity: i64, community: String },
+    /// Stop tracking a community locally. Stored events are never deleted.
+    Leave { identity: i64, community: String },
+    /// Ranked top-level posts in a community under the identity's active moderation view.
+    Posts {
+        identity: i64,
+        community: String,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// A community post and its nested replies under the identity's active moderation view.
+    Thread {
+        identity: i64,
+        community: String,
+        post_id: String,
+    },
+    /// Publish a public top-level post or nested reply (`--reply-to`) in a community.
+    Post {
+        identity: i64,
+        community: String,
+        text: String,
+        #[arg(long)]
+        reply_to: Option<String>,
+    },
+    /// Cast, change, or withdraw a `+` / `-` vote on a community post or reply.
+    Vote {
+        identity: i64,
+        target: String,
+        #[arg(value_enum)]
+        vote: VoteArg,
+    },
+    /// Publish a NIP-72 moderator approval (kind 4550) for a post or reply.
+    Approve {
+        identity: i64,
+        community: String,
+        post_id: String,
+    },
+    /// Publish a NIP-56 report (kind 1984; moderator hide signal) for a post or reply.
+    Report {
+        identity: i64,
+        community: String,
+        post_id: String,
+        #[arg(long, value_enum)]
+        reason: Option<ReportReasonArg>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Set the local moderation view for a community (client-side only, never deletes events).
+    View {
+        identity: i64,
+        community: String,
+        #[arg(value_enum)]
+        view: ViewArg,
+    },
+    /// Locally add, remove, or reset a trusted moderator override for a community.
+    Mod {
+        identity: i64,
+        community: String,
+        moderator: String,
+        #[arg(value_enum)]
+        action: ModAction,
+    },
+    /// On-demand Oneshot fetch of a community's definition, posts, moderation signals and votes.
+    Fetch { identity: i64, community: String },
+    /// Discover recent public communities on Oneshot from one relay or all read relays.
+    Discover {
+        identity: i64,
+        #[arg(long)]
+        relay: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum VoteArg {
+    Up,
+    Down,
+    None,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ViewArg {
+    AllExceptHidden,
+    ApprovedOnly,
+    Everything,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ModAction {
+    Add,
+    Remove,
+    Reset,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReportReasonArg {
+    Nudity,
+    Malware,
+    Profanity,
+    Illegal,
+    Spam,
+    Impersonation,
+    Other,
 }
 
 #[derive(Subcommand)]
@@ -586,6 +722,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
         Cmd::Dm(Dm::List { identity }) => c.call("dm.conversations", &IdentityRef { identity })?,
         Cmd::Group(g) => group(&mut c, g)?,
         Cmd::Channel(ch) => channel(&mut c, ch)?,
+        Cmd::Community(cm) => community(&mut c, cm)?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {
             identity,
@@ -768,6 +905,199 @@ fn channel(c: &mut Client, cmd: Channel) -> Result<Value, Box<dyn std::error::Er
     })
 }
 
+fn community(c: &mut Client, cmd: Community) -> Result<Value, Box<dyn std::error::Error>> {
+    Ok(match cmd {
+        Community::List { identity } => c.call("community.list", &IdentityRef { identity })?,
+        Community::Get {
+            identity,
+            community,
+        } => c.call(
+            "community.get",
+            &CommunityRef {
+                identity,
+                community,
+            },
+        )?,
+        Community::Create {
+            identity,
+            d,
+            name,
+            description,
+            moderators,
+            relays,
+        } => c.call(
+            "community.create",
+            &CommunityCreate {
+                identity,
+                d,
+                name,
+                description,
+                moderators,
+                relays,
+            },
+        )?,
+        Community::Join {
+            identity,
+            community,
+        } => c.call(
+            "community.join",
+            &CommunityRef {
+                identity,
+                community,
+            },
+        )?,
+        Community::Leave {
+            identity,
+            community,
+        } => c.call(
+            "community.leave",
+            &CommunityRef {
+                identity,
+                community,
+            },
+        )?,
+        Community::Posts {
+            identity,
+            community,
+            cursor,
+            limit,
+        } => c.call(
+            "community.posts",
+            &CommunityPosts {
+                identity,
+                community,
+                cursor,
+                limit,
+            },
+        )?,
+        Community::Thread {
+            identity,
+            community,
+            post_id,
+        } => c.call(
+            "community.thread",
+            &CommunityThreadRef {
+                identity,
+                community,
+                post_id,
+            },
+        )?,
+        Community::Post {
+            identity,
+            community,
+            text,
+            reply_to,
+        } => c.call(
+            "community.post",
+            &CommunityPostPublish {
+                identity,
+                community,
+                content: text,
+                reply_to,
+            },
+        )?,
+        Community::Vote {
+            identity,
+            target,
+            vote,
+        } => c.call(
+            "community.vote",
+            &CommunityVote {
+                identity,
+                target,
+                vote: match vote {
+                    VoteArg::Up => Vote::Up,
+                    VoteArg::Down => Vote::Down,
+                    VoteArg::None => Vote::None,
+                },
+            },
+        )?,
+        Community::Approve {
+            identity,
+            community,
+            post_id,
+        } => c.call(
+            "community.approve",
+            &CommunityApprove {
+                identity,
+                community,
+                post_id,
+            },
+        )?,
+        Community::Report {
+            identity,
+            community,
+            post_id,
+            reason,
+            note,
+        } => c.call(
+            "community.report",
+            &CommunityReport {
+                identity,
+                community,
+                post_id,
+                reason: reason.map(|r| match r {
+                    ReportReasonArg::Nudity => ReportReason::Nudity,
+                    ReportReasonArg::Malware => ReportReason::Malware,
+                    ReportReasonArg::Profanity => ReportReason::Profanity,
+                    ReportReasonArg::Illegal => ReportReason::Illegal,
+                    ReportReasonArg::Spam => ReportReason::Spam,
+                    ReportReasonArg::Impersonation => ReportReason::Impersonation,
+                    ReportReasonArg::Other => ReportReason::Other,
+                }),
+                note,
+            },
+        )?,
+        Community::View {
+            identity,
+            community,
+            view,
+        } => c.call(
+            "community.view_set",
+            &CommunityViewSet {
+                identity,
+                community,
+                view: match view {
+                    ViewArg::AllExceptHidden => ModerationView::AllExceptHidden,
+                    ViewArg::ApprovedOnly => ModerationView::ApprovedOnly,
+                    ViewArg::Everything => ModerationView::Everything,
+                },
+            },
+        )?,
+        Community::Mod {
+            identity,
+            community,
+            moderator,
+            action,
+        } => c.call(
+            "community.moderator_set",
+            &CommunityModeratorSet {
+                identity,
+                community,
+                moderator,
+                trust: match action {
+                    ModAction::Add => Some(true),
+                    ModAction::Remove => Some(false),
+                    ModAction::Reset => None,
+                },
+            },
+        )?,
+        Community::Fetch {
+            identity,
+            community,
+        } => c.call(
+            "community.fetch",
+            &CommunityRef {
+                identity,
+                community,
+            },
+        )?,
+        Community::Discover { identity, relay } => {
+            c.call("community.discover", &CommunityDiscover { identity, relay })?
+        }
+    })
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     #[cfg(feature = "dev")]
@@ -850,5 +1180,71 @@ mod tests {
         );
         let a = parse(&["channel", "rename", "1", "ab", "cd", "studio"]).unwrap();
         assert!(matches!(a.cmd, Cmd::Channel(Channel::Rename { .. })));
+    }
+
+    #[test]
+    fn community_commands_parse() {
+        let a = parse(&[
+            "community",
+            "create",
+            "1",
+            "rust",
+            "Rust Lang",
+            "--description",
+            "Systems",
+            "--mod",
+            "npub1a",
+            "--mod",
+            "npub1b",
+            "--relay",
+            "ws://x.onion",
+        ])
+        .unwrap();
+        assert!(matches!(
+            a.cmd,
+            Cmd::Community(Community::Create {
+                identity: 1,
+                ref d,
+                ref name,
+                ref description,
+                ref moderators,
+                ref relays,
+            }) if d == "rust"
+                && name == "Rust Lang"
+                && description.as_deref() == Some("Systems")
+                && moderators.len() == 2
+                && relays.len() == 1
+        ));
+        let a = parse(&[
+            "community",
+            "post",
+            "1",
+            "naddr1x",
+            "hello world",
+            "--reply-to",
+            "00",
+        ])
+        .unwrap();
+        assert!(matches!(
+            a.cmd,
+            Cmd::Community(Community::Post {
+                identity: 1,
+                ref reply_to,
+                ..
+            }) if reply_to.as_deref() == Some("00")
+        ));
+        assert!(parse(&["community", "vote", "1", "00", "up"]).is_ok());
+        assert!(parse(&["community", "vote", "1", "00", "down"]).is_ok());
+        assert!(parse(&["community", "vote", "1", "00", "none"]).is_ok());
+        assert!(parse(&["community", "vote", "1", "00", "maybe"]).is_err());
+        assert!(parse(&["community", "view", "1", "c", "all-except-hidden"]).is_ok());
+        assert!(parse(&["community", "view", "1", "c", "approved-only"]).is_ok());
+        assert!(parse(&["community", "view", "1", "c", "everything"]).is_ok());
+        assert!(parse(&["community", "view", "1", "c", "hidden"]).is_err());
+        assert!(parse(&["community", "mod", "1", "c", "npub1a", "add"]).is_ok());
+        assert!(parse(&["community", "mod", "1", "c", "npub1a", "remove"]).is_ok());
+        assert!(parse(&["community", "mod", "1", "c", "npub1a", "reset"]).is_ok());
+        assert!(parse(&["community", "report", "1", "c", "00", "--reason", "spam"]).is_ok());
+        assert!(parse(&["community", "discover", "1", "--relay", "ws://x.onion"]).is_ok());
     }
 }

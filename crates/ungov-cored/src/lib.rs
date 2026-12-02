@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::block_in_place;
+use ungov_core::community;
 use ungov_core::social;
 use ungov_core::sync::EngineConfig;
 use ungov_core::sync::outbox::Pending;
@@ -30,14 +31,18 @@ use ungov_core::vault::KdfParams;
 use ungov_core::{Core, Error, ProfileFetch};
 use ungov_ipc::{
     Author, AuthorPage, ChangePassphrase, ChannelAdd, ChannelInfo, ChannelPrivate, ChannelRef,
-    ChannelRename, Channels, Contact, Conversation, ConversationInfo, Conversations, Delivery,
-    DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed, GroupCreate, GroupCreated, GroupInfo,
-    GroupMember, GroupMembers, GroupMessageInfo, GroupMessages, GroupPage, GroupRef, GroupReview,
-    GroupSend, Groups, HistoryRule, IdentityCreate, IdentityDelete, IdentityExport, IdentityImport,
-    IdentityInfo, IdentityRef, InviteInfo, InviteRef, Invites, KeyRef, MAX_LINE, Members, Network,
-    Note, NotePublish, Page, PassParams, PastGroupInfo, PastGroups, ProfileInfo, ProfileSet,
-    Published, RETENTION_DAYS, ReactionSet, RelayAdd, RelayInfo, RelayRef, Request, RpcError,
-    Settings, Shared, Status, ThreadView, VaultState, code,
+    ChannelRename, Channels, Communities, CommunityApprove, CommunityCreate, CommunityCreated,
+    CommunityDetail, CommunityDiscover, CommunityInfo, CommunityModeratorSet, CommunityPage,
+    CommunityPost, CommunityPostPublish, CommunityPosts, CommunityRef, CommunityReport,
+    CommunityThread, CommunityThreadRef, CommunityViewSet, CommunityVote, Contact, Conversation,
+    ConversationInfo, Conversations, Delivery, DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed,
+    GroupCreate, GroupCreated, GroupInfo, GroupMember, GroupMembers, GroupMessageInfo,
+    GroupMessages, GroupPage, GroupRef, GroupReview, GroupSend, Groups, HistoryRule,
+    IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityInfo, IdentityRef,
+    InviteInfo, InviteRef, Invites, KeyRef, MAX_LINE, Members, ModerationView, Network, Note,
+    NotePublish, Page, PassParams, PastGroupInfo, PastGroups, ProfileInfo, ProfileSet, Published,
+    RETENTION_DAYS, ReactionSet, RelayAdd, RelayInfo, RelayRef, ReportReason, Request, RpcError,
+    Settings, Shared, Status, ThreadView, VaultState, Vote, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -50,6 +55,10 @@ const MAX_LABEL: usize = 64;
 const MAX_REDO: u32 = 16;
 /// `relay.list` counts a relay's refusals over this window, so old ones stop showing.
 const RELAY_FAILURE_WINDOW_MS: u64 = 7 * 86_400 * 1000;
+/// Cap `community.list` and `community.thread` by actual serialized JSON bytes so untrusted
+/// definitions/posts (e.g. control-char escaping or many relays) never exceed `MAX_LINE` (INV-5).
+const MAX_COMMUNITY_LIST: usize = 200;
+const MAX_COMMUNITY_JSON: usize = 512 * 1024;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1086,6 +1095,129 @@ impl Daemon {
                     .map_err(rpc)?;
                 json(page_of(&s.core, p.identity, &page)?)
             }
+            "community.list" => {
+                let p: IdentityRef = params(p)?;
+                let all = s.core.community_list(p.identity).map_err(rpc)?;
+                let store = s.core.store().map_err(rpc)?;
+                let mut out = Vec::new();
+                let mut json_bytes = 0usize;
+                let mut more = false;
+                for c in &all {
+                    if out.len() >= MAX_COMMUNITY_LIST {
+                        more = true;
+                        break;
+                    }
+                    let item = community_info(&store, c)?;
+                    let bytes = serde_json::to_string(&item)
+                        .map_err(|_| err(code::INTERNAL, "internal error"))?
+                        .len()
+                        + 1;
+                    if !out.is_empty() && json_bytes + bytes > MAX_COMMUNITY_JSON {
+                        more = true;
+                        break;
+                    }
+                    json_bytes += bytes;
+                    out.push(item);
+                }
+                json(Communities {
+                    communities: out,
+                    more,
+                })
+            }
+            "community.get" => {
+                let p: CommunityRef = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                let c = s.core.community_get(p.identity, &id).map_err(rpc)?;
+                let store = s.core.store().map_err(rpc)?;
+                let info = community_info(&store, &c)?;
+                let definition_moderators = c
+                    .definition_moderators
+                    .iter()
+                    .map(|pk| social::author(&store, pk).map(|a| author(&a)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(rpc)?;
+                let trusted_moderators = c
+                    .trusted_moderators
+                    .iter()
+                    .map(|pk| social::author(&store, pk).map(|a| author(&a)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(rpc)?;
+                json(CommunityDetail {
+                    info,
+                    definition_moderators,
+                    trusted_moderators,
+                })
+            }
+            "community.join" => {
+                let p: CommunityRef = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                s.core.community_join(p.identity, &id).map_err(rpc)?;
+                json(())
+            }
+            "community.leave" => {
+                let p: CommunityRef = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                let left = s.core.community_leave(p.identity, &id).map_err(rpc)?;
+                json(left)
+            }
+            "community.posts" => {
+                let p: CommunityPosts = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                let limit = p.limit.unwrap_or(50) as usize;
+                let page = s
+                    .core
+                    .community_posts(p.identity, &id, p.cursor.as_deref(), limit)
+                    .map_err(rpc)?;
+                json(community_page_of(&s.core, p.identity, &page)?)
+            }
+            "community.thread" => {
+                let p: CommunityThreadRef = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                let post_id = event_id(&p.post_id)?;
+                let t = s
+                    .core
+                    .community_thread(p.identity, &id, &post_id)
+                    .map_err(rpc)?;
+                let all_posts = community_posts_of(&s.core, p.identity, &t.posts)?;
+                let mut posts = Vec::with_capacity(all_posts.len());
+                let mut json_bytes = 0usize;
+                let mut more = t.more;
+                for item in all_posts {
+                    let bytes = serde_json::to_string(&item)
+                        .map_err(|_| err(code::INTERNAL, "internal error"))?
+                        .len()
+                        + 1;
+                    if !posts.is_empty() && json_bytes + bytes > MAX_COMMUNITY_JSON {
+                        more = true;
+                        break;
+                    }
+                    json_bytes += bytes;
+                    posts.push(item);
+                }
+                json(CommunityThread {
+                    community: t.community.coord(),
+                    root: t.root.to_hex(),
+                    posts,
+                    more,
+                })
+            }
+            "community.view_set" => {
+                let p: CommunityViewSet = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                s.core
+                    .community_view_set(p.identity, &id, mod_view_in(p.view))
+                    .map_err(rpc)?;
+                json(())
+            }
+            "community.moderator_set" => {
+                let p: CommunityModeratorSet = params(p)?;
+                let (id, _) = community_ref(&p.community)?;
+                let (pk, _) = social::parse_contact(&p.moderator).map_err(rpc)?;
+                s.core
+                    .community_moderator_set(p.identity, &id, &pk, p.trust)
+                    .map_err(rpc)?;
+                json(())
+            }
             _ => Err(err(code::METHOD_NOT_FOUND, "method not found")),
         }
     }
@@ -1135,6 +1267,58 @@ impl Daemon {
                 })
                 .await
             }
+            "community.create" => self.community_create(p).await,
+            "community.post" => {
+                self.publish(|core| {
+                    let p: CommunityPostPublish = params(p)?;
+                    let (id, _) = community_ref(&p.community)?;
+                    let parent = p.reply_to.as_deref().map(event_id).transpose()?;
+                    core.prepare_community_post(p.identity, &id, &p.content, parent.as_ref())
+                        .map(Some)
+                        .map_err(rpc)
+                })
+                .await
+            }
+            "community.vote" => {
+                self.publish_many(|core| {
+                    let p: CommunityVote = params(p)?;
+                    let target = event_id(&p.target)?;
+                    core.prepare_community_vote(p.identity, &target, vote_in(p.vote))
+                        .map_err(rpc)
+                })
+                .await
+            }
+            "community.approve" => {
+                self.publish(|core| {
+                    let p: CommunityApprove = params(p)?;
+                    let (id, _) = community_ref(&p.community)?;
+                    let post_id = event_id(&p.post_id)?;
+                    core.prepare_community_approve(p.identity, &id, &post_id)
+                        .map(Some)
+                        .map_err(rpc)
+                })
+                .await
+            }
+            "community.report" => {
+                self.publish(|core| {
+                    let p: CommunityReport = params(p)?;
+                    let (id, _) = community_ref(&p.community)?;
+                    let post_id = event_id(&p.post_id)?;
+                    let reason = p.reason.map(report_reason_in).unwrap_or_default();
+                    core.prepare_community_report(
+                        p.identity,
+                        &id,
+                        &post_id,
+                        reason,
+                        p.note.as_deref().unwrap_or(""),
+                    )
+                    .map(Some)
+                    .map_err(rpc)
+                })
+                .await
+            }
+            "community.fetch" => self.community_fetch(p).await,
+            "community.discover" => self.community_discover(p).await,
             "dm.send" => self.dm_send(p).await,
             "group.create" => self.group_create(p).await,
             "group.invite" => self.group_invite(p).await,
@@ -1178,6 +1362,26 @@ impl Daemon {
         json(published(Some(id)))
     }
 
+    /// Mine one pending event outside the lock and finish it under the lock, stepping past
+    /// recently deleted events when re-publishing inside one rounding window.
+    async fn mine_and_finish(&self, mut pending: Pending) -> Result<EventId, RpcError> {
+        for _ in 0..MAX_REDO {
+            let next = pending.clone().one_second_later();
+            let mined = tokio::task::spawn_blocking(move || pending.mine())
+                .await
+                .map_err(|_| err(code::INTERNAL, "internal error"))?
+                .map_err(rpc)?;
+            match self.state.lock().await.core.finish(mined) {
+                Err(Error::WasDeleted) => pending = next,
+                r => return r.map_err(rpc),
+            }
+        }
+        Err(err(
+            code::INVALID,
+            "undone and redone too often in a short time; try again in a few minutes",
+        ))
+    }
+
     /// Prepare under the lock, mine without it, store under it again.
     async fn publish(
         &self,
@@ -1187,24 +1391,169 @@ impl Daemon {
         let Some(pending) = pending else {
             return json(published(None));
         };
-        let mut pending = pending;
-        // Like, unlike, like… within one rounding window rebuilds events deleted a moment
-        // ago: step a second further each time (bounded; each step mines again).
+        json(published(Some(self.mine_and_finish(pending).await?)))
+    }
+
+    /// Prepare zero or more events under the lock, mine and finish each without holding it.
+    async fn publish_many(
+        &self,
+        prepare: impl FnOnce(&Core) -> Result<Vec<Pending>, RpcError>,
+    ) -> Result<Value, RpcError> {
+        let list = prepare(&self.state.lock().await.core)?;
+        let mut last = None;
+        for pending in list {
+            last = Some(self.mine_and_finish(pending).await?);
+        }
+        json(published(last))
+    }
+
+    /// Create (or update) a public community: prepare under the lock, mine off-lock, then
+    /// store and join under one lock acquisition.
+    async fn community_create(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: CommunityCreate = params(p)?;
+        if p.moderators.len() > community::MAX_COMMUNITY_MODS {
+            return Err(err(code::INVALID, "too many moderators (at most 50)"));
+        }
+        if p.relays.len() > community::MAX_COMMUNITY_RELAYS {
+            return Err(err(code::INVALID, "too many preferred relays (at most 5)"));
+        }
+        let mods: Vec<PublicKey> = p
+            .moderators
+            .iter()
+            .map(|c| social::parse_contact(c).map(|(pk, _)| pk))
+            .collect::<Result<_, _>>()
+            .map_err(rpc)?;
+        let mut relays: Vec<OnionUrl> = Vec::with_capacity(p.relays.len());
+        for raw in &p.relays {
+            let u = onion(raw)?;
+            if !relays.contains(&u) {
+                relays.push(u);
+            }
+        }
+        let (id, mut pending) = self
+            .state
+            .lock()
+            .await
+            .core
+            .prepare_community_create(
+                p.identity,
+                &p.d,
+                &p.name,
+                p.description.as_deref().unwrap_or(""),
+                &mods,
+                &relays,
+            )
+            .map_err(rpc)?;
         for _ in 0..MAX_REDO {
             let next = pending.clone().one_second_later();
             let mined = tokio::task::spawn_blocking(move || pending.mine())
                 .await
                 .map_err(|_| err(code::INTERNAL, "internal error"))?
                 .map_err(rpc)?;
-            match self.state.lock().await.core.finish(mined) {
+            let s = self.state.lock().await;
+            match s.core.finish(mined) {
                 Err(Error::WasDeleted) => pending = next,
-                r => return json(published(Some(r.map_err(rpc)?))),
+                Err(e) => return Err(rpc(e)),
+                Ok(ev) => {
+                    s.core.community_join(p.identity, &id).map_err(rpc)?;
+                    let naddr = id.to_naddr(&relays).map_err(rpc)?;
+                    return json(CommunityCreated {
+                        id: id.coord(),
+                        naddr,
+                        event_id: ev.to_hex(),
+                    });
+                }
             }
         }
         Err(err(
             code::INVALID,
             "undone and redone too often in a short time; try again in a few minutes",
         ))
+    }
+
+    /// On-demand Oneshot fetch of a community's definition, posts/replies, moderation signals,
+    /// and votes. Onion hints from an `naddr1…` are used only for this fetch (P-7).
+    async fn community_fetch(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: CommunityRef = params(p)?;
+        let (id, hints) = community_ref(&p.community)?;
+        let rx1 = self
+            .state
+            .lock()
+            .await
+            .core
+            .community_fetch_start(p.identity, &id, hints.clone())
+            .map_err(rpc)?;
+        let a1 = match rx1 {
+            Some(rx) => match rx.await {
+                Ok(n) => n,
+                Err(_) => {
+                    // Closed without answering (e.g. `vault.lock`): re-check vault state.
+                    self.state
+                        .lock()
+                        .await
+                        .core
+                        .store()
+                        .map(|_| ())
+                        .map_err(rpc)?;
+                    0
+                }
+            },
+            None => 0,
+        };
+        let rx2 = self
+            .state
+            .lock()
+            .await
+            .core
+            .community_fetch_votes_start(p.identity, &id, hints)
+            .map_err(rpc)?;
+        let a2 = match rx2 {
+            Some(rx) => match rx.await {
+                Ok(n) => n,
+                Err(_) => {
+                    self.state
+                        .lock()
+                        .await
+                        .core
+                        .store()
+                        .map(|_| ())
+                        .map_err(rpc)?;
+                    0
+                }
+            },
+            None => 0,
+        };
+        json(a1 > 0 || a2 > 0)
+    }
+
+    /// On-demand Oneshot discovery of kind-34550 definitions from one relay or all read relays.
+    async fn community_discover(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let p: CommunityDiscover = params(p)?;
+        let relay = p.relay.as_deref().map(onion).transpose()?;
+        let rx = self
+            .state
+            .lock()
+            .await
+            .core
+            .community_discover_start(p.identity, relay.as_ref())
+            .map_err(rpc)?;
+        let answered = match rx {
+            Some(rx) => match rx.await {
+                Ok(n) => n > 0,
+                Err(_) => {
+                    self.state
+                        .lock()
+                        .await
+                        .core
+                        .store()
+                        .map(|_| ())
+                        .map_err(rpc)?;
+                    false
+                }
+            },
+            None => false,
+        };
+        json(answered)
     }
 
     async fn relay_view(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
@@ -1969,6 +2318,126 @@ fn delivery(d: ungov_core::store::Delivery) -> Delivery {
         sent: d.sent,
         failed: d.failed,
     }
+}
+
+fn community_ref(s: &str) -> Result<(community::CommunityId, Vec<OnionUrl>), RpcError> {
+    community::CommunityId::parse_ref(s).map_err(rpc)
+}
+
+fn mod_view_in(v: ModerationView) -> community::ModerationView {
+    match v {
+        ModerationView::AllExceptHidden => community::ModerationView::AllExceptHidden,
+        ModerationView::ApprovedOnly => community::ModerationView::ApprovedOnly,
+        ModerationView::Everything => community::ModerationView::Everything,
+    }
+}
+
+fn mod_view_out(v: community::ModerationView) -> ModerationView {
+    match v {
+        community::ModerationView::AllExceptHidden => ModerationView::AllExceptHidden,
+        community::ModerationView::ApprovedOnly => ModerationView::ApprovedOnly,
+        community::ModerationView::Everything => ModerationView::Everything,
+    }
+}
+
+fn vote_in(v: Vote) -> community::Vote {
+    match v {
+        Vote::Up => community::Vote::Up,
+        Vote::Down => community::Vote::Down,
+        Vote::None => community::Vote::None,
+    }
+}
+
+fn vote_out(v: Option<i8>) -> Vote {
+    match v {
+        Some(1) => Vote::Up,
+        Some(-1) => Vote::Down,
+        _ => Vote::None,
+    }
+}
+
+fn report_reason_in(r: ReportReason) -> community::ReportReason {
+    match r {
+        ReportReason::Nudity => community::ReportReason::Nudity,
+        ReportReason::Malware => community::ReportReason::Malware,
+        ReportReason::Profanity => community::ReportReason::Profanity,
+        ReportReason::Illegal => community::ReportReason::Illegal,
+        ReportReason::Spam => community::ReportReason::Spam,
+        ReportReason::Impersonation => community::ReportReason::Impersonation,
+        ReportReason::Other => community::ReportReason::Other,
+    }
+}
+
+fn community_info(
+    store: &ungov_core::Store,
+    c: &community::CommunitySummary,
+) -> Result<CommunityInfo, RpcError> {
+    let owner = social::author(store, &c.id.owner).map_err(rpc)?;
+    let naddr = c.id.to_naddr(&c.relays).unwrap_or_default();
+    Ok(CommunityInfo {
+        id: c.id.coord(),
+        naddr,
+        d: c.id.d.clone(),
+        owner: author(&owner),
+        name: c.name.clone(),
+        description: c.description.clone(),
+        relays: c.relays.iter().map(ToString::to_string).collect(),
+        moderator_count: c.trusted_moderators.len() as u32,
+        view: mod_view_out(c.view),
+        joined: c.joined,
+        updated_at: c.updated_at,
+    })
+}
+
+fn community_posts_of(
+    core: &Core,
+    identity: i64,
+    list: &[community::PostView],
+) -> Result<Vec<CommunityPost>, RpcError> {
+    let store = core.store().map_err(rpc)?;
+    let me = store.identity_pubkey(identity).map_err(rpc)?;
+    list.iter()
+        .map(|p| {
+            let del = if p.author.pubkey == me {
+                store
+                    .event_delivery(identity, &p.id, "identity")
+                    .map_err(rpc)?
+                    .map(delivery)
+            } else {
+                None
+            };
+            Ok(CommunityPost {
+                id: p.id.to_hex(),
+                community: p.community.coord(),
+                author: author(&p.author),
+                created_at: p.created_at,
+                content: p.content.clone(),
+                truncated: p.truncated,
+                parent_id: p.parent_id.map(|id| id.to_hex()),
+                depth: p.depth,
+                score_followed: p.score_followed,
+                score_total_unverified: p.score_total,
+                upvotes_total_unverified: p.upvotes_total,
+                downvotes_total_unverified: p.downvotes_total,
+                my_vote: vote_out(p.my_vote),
+                replies_total_unverified: p.replies_total,
+                approved: p.approved,
+                reported: p.reported,
+                delivery: del,
+            })
+        })
+        .collect()
+}
+
+fn community_page_of(
+    core: &Core,
+    identity: i64,
+    page: &community::CommunityPage,
+) -> Result<CommunityPage, RpcError> {
+    Ok(CommunityPage {
+        posts: community_posts_of(core, identity, &page.posts)?,
+        next: page.next.clone(),
+    })
 }
 
 fn published(id: Option<EventId>) -> Published {

@@ -657,10 +657,13 @@ impl Core {
         identity: i64,
         community: &community::CommunityId,
     ) -> Result<bool, Error> {
-        let left = self
-            .store()?
-            .community_leave(identity, &community.coord())?;
-        self.wake(identity);
+        let mut store = self.store()?;
+        store.identity_pubkey(identity)?;
+        let left = store.community_leave(identity, &community.coord())?;
+        drop(store);
+        if left {
+            self.wake(identity);
+        }
         Ok(left)
     }
 
@@ -706,6 +709,15 @@ impl Core {
     /// Known and tracked communities for `identity`.
     pub fn community_list(&self, identity: i64) -> Result<Vec<community::CommunitySummary>, Error> {
         community::list(&*self.store()?, identity)
+    }
+
+    /// Summary and moderator lists for one community as seen by `identity`.
+    pub fn community_get(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+    ) -> Result<community::CommunitySummary, Error> {
+        community::get(&*self.store()?, identity, community)
     }
 
     /// Ranked top-level posts in `community` under `identity`'s active moderation view.
@@ -865,6 +877,7 @@ impl Core {
         identity: i64,
         relay: Option<&OnionUrl>,
     ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        self.store()?.identity_pubkey(identity)?;
         let relays = match relay {
             Some(url) => vec![self.own_relay(identity, url)?],
             None => self.read_relays(identity)?,

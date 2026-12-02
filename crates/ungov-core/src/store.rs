@@ -2376,8 +2376,35 @@ impl Store {
         pubkey: &PublicKey,
         trust: Option<bool>,
     ) -> Result<(), Error> {
+        const MAX_MOD_OVERRIDES: i64 = 100;
         match trust {
             Some(t) => {
+                let exists: bool = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT 1 FROM community_mod_override
+                          WHERE identity_id = ? AND community = ? AND pubkey = ?",
+                    )?
+                    .query_row(
+                        params![identity, community, pubkey.as_bytes().as_slice()],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    let count: i64 = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT COUNT(*) FROM community_mod_override
+                              WHERE identity_id = ? AND community = ?",
+                        )?
+                        .query_row(params![identity, community], |r| r.get(0))?;
+                    if count >= MAX_MOD_OVERRIDES {
+                        return Err(Error::Invalid(
+                            "too many local moderator overrides (at most 100)",
+                        ));
+                    }
+                }
                 self.conn.execute(
                     "INSERT INTO community_mod_override (identity_id, community, pubkey, trust)
                      VALUES (?, ?, ?, ?)
