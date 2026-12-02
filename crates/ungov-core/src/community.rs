@@ -686,6 +686,12 @@ pub(crate) fn vote_drafts(
     let me = store.identity_pubkey(identity)?;
     let ev = store.event(target)?.ok_or(Error::NoSuchEvent)?;
     not_linking(store, &me, &ev.pubkey)?;
+    // INV-6: also refuse voting on a third-party post belonging to a sibling identity's community.
+    if let Some(coord) = post_community(store, target)?
+        && let Some(comm) = CommunityId::parse_coord(&coord)
+    {
+        not_linking(store, &me, &comm.owner)?;
+    }
 
     let mut stmt = store.conn.prepare_cached(
         "SELECT e.id, r.vote FROM reaction r JOIN event e ON e.rowid = r.event_rowid
@@ -2423,5 +2429,20 @@ mod tests {
             .find(|c| c.id.owner == foreign.public_key())
             .unwrap();
         assert_eq!(ext.relays, vec![good_onion]);
+
+        // INV-6: sibling identity B cannot vote on a third-party post inside A's community.
+        let comm_a = CommunityId::new(id_a.pubkey, "a-only").unwrap();
+        let _ = core
+            .community_create(id_a.id, "a-only", "A Only", "", &[], &[])
+            .unwrap();
+        let stranger_post_in_a = top_post_ev(&foreign, &comm_a, "hi a", NOW - 3, LOCAL_MIN_POW);
+        {
+            let mut s = core.store().unwrap();
+            ingest_ev(&mut s, &stranger_post_in_a, NOW);
+        }
+        assert!(matches!(
+            core.community_vote(id_b.id, &stranger_post_in_a.id, Vote::Up),
+            Err(Error::LinksIdentities)
+        ));
     }
 }

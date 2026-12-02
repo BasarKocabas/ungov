@@ -778,8 +778,37 @@ impl Core {
     ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
         use nostr::filter::SingleLetterTag;
         let coord = community.coord();
-        let relays = self.community_relays_for(identity, community, hints)?;
-        let mods = self.store()?.community_trusted_mods(identity, &coord)?;
+        let mut relays = self.community_relays_for(identity, community, hints)?;
+        let (me, mods) = {
+            let store = self.store()?;
+            let me = store.identity_pubkey(identity)?;
+            // P-6: never ask relays about our own community before its kind-34550 definition has
+            // left the outbox (nor ask a relay where it is still queued).
+            if community.owner == me
+                && let Some(def_id) = store.community_def_event_id(&coord)?
+            {
+                if store.unsent_own(identity)?.contains(&def_id) {
+                    return Ok(None);
+                }
+                let mut ready = Vec::with_capacity(relays.len());
+                for r in relays {
+                    if !store.pending_for(identity, r.id)?.contains(&def_id) {
+                        ready.push(r);
+                    }
+                }
+                relays = ready;
+                if relays.is_empty() {
+                    return Ok(None);
+                }
+            }
+            // Never include `me` in the Oneshot moderator filter: our own reports/deletions are
+            // already in the local store, and sending `me` to a third-party preferred relay would
+            // link our pubkey to reading this community (and reveal a local self-override).
+            let mut mods = store.community_trusted_mods(identity, &coord)?;
+            mods.retain(|pk| *pk != me);
+            (me, mods)
+        };
+        let _ = me;
         let tag_d = SingleLetterTag::from_char('d').expect("a letter");
         let tag_upper_a = SingleLetterTag::from_char('A').expect("a letter");
         let tag_lower_a = SingleLetterTag::from_char('a').expect("a letter");

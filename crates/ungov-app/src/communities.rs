@@ -35,6 +35,8 @@ pub const MOD_INPUT_ID: &str = "community-mod-input";
 pub const REPORT_NOTE_ID: &str = "community-report-note";
 
 const PAGE_LIMIT: u32 = 50;
+/// Largest single `community.posts` page the core returns (`social::MAX_PAGE`).
+const MAX_REFRESH_POSTS: usize = 100;
 /// Bounded post window in memory (guide 12.1).
 pub const WINDOW: usize = 300;
 /// Deeper replies draw at this indentation depth with a numeric depth badge so narrow windows stay usable.
@@ -571,11 +573,11 @@ impl App {
                     move |r| cm(CommunityMsg::DetailLoaded(identity, epoch, r)),
                 ));
             }
-            // Refresh up to the currently visible window (capped at WINDOW) so mutations keep
-            // cards up to date even after paging past the first 50 posts.
-            if !c.posts_loading && !c.older_loading {
+            // Refresh the visible window while within one core page (`<= MAX_REFRESH_POSTS`) so
+            // paging past 100 items is never silently truncated back to 100 by `data.changed`.
+            if !c.posts_loading && !c.older_loading && c.posts.len() <= MAX_REFRESH_POSTS {
                 c.posts_loading = true;
-                let limit = c.posts.len().clamp(PAGE_LIMIT as usize, WINDOW) as u32;
+                let limit = c.posts.len().clamp(PAGE_LIMIT as usize, MAX_REFRESH_POSTS) as u32;
                 let params = CommunityPosts {
                     identity,
                     community: selected.clone(),
@@ -699,6 +701,13 @@ impl App {
                 if target.is_empty() || c.busy() {
                     return Task::none();
                 }
+                if target.chars().any(char::is_whitespace)
+                    || (!target.starts_with("naddr1") && !target.starts_with("34550:"))
+                {
+                    c.error =
+                        Some("Enter a community naddr1… or 34550:<hex>:<d> coordinate.".into());
+                    return Task::none();
+                }
                 c.open_input.clear();
                 let epoch = c.reset_selected(target.clone());
                 c.fetching = true;
@@ -733,7 +742,13 @@ impl App {
                         c.detail = Some(Detail::from(d));
                         c.error = None;
                     }
-                    Err(e) => c.error = Some(err_line(&e)),
+                    Err(e) => {
+                        if c.detail.is_none() {
+                            c.selected = None;
+                            c.pane = Pane::Empty;
+                        }
+                        c.error = Some(err_line(&e));
+                    }
                 }
                 Task::none()
             }

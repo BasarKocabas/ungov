@@ -9,17 +9,20 @@ pins, VERIFY results, deviations, measurements and open owner questions. Read th
 for the current task before writing code; don't re-read the whole file each session.
 
 ## Status
-Phases 0–6 are done (relay behind the system tor as an onion service; Arti and SOCKS
+Phases 0–7 are done (relay behind the system tor as an onion service; Arti and SOCKS
 transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
 feature 11.1; `ungov-cli` is an IPC client; NIP-17 DMs: Oneshot sending, NIP-42 inbox sync,
 the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, talking to the
-daemon over IPC only, with notifications, paging, settings, on-demand profiles and Groups tab;
-group chats and channels via Marmot/MDK with per-identity encrypted MLS databases, Groups
-connection class with NIP-77 catch-up, 2 MiB welcomes/445s, size-relaxed PoW, relay byte
-limits, history rule, invitation review, past groups and the 500-member simulation). Phase 7
-(communities, section 11.4) is next. For any `ungov-app` design or UI code, invoke the
-`ungov-ui` skill first; it applies the UI safety rules and then `frontend-design`. Check
-`CHANGELOG.md` and `git log` for where things stand.
+daemon over IPC only, with notifications, paging, settings, on-demand profiles, Groups tab
+and Communities tab; group chats and channels via Marmot/MDK with per-identity encrypted MLS
+databases, Groups connection class with NIP-77 catch-up, 2 MiB welcomes/445s, size-relaxed
+PoW, relay byte limits, history rule, invitation review, past groups and the 500-member
+simulation; public communities via NIP-72/22/56 with client-side moderation views, delta-based
+trusted-moderator overrides, followed-first vote ranking, Feed standing filters and bounded
+Oneshot fetch/discovery, `community.*` IPC/CLI and Communities tab). Phase 8 (media, section
+11.5 — design document first, human approval required before implementation) is next. For any
+`ungov-app` design or UI code, invoke the `ungov-ui` skill first; it applies the UI safety
+rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where things stand.
 
 ## Owner rules (beyond the guide)
 - Every dependency on its newest stable version; no module isolated on an older one.

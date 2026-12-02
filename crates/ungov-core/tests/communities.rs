@@ -547,8 +547,14 @@ async fn feed_and_oneshot_never_name_unsent_community_or_post_and_isolate_shared
         .community_post(a1.id, &comm, "still pending", None)
         .unwrap();
 
-    // Even if an explicit Oneshot vote fetch runs while `post_id` is unsent, it must return
-    // None (not send `#e: [post_id]` to any relay).
+    // Even if an explicit Oneshot fetch or vote fetch runs while `def_id`/`post_id` are unsent,
+    // both must return None (P-6: never ask relays about unpublished own communities/posts).
+    assert!(
+        alice
+            .community_fetch_start(a1.id, &comm, Vec::new())
+            .unwrap()
+            .is_none()
+    );
     assert!(
         alice
             .community_fetch_votes_start(a1.id, &comm, Vec::new())
@@ -630,6 +636,21 @@ async fn feed_and_oneshot_never_name_unsent_community_or_post_and_isolate_shared
             .iter()
             .all(|p| p.id != b1_post)
     );
+    // Oneshot fetch with a local self-override as moderator must never send `b1.pubkey` in
+    // `authors` to a third-party preferred relay.
+    bob.community_moderator_set(b1.id, &third, &b1.pubkey, Some(true))
+        .unwrap();
+    bob.community_fetch(b1.id, &third, vec![net.relays[1].url.clone()])
+        .await
+        .unwrap();
+    for conn in net.relays[1].conns() {
+        for f in &conn.filters {
+            assert!(
+                !f.authors.as_ref().is_some_and(|a| a.contains(&b1.pubkey)),
+                "Oneshot moderator filter leaked own pubkey to third-party relay: {f:?}"
+            );
+        }
+    }
     net.assert_inv6(&[b1.pubkey, b2.pubkey]);
     net.assert_feed_class();
 
