@@ -135,7 +135,19 @@ impl Net {
                 for f in &c.filters {
                     seen.extend(f.authors.iter().flatten().copied());
                     for values in f.generic_tags.values() {
-                        seen.extend(values.iter().filter_map(|v| PublicKey::from_hex(v).ok()));
+                        for v in values {
+                            if let Ok(pk) = PublicKey::from_hex(v) {
+                                seen.insert(pk);
+                            } else {
+                                let mut parts = v.splitn(3, ':');
+                                if parts.next().is_some_and(|k| k.parse::<u16>().is_ok())
+                                    && let Some(hex) = parts.next()
+                                    && let Ok(pk) = PublicKey::from_hex(hex)
+                                {
+                                    seen.insert(pk);
+                                }
+                            }
+                        }
                     }
                 }
                 let named: Vec<_> = identities.iter().filter(|k| seen.contains(k)).collect();

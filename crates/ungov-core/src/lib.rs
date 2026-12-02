@@ -729,6 +729,150 @@ impl Core {
         community::thread(&*self.store()?, identity, community, post_id)
     }
 
+    /// Relays for an on-demand Oneshot lookup of `community`: explicit onion `hints` (e.g. from
+    /// an `naddr`), stored onion preferred relays from its kind-34550 definition, and `identity`'s
+    /// read relays, deduplicated and capped at [`MAX_LOOKUP_RELAYS`] (P-7: never long-lived).
+    fn community_relays_for(
+        &mut self,
+        identity: i64,
+        community: &community::CommunityId,
+        mut urls: Vec<OnionUrl>,
+    ) -> Result<Vec<store::RelayRow>, Error> {
+        let mut store = self.store()?;
+        let me = store.identity_pubkey(identity)?;
+        community::not_linking(&store, &me, &community.owner)?;
+        urls.extend(store.community_relays(&community.coord())?);
+        urls.extend(
+            store
+                .relays(identity)?
+                .into_iter()
+                .filter(|r| r.read)
+                .map(|r| r.url),
+        );
+        let mut seen = std::collections::HashSet::new();
+        urls.retain(|u| seen.insert(u.to_string()));
+        urls.truncate(MAX_LOOKUP_RELAYS);
+        urls.iter().map(|u| store.relay_row(u)).collect()
+    }
+
+    /// On-demand community fetch, step 1: fetch definition (`34550`), posts/replies (`1111`),
+    /// approvals/scoped reports (`4550`/`1984`), and trusted moderators' reports/deletions
+    /// (`1984`/`5`) over Oneshot connections (P-7).
+    pub fn community_fetch_start(
+        &mut self,
+        identity: i64,
+        community: &community::CommunityId,
+        hints: Vec<OnionUrl>,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        use nostr::filter::SingleLetterTag;
+        let coord = community.coord();
+        let relays = self.community_relays_for(identity, community, hints)?;
+        let mods = self.store()?.community_trusted_mods(identity, &coord)?;
+        let tag_d = SingleLetterTag::from_char('d').expect("a letter");
+        let tag_upper_a = SingleLetterTag::from_char('A').expect("a letter");
+        let tag_lower_a = SingleLetterTag::from_char('a').expect("a letter");
+        let mut filters = vec![
+            Filter::new()
+                .author(community.owner)
+                .kind(community::KIND_COMMUNITY_DEF)
+                .custom_tag(tag_d, community.d.clone())
+                .limit(1),
+            Filter::new()
+                .kind(community::KIND_COMMENT)
+                .custom_tag(tag_upper_a, coord.clone())
+                .limit(200),
+            Filter::new()
+                .kinds([community::KIND_COMMUNITY_APPROVAL, community::KIND_REPORT])
+                .custom_tag(tag_lower_a, coord)
+                .limit(200),
+        ];
+        if !mods.is_empty() {
+            filters.push(
+                Filter::new()
+                    .authors(mods)
+                    .kinds([community::KIND_REPORT, Kind::EventDeletion])
+                    .limit(200),
+            );
+        }
+        self.fetch_start(relays, filters)
+    }
+
+    /// On-demand community fetch, step 2: fetch kind-7 votes for stored posts/replies in
+    /// `community` over Oneshot connections. Returns `Ok(None)` when no posts are stored yet.
+    pub fn community_fetch_votes_start(
+        &mut self,
+        identity: i64,
+        community: &community::CommunityId,
+        hints: Vec<OnionUrl>,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        let coord = community.coord();
+        let relays = self.community_relays_for(identity, community, hints)?;
+        let mut ids = {
+            let store = self.store()?;
+            let mut ids = store.community_recent_posts(
+                identity,
+                std::slice::from_ref(&coord),
+                sync::engine::COMMUNITY_VOTE_TARGETS,
+            )?;
+            let mut hidden = store.unsent_own(identity)?;
+            for r in &relays {
+                hidden.extend(store.pending_for(identity, r.id)?);
+            }
+            ids.retain(|id| !hidden.contains(&id.to_bytes()));
+            ids
+        };
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        ids.truncate(sync::engine::COMMUNITY_VOTE_TARGETS);
+        let filter = Filter::new().events(ids).kind(Kind::Reaction).limit(500);
+        self.fetch_start(relays, vec![filter])
+    }
+
+    /// Fetch a community's definition, posts/replies, moderation signals, and votes over Oneshot.
+    pub async fn community_fetch(
+        &mut self,
+        identity: i64,
+        community: &community::CommunityId,
+        hints: Vec<OnionUrl>,
+    ) -> Result<(), Error> {
+        if let Some(rx) = self.community_fetch_start(identity, community, hints.clone())? {
+            let _ = rx.await;
+        }
+        if let Some(rx) = self.community_fetch_votes_start(identity, community, hints)? {
+            let _ = rx.await;
+        }
+        Ok(())
+    }
+
+    /// Fetch a community thread's posts, moderation signals, and votes over Oneshot, then return
+    /// the local thread view under `identity`'s active moderation view.
+    pub async fn community_thread_sync(
+        &mut self,
+        identity: i64,
+        community: &community::CommunityId,
+        post_id: &EventId,
+        hints: Vec<OnionUrl>,
+    ) -> Result<community::CommunityThread, Error> {
+        self.community_fetch(identity, community, hints).await?;
+        self.community_thread(identity, community, post_id)
+    }
+
+    /// Discover recent public kind-34550 community definitions over Oneshot from `relay` (one of
+    /// `identity`'s own relays) or all of `identity`'s read relays.
+    pub fn community_discover_start(
+        &mut self,
+        identity: i64,
+        relay: Option<&OnionUrl>,
+    ) -> Result<Option<oneshot::Receiver<usize>>, Error> {
+        let relays = match relay {
+            Some(url) => vec![self.own_relay(identity, url)?],
+            None => self.read_relays(identity)?,
+        };
+        let filter = Filter::new().kind(community::KIND_COMMUNITY_DEF).limit(50);
+        self.fetch_start(relays, vec![filter])
+    }
+
     /// Follow a key given as `npub`, hex or `nprofile`; returns it and any onion relay hints,
     /// which are only candidates for the user (P-7).
     pub fn follow_add(

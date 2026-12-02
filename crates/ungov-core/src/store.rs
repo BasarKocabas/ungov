@@ -882,8 +882,31 @@ impl Store {
     /// `(created_at, id)` of stored events matching `filter`, for NIP-77.
     // shortcut: narrows by kinds and authors in SQL, the rest in Rust; add tag SQL if feeds grow large.
     pub fn events_matching(&self, filter: &Filter) -> Result<Vec<(u64, [u8; 32])>, Error> {
+        self.events_matching_inner(None, filter)
+    }
+
+    /// [`Self::events_matching`] scoped to `identity`: excludes events authored by other
+    /// identities of this vault so NIP-77 reconciliation never hashes or offers them (INV-6).
+    pub fn events_matching_for(
+        &self,
+        identity: i64,
+        filter: &Filter,
+    ) -> Result<Vec<(u64, [u8; 32])>, Error> {
+        let me = self.identity_pubkey(identity)?;
+        self.events_matching_inner(Some(me), filter)
+    }
+
+    fn events_matching_inner(
+        &self,
+        me: Option<PublicKey>,
+        filter: &Filter,
+    ) -> Result<Vec<(u64, [u8; 32])>, Error> {
         let mut sql = String::from("SELECT raw FROM event WHERE 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(me) = me {
+            sql.push_str(" AND (pubkey = ? OR pubkey NOT IN (SELECT pubkey FROM identity))");
+            args.push(me.as_bytes().to_vec().into());
+        }
         if let Some(kinds) = filter.kinds.as_ref().filter(|k| !k.is_empty()) {
             sql.push_str(&format!(
                 " AND kind IN ({})",
@@ -2419,6 +2442,115 @@ impl Store {
             if pk == me || self.identity_by_pubkey(&pk)?.is_none() {
                 out.push(pk);
             }
+        }
+        Ok(out)
+    }
+
+    /// Tracked communities for `identity`, newest joined first, excluding any community owned by
+    /// another identity of this vault (INV-6 defense in depth).
+    pub fn communities_joined(
+        &self,
+        identity: i64,
+        limit: usize,
+    ) -> Result<Vec<crate::community::CommunityId>, Error> {
+        let me = self.identity_pubkey(identity)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT community FROM community_sub
+              WHERE identity_id = ?1
+              ORDER BY joined_at DESC, community ASC
+              LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![identity, limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let Some(id) = crate::community::CommunityId::parse_coord(&row?) else {
+                continue;
+            };
+            if id.owner == me || self.identity_by_pubkey(&id.owner)?.is_none() {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Own events by `identity` that have never been delivered to or seen on any relay yet
+    /// (still waiting out P-6 jitter, unrouted, or failed). Excluded from Feed and Oneshot
+    /// filters so no relay learns an unpublished own ID or coordinate before publication (INV-6).
+    pub fn unsent_own(&self, identity: i64) -> Result<HashSet<[u8; 32]>, Error> {
+        let me = self.identity_pubkey(identity)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.id FROM event e
+              WHERE e.pubkey = ?1
+                AND NOT EXISTS (SELECT 1 FROM seen_on s WHERE s.event_rowid = e.rowid)
+                AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.event_id = e.id AND o.state = 'sent')",
+        )?;
+        let rows = stmt.query_map([me.as_bytes().as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let id: [u8; 32] = row?.try_into().map_err(|_| Error::BadDatabase)?;
+            out.insert(id);
+        }
+        Ok(out)
+    }
+
+    /// Event ID of the stored kind-34550 definition for `community`, if any.
+    pub fn community_def_event_id(&self, community: &str) -> Result<Option<[u8; 32]>, Error> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached(
+                "SELECT e.id FROM community_def d JOIN event e ON e.rowid = d.event_rowid
+                  WHERE d.community = ?",
+            )?
+            .query_row([community], |r| r.get(0))
+            .optional()?;
+        row.map(|b| b.try_into().map_err(|_| Error::BadDatabase))
+            .transpose()
+    }
+
+    /// Validated onion preferred relays stored in the latest kind-34550 definition for
+    /// `community` (P-7: candidates for Oneshot lookups only).
+    pub fn community_relays(&self, community: &str) -> Result<Vec<OnionUrl>, Error> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached("SELECT relays FROM community_def WHERE community = ?")?
+            .query_row([community], |r| r.get(0))
+            .optional()?;
+        Ok(raw
+            .map(|s| s.lines().filter_map(|l| l.parse().ok()).collect())
+            .unwrap_or_default())
+    }
+
+    /// Up to `limit` newest stored kind-1111 event IDs belonging to `communities`, excluding
+    /// re-mined old IDs and events authored by other vault identities (INV-6).
+    pub fn community_recent_posts(
+        &self,
+        identity: i64,
+        communities: &[String],
+        limit: usize,
+    ) -> Result<Vec<EventId>, Error> {
+        if communities.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let me = self.identity_pubkey(identity)?;
+        let ph = vec!["?"; communities.len()].join(",");
+        let sql = format!(
+            "SELECT e.id FROM community_post cp
+               JOIN event e ON e.rowid = cp.event_rowid
+              WHERE cp.community IN ({ph})
+                AND (e.pubkey = ? OR e.pubkey NOT IN (SELECT pubkey FROM identity))
+                AND e.id NOT IN (SELECT old_id FROM remined)
+              ORDER BY e.created_at DESC, e.rowid DESC
+              LIMIT ?"
+        );
+        let mut args: Vec<rusqlite::types::Value> =
+            communities.iter().cloned().map(Into::into).collect();
+        args.push(me.as_bytes().to_vec().into());
+        args.push((limit as i64).into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(EventId::from_slice(&row?).map_err(|_| Error::BadDatabase)?);
         }
         Ok(out)
     }

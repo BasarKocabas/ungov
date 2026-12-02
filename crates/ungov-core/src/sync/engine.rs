@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nostr::event::{Event, EventId, Kind};
 use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::{Keys, PublicKey};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -22,6 +22,7 @@ use ungov_proto::policy::Preset;
 use ungov_transport::Transport;
 
 use crate::Error;
+use crate::community::{KIND_COMMENT, KIND_COMMUNITY_APPROVAL, KIND_COMMUNITY_DEF, KIND_REPORT};
 use crate::groups::KIND_GROUP_EVENT;
 use crate::ingest;
 use crate::store::{OutboxRow, RelayRow, Store};
@@ -70,8 +71,14 @@ const ONESHOT_PARALLEL: usize = 8;
 const ONESHOT_ATTEMPTS: u32 = 5;
 /// IDs per `REQ` when fetching what negentropy says we lack (the relay's `max_limit`).
 const FETCH_BATCH: usize = 500;
-/// Newest own notes whose replies and reactions are followed.
+/// Newest own notes and community posts whose replies and reactions are followed.
 const OWN_NOTES: usize = 1_000;
+/// Most tracked communities reconciled on a Feed connection (bounded filter tag size).
+const MAX_SYNC_COMMUNITIES: usize = 50;
+/// Most trusted moderator pubkeys named in one Feed filter across all tracked communities.
+const MAX_SYNC_MODS: usize = 500;
+/// Most recent stored community posts/replies whose votes are followed on a Feed connection.
+pub(crate) const COMMUNITY_VOTE_TARGETS: usize = 500;
 
 pub type SharedStore = Arc<Mutex<Store>>;
 
@@ -386,9 +393,13 @@ async fn publish_row(
             let _ = s.outbox_update(row.id, "sent", None, None, None);
             let _ = s.relay_health(relay.id, true, now / 1000);
             drop(s);
-            // A new own note: subscribe to its replies on this relay, now that it holds the
-            // note. Other relays wait for their own copy (see `standing_filters`).
-            if event.kind == Kind::TextNote {
+            // A new own note, community post, or community definition: subscribe to replies,
+            // votes, or community traffic on this relay now that it holds the event. Other
+            // relays wait for their own copy (see `standing_filters`).
+            if event.kind == Kind::TextNote
+                || event.kind == KIND_COMMENT
+                || event.kind == KIND_COMMUNITY_DEF
+            {
                 ctx.wake(identity, Some(relay.id));
             }
         }
@@ -1288,7 +1299,7 @@ async fn feed_session(
         // of "now" would miss fresh events; the overlap only re-sends a few stored ones.
         let since =
             nostr::types::Timestamp::from_secs((now_ms() / 1000).saturating_sub(LIVE_OVERLAP));
-        let live: Vec<Filter> = filters.into_iter().map(|f| f.since(since)).collect();
+        let live: Vec<Filter> = filters.iter().cloned().map(|f| f.since(since)).collect();
         let sub = conn.subscribe(&live).await?;
         let resync = sleep(ctx.cfg.resync);
         tokio::pin!(resync);
@@ -1296,7 +1307,23 @@ async fn feed_session(
             tokio::select! {
                 raw = conn.next_event() => {
                     let raw = raw?;
-                    let _ = ingest::ingest(&mut lock(&ctx.store), &raw, Some(relay.id), now_ms() / 1000);
+                    let mut s = lock(&ctx.store);
+                    if let Ok(ingest::Ingested::Stored(ch)) =
+                        ingest::ingest(&mut s, &raw, Some(relay.id), now_ms() / 1000)
+                        && ch.kind == KIND_COMMUNITY_DEF
+                        && let Ok(Some(ev)) = s.event(&ch.id)
+                        && let Some(d) = ev.tags.identifier()
+                    {
+                        let coord = format!("34550:{}:{d}", ev.pubkey.to_hex());
+                        // Refresh only if this definition is for a tracked community AND
+                        // actually changes our standing filters (e.g. moderator set changed).
+                        if s.community_is_joined(identity, &coord).unwrap_or(false)
+                            && standing_filters(&s, identity, pubkey, relay.id, keep)
+                                .is_ok_and(|next| next != filters)
+                        {
+                            break;
+                        }
+                    }
                 }
                 _ = &mut resync => break,
                 _ = wake.changed() => break,
@@ -1306,11 +1333,14 @@ async fn feed_session(
     }
 }
 
-/// What this identity reads (guide 10.5 "Catch-up"): its own events; profiles, notes and
-/// relay lists of the people it follows; replies and reactions to its own notes.
-/// Own events still queued for `relay` are left out: the relay must not see them named before
-/// it receives them, or it would know this Feed connection is their author's. With retention,
-/// followed authors' events from before `keep_since` are not asked for (they were pruned).
+/// What this identity reads (guide 10.5 "Catch-up", 11.4 "Communities"): its own events;
+/// profiles, notes, votes and relay lists of the people it follows; replies and reactions to
+/// its own notes/posts; and definitions, posts/replies, approvals, trusted-moderator reports
+/// and votes for its tracked communities (always `<= 8` filters, under the relay's 10 limit).
+/// Own events still queued for `relay` or not yet published anywhere are left out: no relay
+/// must see them named before publication, or it would know this Feed connection is their
+/// author's (P-6, INV-6). With retention, followed authors' and community events from before
+/// `keep_since` are not asked for (except addressable community definitions).
 fn standing_filters(
     store: &Store,
     identity: i64,
@@ -1319,24 +1349,35 @@ fn standing_filters(
     keep_since: Option<u64>,
 ) -> Result<Vec<Filter>, Error> {
     let mut filters = vec![Filter::new().author(pubkey)];
+    let since_opt = keep_since.map(nostr::types::Timestamp::from_secs);
+    let with_since = |f: Filter| match since_opt {
+        Some(t) => f.since(t),
+        None => f,
+    };
+
     // The vault's own identities never appear in another identity's filters (INV-6).
     let mut follows = store.follows(identity)?;
     follows.retain(|k| store.identity_by_pubkey(k).ok().flatten().is_none());
     if !follows.is_empty() {
-        let mut f = Filter::new().authors(follows).kinds([
+        let f = Filter::new().authors(follows).kinds([
             Kind::Metadata,
             Kind::TextNote,
             Kind::EventDeletion,
+            Kind::Reaction,
             Kind::RelayList,
         ]);
-        if let Some(t) = keep_since {
-            f = f.since(nostr::types::Timestamp::from_secs(t));
-        }
-        filters.push(f);
+        filters.push(with_since(f));
     }
-    let pending = store.pending_for(identity, relay)?;
-    let mut own = store.events_matching(&Filter::new().author(pubkey).kind(Kind::TextNote))?;
-    own.retain(|(_, id)| !pending.contains(id));
+
+    let mut hidden = store.pending_for(identity, relay)?;
+    hidden.extend(store.unsent_own(identity)?);
+
+    let mut own = store.events_matching(
+        &Filter::new()
+            .author(pubkey)
+            .kinds([Kind::TextNote, KIND_COMMENT]),
+    )?;
+    own.retain(|(_, id)| !hidden.contains(id));
     own.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     let own: Vec<EventId> = own
         .into_iter()
@@ -1344,12 +1385,95 @@ fn standing_filters(
         .map(|(_, id)| EventId::from_byte_array(id))
         .collect();
     if !own.is_empty() {
-        filters.push(
-            Filter::new()
-                .events(own)
-                .kinds([Kind::TextNote, Kind::Reaction]),
-        );
+        filters.push(Filter::new().events(own).kinds([
+            Kind::TextNote,
+            KIND_COMMENT,
+            Kind::Reaction,
+        ]));
     }
+
+    // Tracked communities (guide 11.4): at most 5 compact filters covering all of them.
+    // Exclude any self-owned community whose latest kind-34550 definition has not reached this
+    // relay (or any relay) yet, so neither its coordinate nor new moderators leak early (P-6).
+    let mut joined = Vec::new();
+    for c in store.communities_joined(identity, MAX_SYNC_COMMUNITIES)? {
+        if c.owner == pubkey
+            && let Some(def_id) = store.community_def_event_id(&c.coord())?
+            && hidden.contains(&def_id)
+        {
+            continue;
+        }
+        joined.push(c);
+    }
+    if !joined.is_empty() {
+        let coords: Vec<String> = joined.iter().map(|c| c.coord()).collect();
+        let owners: BTreeSet<PublicKey> = joined
+            .iter()
+            .map(|c| c.owner)
+            .filter(|o| *o != pubkey)
+            .collect();
+        if !owners.is_empty() {
+            // Addressable definitions never expire with retention.
+            filters.push(Filter::new().authors(owners).kind(KIND_COMMUNITY_DEF));
+        }
+
+        let tag_upper_a = SingleLetterTag::from_char('A').expect("a letter");
+        let tag_lower_a = SingleLetterTag::from_char('a').expect("a letter");
+        filters.push(with_since(
+            Filter::new()
+                .kind(KIND_COMMENT)
+                .custom_tags(tag_upper_a, coords.iter().cloned()),
+        ));
+        filters.push(with_since(
+            Filter::new()
+                .kinds([KIND_COMMUNITY_APPROVAL, KIND_REPORT])
+                .custom_tags(tag_lower_a, coords.iter().cloned()),
+        ));
+
+        // Bound moderator authors across all tracked communities (INV-5), giving each community
+        // a fair share before filling any remaining budget up to MAX_SYNC_MODS.
+        let mut mods = BTreeSet::new();
+        let per_comm = (MAX_SYNC_MODS / coords.len().max(1)).max(10);
+        let mut overflow = Vec::new();
+        for coord in &coords {
+            let mut count = 0;
+            for pk in store.community_trusted_mods(identity, coord)? {
+                if pk == pubkey {
+                    continue;
+                }
+                if count < per_comm && mods.len() < MAX_SYNC_MODS {
+                    if mods.insert(pk) {
+                        count += 1;
+                    }
+                } else {
+                    overflow.push(pk);
+                }
+            }
+        }
+        for pk in overflow {
+            if mods.len() >= MAX_SYNC_MODS {
+                break;
+            }
+            mods.insert(pk);
+        }
+        if !mods.is_empty() {
+            filters.push(with_since(
+                Filter::new()
+                    .authors(mods)
+                    .kinds([KIND_REPORT, Kind::EventDeletion]),
+            ));
+        }
+
+        let mut targets =
+            store.community_recent_posts(identity, &coords, COMMUNITY_VOTE_TARGETS)?;
+        targets.retain(|id| !hidden.contains(&id.to_bytes()));
+        if !targets.is_empty() {
+            filters.push(with_since(
+                Filter::new().events(targets).kind(Kind::Reaction),
+            ));
+        }
+    }
+    debug_assert!(filters.len() <= 10);
     Ok(filters)
 }
 
@@ -1364,13 +1488,18 @@ async fn catch_up(
     let items = {
         let s = lock(&ctx.store);
         let mut items = s
-            .events_matching(filter)
+            .events_matching_for(identity, filter)
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
-        // As in `standing_filters`: never offer an own event this relay has not been sent.
-        let pending = s
+        // As in `standing_filters`: never offer an own event this relay has not been sent or
+        // that has not been published anywhere yet (P-6, INV-6).
+        let mut hidden = s
             .pending_for(identity, relay.id)
             .map_err(|e| ConnError::Protocol(e.to_string()))?;
-        items.retain(|(_, id)| !pending.contains(id));
+        hidden.extend(
+            s.unsent_own(identity)
+                .map_err(|e| ConnError::Protocol(e.to_string()))?,
+        );
+        items.retain(|(_, id)| !hidden.contains(id));
         items
     };
     let started = now_ms() / 1000;
