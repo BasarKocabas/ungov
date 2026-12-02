@@ -253,13 +253,67 @@ CREATE INDEX IF NOT EXISTS thread_parent ON thread_edge (parent_id);
 CREATE INDEX IF NOT EXISTS thread_root   ON thread_edge (root_id);
 CREATE TABLE IF NOT EXISTS reaction (
   event_rowid INTEGER PRIMARY KEY REFERENCES event(rowid) ON DELETE CASCADE,
-  target BLOB NOT NULL, positive INTEGER NOT NULL
+  target BLOB NOT NULL, positive INTEGER NOT NULL,
+  vote INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS reaction_target ON reaction (target);
 -- Keyed by event ID, not rowid: likes and replies can arrive before their target.
 CREATE TABLE IF NOT EXISTS note_stat (
   event_id BLOB PRIMARY KEY,
   reply_count INTEGER NOT NULL DEFAULT 0, like_count INTEGER NOT NULL DEFAULT 0
+);
+
+-- Communities (guide 11.4, NIP-72/NIP-22/NIP-56). Derived rows cascade-delete with `event`.
+-- Kind 34550 community definitions (one row per active replaceable coordinate).
+CREATE TABLE IF NOT EXISTS community_def (
+  community TEXT PRIMARY KEY,
+  event_rowid INTEGER NOT NULL UNIQUE REFERENCES event(rowid) ON DELETE CASCADE,
+  owner BLOB NOT NULL, d_tag TEXT NOT NULL,
+  name TEXT NOT NULL, description TEXT NOT NULL,
+  relays TEXT NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS community_def_mod (
+  event_rowid INTEGER NOT NULL REFERENCES event(rowid) ON DELETE CASCADE,
+  community TEXT NOT NULL, pubkey BLOB NOT NULL,
+  PRIMARY KEY (event_rowid, pubkey)
+);
+CREATE INDEX IF NOT EXISTS community_def_mod_comm ON community_def_mod (community, pubkey);
+-- Kind 1111 NIP-22 community posts (parent_id NULL) and replies (parent_id = parent EventId).
+CREATE TABLE IF NOT EXISTS community_post (
+  event_rowid INTEGER PRIMARY KEY REFERENCES event(rowid) ON DELETE CASCADE,
+  community TEXT NOT NULL, parent_id BLOB
+);
+CREATE INDEX IF NOT EXISTS community_post_comm ON community_post (community, parent_id);
+CREATE INDEX IF NOT EXISTS community_post_parent ON community_post (parent_id);
+-- Kind 4550 NIP-72 approvals.
+CREATE TABLE IF NOT EXISTS community_approval (
+  event_rowid INTEGER NOT NULL REFERENCES event(rowid) ON DELETE CASCADE,
+  community TEXT NOT NULL, target_id BLOB NOT NULL, moderator BLOB NOT NULL,
+  PRIMARY KEY (event_rowid, community, target_id)
+);
+CREATE INDEX IF NOT EXISTS community_approval_lookup
+  ON community_approval (community, target_id, moderator);
+-- Kind 1984 NIP-56 post reports (moderator hide signals).
+CREATE TABLE IF NOT EXISTS community_report (
+  event_rowid INTEGER NOT NULL REFERENCES event(rowid) ON DELETE CASCADE,
+  target_id BLOB NOT NULL, reporter BLOB NOT NULL, reason TEXT NOT NULL,
+  PRIMARY KEY (event_rowid, target_id)
+);
+CREATE INDEX IF NOT EXISTS community_report_lookup
+  ON community_report (target_id, reporter);
+-- Per-identity tracked communities and local moderation view ('all_except_hidden',
+-- 'approved_only', 'everything'). Moderation is a local view only, never deletion.
+CREATE TABLE IF NOT EXISTS community_sub (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  community TEXT NOT NULL, view TEXT NOT NULL DEFAULT 'all_except_hidden',
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, community)
+);
+-- Per-identity local trusted-moderator overrides: trust = 1 (locally added), 0 (locally removed).
+CREATE TABLE IF NOT EXISTS community_mod_override (
+  identity_id INTEGER NOT NULL REFERENCES identity(id) ON DELETE CASCADE,
+  community TEXT NOT NULL, pubkey BLOB NOT NULL, trust INTEGER NOT NULL,
+  PRIMARY KEY (identity_id, community, pubkey)
 );
 ";
 
@@ -752,15 +806,19 @@ impl Store {
         .collect()
     }
 
-    /// Whether any identity follows, mutes or has messages with `pubkey`: making that key an
-    /// identity too would tie the two together (INV-6).
+    /// Whether any identity follows, mutes, messages, tracks a community owned by, or locally
+    /// trusts `pubkey` as a community moderator: making that key an identity too would tie the
+    /// two together (INV-6).
     pub fn is_contact(&self, pubkey: &PublicKey) -> Result<bool, Error> {
         let k = pubkey.as_bytes().as_slice();
+        let owner_prefix = format!("34550:{}:", pubkey.to_hex());
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM follow WHERE pubkey = ?1)
                  OR EXISTS (SELECT 1 FROM mute WHERE pubkey = ?1)
-                 OR EXISTS (SELECT 1 FROM dm_message WHERE peer = ?1)",
-            [k],
+                 OR EXISTS (SELECT 1 FROM dm_message WHERE peer = ?1)
+                 OR EXISTS (SELECT 1 FROM community_mod_override WHERE pubkey = ?1 AND trust != 0)
+                 OR EXISTS (SELECT 1 FROM community_sub WHERE substr(community, 1, 71) = ?2)",
+            params![k, owner_prefix],
             |r| r.get(0),
         )?)
     }
@@ -1971,13 +2029,24 @@ impl Store {
         .collect()
     }
 
-    /// `created_at` of the stored version of a replaceable event.
-    pub fn latest_replaceable(&self, author: &PublicKey, kind: Kind) -> Result<Option<u64>, Error> {
+    /// `created_at` of the stored version of a replaceable (`d_tag = ""`) or addressable event.
+    pub fn latest_replaceable(
+        &self,
+        author: &PublicKey,
+        kind: Kind,
+        d_tag: &str,
+    ) -> Result<Option<u64>, Error> {
         let at: Option<i64> = self
             .conn
-            .prepare_cached("SELECT max(created_at) FROM event WHERE pubkey = ? AND kind = ?")?
+            .prepare_cached(
+                "SELECT max(created_at) FROM event WHERE pubkey = ? AND kind = ? AND d_tag = ?",
+            )?
             .query_row(
-                params![author.as_bytes().as_slice(), i64::from(kind.as_u16())],
+                params![
+                    author.as_bytes().as_slice(),
+                    i64::from(kind.as_u16()),
+                    d_tag
+                ],
                 |r| r.get(0),
             )?;
         Ok(at.map(|t| t as u64))
@@ -2212,6 +2281,148 @@ impl Store {
             .map(|t| t as u64))
     }
 
+    /// Track a community for `identity` with the default moderation view (`all_except_hidden`).
+    pub fn community_join(
+        &mut self,
+        identity: i64,
+        community: &str,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO community_sub (identity_id, community, view, joined_at)
+             VALUES (?, ?, 'all_except_hidden', ?)",
+            params![identity, community, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Stop tracking a community for `identity`. Stored events are never removed.
+    pub fn community_leave(&mut self, identity: i64, community: &str) -> Result<bool, Error> {
+        let n = self.conn.execute(
+            "DELETE FROM community_sub WHERE identity_id = ? AND community = ?",
+            params![identity, community],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Whether `identity` tracks `community`.
+    pub fn community_is_joined(&self, identity: i64, community: &str) -> Result<bool, Error> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM community_sub WHERE identity_id = ? AND community = ?")?
+            .query_row(params![identity, community], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Set `identity`'s local moderation view for `community` (also tracks it if not joined).
+    pub fn community_view_set(
+        &mut self,
+        identity: i64,
+        community: &str,
+        view: &str,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT INTO community_sub (identity_id, community, view, joined_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (identity_id, community) DO UPDATE SET view = excluded.view",
+            params![identity, community, view, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// `identity`'s local moderation view for `community` (defaults to `all_except_hidden`).
+    pub fn community_view_get(&self, identity: i64, community: &str) -> Result<String, Error> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT view FROM community_sub WHERE identity_id = ? AND community = ?",
+            )?
+            .query_row(params![identity, community], |r| r.get(0))
+            .optional()?
+            .unwrap_or_else(|| "all_except_hidden".into()))
+    }
+
+    /// Locally add (`Some(true)`), remove (`Some(false)`), or reset (`None`) a trusted moderator
+    /// override for `identity` in `community`.
+    pub fn community_mod_set(
+        &mut self,
+        identity: i64,
+        community: &str,
+        pubkey: &PublicKey,
+        trust: Option<bool>,
+    ) -> Result<(), Error> {
+        match trust {
+            Some(t) => {
+                self.conn.execute(
+                    "INSERT INTO community_mod_override (identity_id, community, pubkey, trust)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT (identity_id, community, pubkey)
+                     DO UPDATE SET trust = excluded.trust",
+                    params![identity, community, pubkey.as_bytes().as_slice(), t],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM community_mod_override
+                      WHERE identity_id = ? AND community = ? AND pubkey = ?",
+                    params![identity, community, pubkey.as_bytes().as_slice()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moderators listed in the stored kind-34550 definition for `community`.
+    pub fn community_def_mods(&self, community: &str) -> Result<Vec<PublicKey>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT pubkey FROM community_def_mod WHERE community = ? ORDER BY pubkey",
+        )?;
+        let rows = stmt.query_map([community], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(PublicKey::from_slice(&row?).map_err(|_| Error::BadDatabase)?);
+        }
+        Ok(out)
+    }
+
+    /// Effective trusted moderators for `identity` in `community`:
+    /// `(definition moderators ∪ locally added) \ locally removed`, excluding any pubkey that
+    /// belongs to another identity of this vault (INV-6).
+    pub fn community_trusted_mods(
+        &self,
+        identity: i64,
+        community: &str,
+    ) -> Result<Vec<PublicKey>, Error> {
+        let me = self.identity_pubkey(identity)?;
+        let mut mods: BTreeSet<PublicKey> =
+            self.community_def_mods(community)?.into_iter().collect();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT pubkey, trust FROM community_mod_override
+              WHERE identity_id = ? AND community = ?",
+        )?;
+        let rows = stmt.query_map(params![identity, community], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?))
+        })?;
+        for row in rows {
+            let (pk, trust) = row?;
+            let pk = PublicKey::from_slice(&pk).map_err(|_| Error::BadDatabase)?;
+            if trust {
+                mods.insert(pk);
+            } else {
+                mods.remove(&pk);
+            }
+        }
+        let mut out = Vec::with_capacity(mods.len());
+        for pk in mods {
+            if pk == me || self.identity_by_pubkey(&pk)?.is_none() {
+                out.push(pk);
+            }
+        }
+        Ok(out)
+    }
+
     /// What `relay.list` shows. `since_ms`: failures queued before this are left out.
     /// Retention (guide 12.3): delete cached events by others created before `cutoff` (Unix
     /// seconds), with their derived rows. Kept: our identities' events and the replies and
@@ -2223,6 +2434,8 @@ impl Store {
              AND rowid NOT IN (SELECT child_rowid FROM thread_edge WHERE parent_id IN \
                (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity)) \
                OR root_id IN (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity))) \
+             AND rowid NOT IN (SELECT event_rowid FROM community_post WHERE parent_id IN \
+               (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity))) \
              AND rowid NOT IN (SELECT event_rowid FROM reaction WHERE target IN \
                (SELECT id FROM event WHERE pubkey IN (SELECT pubkey FROM identity)))";
         let tx = self.conn.transaction()?;
@@ -2524,6 +2737,33 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
     }
     if has("group_message", "app_id")? == Some(false) {
         conn.execute_batch("ALTER TABLE group_message ADD COLUMN app_id BLOB")?;
+    }
+    // Phase 7 task 1: +/- vote polarity on reactions (1 = '+'/'', -1 = '-', 0 = other).
+    // Atomic transaction so an interrupted run never leaves historical downvotes stuck at 0.
+    if has("reaction", "vote")? == Some(false) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE reaction ADD COLUMN vote INTEGER NOT NULL DEFAULT 0;
+             UPDATE reaction SET vote = 1 WHERE positive != 0;",
+        )?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT r.event_rowid, e.raw FROM reaction r
+                   JOIN event e ON e.rowid = r.event_rowid
+                  WHERE r.positive = 0",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        {
+            let mut upd = tx.prepare("UPDATE reaction SET vote = -1 WHERE event_rowid = ?")?;
+            for (rowid, raw) in rows {
+                if Event::from_json(&raw).is_ok_and(|ev| ev.content == "-") {
+                    upd.execute([rowid])?;
+                }
+            }
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -3358,5 +3598,76 @@ mod tests {
         assert!(s.event_delivery(a, &e2.id, "groups").unwrap().is_some());
         assert!(s.mls_backfill_request(a, &h1, 3).unwrap());
         assert!(!s.mls_backfill_request(a, &h2, 3).unwrap());
+    }
+
+    #[test]
+    fn reaction_vote_migration_backfills_up_down_and_other() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.db");
+        let k = key(5);
+        // Simulate a pre-Phase-7 database whose `reaction` table has no `vote` column.
+        let s = Store::open(&path, &k).unwrap();
+        let keys = Keys::generate();
+        let target = EventId::from_byte_array([0x42; 32]);
+        let up = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(target))
+            .finalize(&keys)
+            .unwrap();
+        let down = EventBuilder::new(Kind::Reaction, "-")
+            .tag(Tag::event(target))
+            .finalize(&keys)
+            .unwrap();
+        let other = EventBuilder::new(Kind::Reaction, "🔥")
+            .tag(Tag::event(target))
+            .finalize(&keys)
+            .unwrap();
+        s.conn
+            .execute_batch(
+                "DROP TABLE reaction;
+                 CREATE TABLE reaction (
+                   event_rowid INTEGER PRIMARY KEY REFERENCES event(rowid) ON DELETE CASCADE,
+                   target BLOB NOT NULL, positive INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        for (ev, positive) in [(&up, 1), (&down, 0), (&other, 0)] {
+            s.conn
+                .execute(
+                    "INSERT INTO event (id, pubkey, created_at, kind, d_tag, pow, raw, received_at)
+                     VALUES (?, ?, ?, 7, NULL, 16, ?, 1)",
+                    params![
+                        ev.id.as_bytes().as_slice(),
+                        ev.pubkey.as_bytes().as_slice(),
+                        ev.created_at.as_secs() as i64,
+                        ev.as_json()
+                    ],
+                )
+                .unwrap();
+            let rowid = s.conn.last_insert_rowid();
+            s.conn
+                .execute(
+                    "INSERT INTO reaction (event_rowid, target, positive) VALUES (?, ?, ?)",
+                    params![rowid, target.as_bytes().as_slice(), positive],
+                )
+                .unwrap();
+        }
+        drop(s);
+
+        // Reopen: `migrate()` adds `vote` and backfills +1, -1, 0 accurately.
+        let s = Store::open(&path, &k).unwrap();
+        let vote_of = |id: &EventId| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT r.vote FROM reaction r JOIN event e ON e.rowid = r.event_rowid
+                      WHERE e.id = ?",
+                    [id.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(vote_of(&up.id), 1);
+        assert_eq!(vote_of(&down.id), -1);
+        assert_eq!(vote_of(&other.id), 0);
     }
 }

@@ -7,6 +7,7 @@
 compile_error!("INV-11: the `dev` feature must never be enabled in a release build");
 
 pub mod channels;
+pub mod community;
 pub mod dm;
 pub mod groups;
 pub mod ingest;
@@ -494,6 +495,238 @@ impl Core {
         about: Option<&str>,
     ) -> Result<EventId, Error> {
         self.publish(self.prepare_profile(identity, name, about)?)
+    }
+
+    // ── Communities (guide 11.4) ────────────────────────────────────────────
+
+    /// Kind-34550 community definition ready to mine.
+    pub fn prepare_community_create(
+        &self,
+        identity: i64,
+        d: &str,
+        name: &str,
+        description: &str,
+        moderators: &[PublicKey],
+        relays: &[OnionUrl],
+    ) -> Result<(community::CommunityId, sync::outbox::Pending), Error> {
+        let (id, draft) = community::definition_draft(
+            &*self.store()?,
+            identity,
+            d,
+            name,
+            description,
+            moderators,
+            relays,
+        )?;
+        Ok((id, self.prepare(identity, draft)?))
+    }
+
+    /// Create (or update) a public community and track it for `identity`.
+    pub fn community_create(
+        &self,
+        identity: i64,
+        d: &str,
+        name: &str,
+        description: &str,
+        moderators: &[PublicKey],
+        relays: &[OnionUrl],
+    ) -> Result<(community::CommunityId, EventId), Error> {
+        let (id, pending) =
+            self.prepare_community_create(identity, d, name, description, moderators, relays)?;
+        let ev = self.publish(pending)?;
+        self.community_join(identity, &id)?;
+        Ok((id, ev))
+    }
+
+    /// Kind-1111 community top-level post or nested reply ready to mine.
+    pub fn prepare_community_post(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        text: &str,
+        reply_to: Option<&EventId>,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = community::post_draft(&*self.store()?, identity, community, text, reply_to)?;
+        self.prepare(identity, draft)
+    }
+
+    /// Publish a kind-1111 community post or nested reply.
+    pub fn community_post(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        text: &str,
+        reply_to: Option<&EventId>,
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_community_post(identity, community, text, reply_to)?)
+    }
+
+    /// Drafts to cast, change, or withdraw a vote on a community post/reply, ready to mine.
+    pub fn prepare_community_vote(
+        &self,
+        identity: i64,
+        target: &EventId,
+        vote: community::Vote,
+    ) -> Result<Vec<sync::outbox::Pending>, Error> {
+        let drafts = community::vote_drafts(&*self.store()?, identity, target, vote)?;
+        drafts
+            .into_iter()
+            .map(|d| self.prepare(identity, d))
+            .collect()
+    }
+
+    /// Cast, change, or withdraw a `+` / `-` vote on a community post or reply.
+    pub fn community_vote(
+        &self,
+        identity: i64,
+        target: &EventId,
+        vote: community::Vote,
+    ) -> Result<Vec<EventId>, Error> {
+        let mut ids = Vec::new();
+        for pending in self.prepare_community_vote(identity, target, vote)? {
+            ids.push(self.publish(pending)?);
+        }
+        Ok(ids)
+    }
+
+    /// Kind-4550 moderator approval ready to mine.
+    pub fn prepare_community_approve(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        post_id: &EventId,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft = community::approve_draft(&*self.store()?, identity, community, post_id)?;
+        self.prepare(identity, draft)
+    }
+
+    /// Publish a kind-4550 moderator approval for a post or reply.
+    pub fn community_approve(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        post_id: &EventId,
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_community_approve(identity, community, post_id)?)
+    }
+
+    /// Kind-1984 NIP-56 report (moderator hide signal) ready to mine.
+    pub fn prepare_community_report(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        post_id: &EventId,
+        reason: community::ReportReason,
+        note: &str,
+    ) -> Result<sync::outbox::Pending, Error> {
+        let draft =
+            community::report_draft(&*self.store()?, identity, community, post_id, reason, note)?;
+        self.prepare(identity, draft)
+    }
+
+    /// Publish a kind-1984 report (moderator hide signal) for a post or reply.
+    pub fn community_report(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        post_id: &EventId,
+        reason: community::ReportReason,
+        note: &str,
+    ) -> Result<EventId, Error> {
+        self.publish(self.prepare_community_report(identity, community, post_id, reason, note)?)
+    }
+
+    /// Track a community locally for `identity`.
+    pub fn community_join(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+    ) -> Result<(), Error> {
+        let mut store = self.store()?;
+        let me = store.identity_pubkey(identity)?;
+        community::not_linking(&store, &me, &community.owner)?;
+        store.community_join(identity, &community.coord(), now_ms() / 1000)?;
+        drop(store);
+        self.wake(identity);
+        Ok(())
+    }
+
+    /// Stop tracking a community locally for `identity`. Stored events are never deleted.
+    pub fn community_leave(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+    ) -> Result<bool, Error> {
+        let left = self
+            .store()?
+            .community_leave(identity, &community.coord())?;
+        self.wake(identity);
+        Ok(left)
+    }
+
+    /// Set `identity`'s local moderation view for `community` (client-side view only).
+    pub fn community_view_set(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        view: community::ModerationView,
+    ) -> Result<(), Error> {
+        let mut store = self.store()?;
+        let me = store.identity_pubkey(identity)?;
+        community::not_linking(&store, &me, &community.owner)?;
+        let coord = community.coord();
+        let was_joined = store.community_is_joined(identity, &coord)?;
+        store.community_view_set(identity, &coord, view.as_str(), now_ms() / 1000)?;
+        drop(store);
+        if !was_joined {
+            self.wake(identity);
+        }
+        Ok(())
+    }
+
+    /// Locally add (`Some(true)`), remove (`Some(false)`), or reset (`None`) a trusted moderator
+    /// override for `identity` in `community`. Never removes stored events.
+    pub fn community_moderator_set(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        moderator: &PublicKey,
+        trust: Option<bool>,
+    ) -> Result<(), Error> {
+        let mut store = self.store()?;
+        let me = store.identity_pubkey(identity)?;
+        community::not_linking(&store, &me, &community.owner)?;
+        community::not_linking(&store, &me, moderator)?;
+        store.community_mod_set(identity, &community.coord(), moderator, trust)?;
+        drop(store);
+        self.wake(identity);
+        Ok(())
+    }
+
+    /// Known and tracked communities for `identity`.
+    pub fn community_list(&self, identity: i64) -> Result<Vec<community::CommunitySummary>, Error> {
+        community::list(&*self.store()?, identity)
+    }
+
+    /// Ranked top-level posts in `community` under `identity`'s active moderation view.
+    pub fn community_posts(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<community::CommunityPage, Error> {
+        community::posts(&*self.store()?, identity, community, cursor, limit)
+    }
+
+    /// A community post and all nested replies under `identity`'s active moderation view.
+    pub fn community_thread(
+        &self,
+        identity: i64,
+        community: &community::CommunityId,
+        post_id: &EventId,
+    ) -> Result<community::CommunityThread, Error> {
+        community::thread(&*self.store()?, identity, community, post_id)
     }
 
     /// Follow a key given as `npub`, hex or `nprofile`; returns it and any onion relay hints,

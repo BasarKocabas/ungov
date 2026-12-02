@@ -243,16 +243,44 @@ fn derive(tx: &Transaction, rowid: i64, event: &Event) -> Result<Vec<EventId>, E
             Ok(vec![parent])
         }
         Kind::Reaction => {
-            // NIP-25: the target is the last `e` tag; `+` or empty content is a like.
+            // NIP-25: the target is the last `e` tag; `+` or empty content is a like/upvote,
+            // `-` is a downvote (guide 11.4), anything else is vote 0.
             let Some(target) = event.tags.event_ids().last() else {
                 return Ok(vec![]);
             };
-            let positive = matches!(event.content.as_str(), "+" | "");
+            let vote: i8 = match event.content.as_str() {
+                "+" | "" => 1,
+                "-" => -1,
+                _ => 0,
+            };
+            let positive = vote == 1;
             tx.execute(
-                "INSERT INTO reaction (event_rowid, target, positive) VALUES (?, ?, ?)",
-                params![rowid, target.as_bytes().as_slice(), positive],
+                "INSERT INTO reaction (event_rowid, target, positive, vote) VALUES (?, ?, ?, ?)",
+                params![
+                    rowid,
+                    target.as_bytes().as_slice(),
+                    positive,
+                    i64::from(vote)
+                ],
             )?;
             Ok(vec![target])
+        }
+        k if k == crate::community::KIND_COMMUNITY_DEF => {
+            crate::community::derive_definition(tx, rowid, event)?;
+            Ok(vec![])
+        }
+        k if k == crate::community::KIND_COMMENT => {
+            Ok(crate::community::derive_post(tx, rowid, event)?
+                .into_iter()
+                .collect())
+        }
+        k if k == crate::community::KIND_COMMUNITY_APPROVAL => {
+            crate::community::derive_approval(tx, rowid, event)?;
+            Ok(vec![])
+        }
+        k if k == crate::community::KIND_REPORT => {
+            crate::community::derive_report(tx, rowid, event)?;
+            Ok(vec![])
         }
         _ => Ok(vec![]),
     }
@@ -272,6 +300,7 @@ pub(crate) fn stat_targets_of(tx: &Transaction, rows: &[i64]) -> Result<Vec<Even
     for &row in rows {
         for sql in [
             "SELECT parent_id FROM thread_edge WHERE child_rowid = ?",
+            "SELECT parent_id FROM community_post WHERE event_rowid = ? AND parent_id IS NOT NULL",
             "SELECT target FROM reaction WHERE event_rowid = ?",
         ] {
             let mut stmt = tx.prepare_cached(sql)?;
@@ -288,7 +317,10 @@ pub(crate) fn recount(tx: &Transaction, target: &EventId) -> Result<(), Error> {
     tx.prepare_cached(
         "INSERT INTO note_stat (event_id, reply_count, like_count) VALUES (?1,
            (SELECT count(*) FROM thread_edge t JOIN event e ON e.rowid = t.child_rowid
-             WHERE t.parent_id = ?1 AND e.pow >= ?2 AND e.id NOT IN (SELECT old_id FROM remined)),
+             WHERE t.parent_id = ?1 AND e.pow >= ?2 AND e.id NOT IN (SELECT old_id FROM remined))
+           +
+           (SELECT count(*) FROM community_post c JOIN event e ON e.rowid = c.event_rowid
+             WHERE c.parent_id = ?1 AND e.pow >= ?2 AND e.id NOT IN (SELECT old_id FROM remined)),
            (SELECT count(DISTINCT e.pubkey) FROM reaction r JOIN event e ON e.rowid = r.event_rowid
              WHERE r.target = ?1 AND r.positive AND e.pow >= ?2))
          ON CONFLICT (event_id) DO UPDATE
