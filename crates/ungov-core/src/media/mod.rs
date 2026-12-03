@@ -115,8 +115,8 @@ pub struct ProfileMedia {
 }
 
 /// Parsed Marmot `encrypted-media-v2` attachment metadata surfaced on `GroupMessage` views.
-/// Never contains decryption keys or exporter secrets (INV-3, R-10).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Never contains decryption keys or exporter secrets (INV-3, R-10); `Debug` omits the filename.
+#[derive(Clone, PartialEq, Eq)]
 pub struct GroupMediaAttachment {
     pub ord: u32,
     pub locators: Vec<OnionBlobUrl>,
@@ -125,6 +125,19 @@ pub struct GroupMediaAttachment {
     pub mime: String,
     pub filename: String,
     pub dim: Option<(u32, u32)>,
+}
+
+impl fmt::Debug for GroupMediaAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupMediaAttachment")
+            .field("ord", &self.ord)
+            .field("locators", &self.locators.len())
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("mime", &self.mime)
+            .field("filename_len", &self.filename.len())
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Public metadata of a group's encrypted `0x8002` Blossom avatar surfaced on `GroupSummary`.
@@ -459,7 +472,7 @@ impl fmt::Debug for SanitizedAttachment {
         f.debug_struct("SanitizedAttachment")
             .field("plaintext_sha256", &self.clean.sha256)
             .field("mime", &self.canonical_mime)
-            .field("filename", &self.filename)
+            .field("filename_len", &self.filename.len())
             .field("dim", &(self.clean.width, self.clean.height))
             .finish()
     }
@@ -502,7 +515,7 @@ impl fmt::Debug for UploadedGroupAttachment {
         f.debug_struct("UploadedGroupAttachment")
             .field("ciphertext_sha256", &self.imeta.ciphertext_sha256)
             .field("mime", &self.imeta.mime)
-            .field("filename", &self.imeta.filename)
+            .field("filename_len", &self.imeta.filename.len())
             .field("file_key", &"[redacted]")
             .finish()
     }

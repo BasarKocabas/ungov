@@ -1303,6 +1303,9 @@ pub struct MediaServerRemove {
 #[serde(deny_unknown_fields)]
 pub struct MediaUploadBegin {
     pub identity: i64,
+    /// A name the user typed on purpose for a group attachment; `None` (the default) sends
+    /// `image.<ext>`. Never fill it from a local path or file chooser: names like
+    /// `IMG_20261201_143022.jpg` leak what the metadata stripping removes (DECISIONS 2026-12-03).
     #[serde(default)]
     pub filename: Option<String>,
 }

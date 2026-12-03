@@ -262,7 +262,7 @@ pub(crate) enum PresetArg {
 }
 
 /// Stream a local file into a connection-scoped staged upload session (`<= 512 KiB` per chunk).
-/// Sends only the file basename (never its full host path).
+/// Sends no file name: the daemon names the image `image.<ext>`.
 pub(crate) fn stage_file(
     c: &mut Client,
     identity: i64,
@@ -279,13 +279,14 @@ pub(crate) fn stage_file(
         )
         .into());
     }
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned);
+    // Never the local file name: it can carry a capture time or a real name that
+    // group members would see next to the stripped image (DECISIONS 2026-12-03).
     let started: MediaUploadStarted = c.call(
         "media.upload_begin",
-        &MediaUploadBegin { identity, filename },
+        &MediaUploadBegin {
+            identity,
+            filename: None,
+        },
     )?;
     let upload_id = started.upload_id;
     let mut buf = Zeroizing::new(vec![0u8; MAX_UPLOAD_CHUNK_BYTES]);

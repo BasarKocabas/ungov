@@ -116,7 +116,7 @@ Two distinct, strictly typed `imeta` formats:
      - `plaintext_sha256 <64-hex>`
      - `nonce <24-hex>` (12 bytes)
      - `m <canonical media type>` (verified byte-equal to `cgka_traits::app_components::canonicalize_marmot_media_type(m)` — never silently normalized on receive)
-     - `filename <1..=255 bytes UTF-8, no NUL>` (when sending, `ungov` strips to basename only — never OS paths — and matches the re-encoded extension `.jpg`/`.png`, defaulting to `image.jpg`/`image.png`)
+     - `filename <1..=255 bytes UTF-8, no NUL>` (when sending, `ungov` uses `image.jpg`/`image.png` unless the user typed a name on purpose; never a local file name or path, which can carry a capture time or a real name — owner, 2026-12-03)
      - optional `dim <W>x<H>`, optional `thumbhash <value>`
    - **Strict rejection rules (attachment-local — never drops the carrying chat message):**
      - Reject if `blurhash` is present.
@@ -256,7 +256,7 @@ Verified against MDK `v0.20.0` (`cgka-traits` & `cgka-engine` @ `7b5f8426`):
    - `ungov-app` / `ungov-cli` stages the raw image via `media.upload_begin` / `media.upload_chunk` (no encryption or upload happens while composing) and passes the local `upload_id` to `group.send`.
    - Inside `ungov-core`:
      1. Validate identity is an active member and group has `0x800b` with onion `blossom-v1` endpoint(s).
-     2. Off-lock: run §5.1 strip & re-encode → `(plaintext, plaintext_sha256, mime, dim)`. Canonicalize `mime` via `cgka_traits::app_components::canonicalize_marmot_media_type`. Sanitize `filename` to basename only, matching re-encoded extension (`.jpg`/`.png`) or defaulting to `image.jpg`/`image.png`.
+     2. Off-lock: run §5.1 strip & re-encode → `(plaintext, plaintext_sha256, mime, dim)`. Canonicalize `mime` via `cgka_traits::app_components::canonicalize_marmot_media_type`. `filename` is `image.jpg`/`image.png`, or a name the user typed on purpose (sanitized, extension matched to the re-encoded type); never derived from the local file (owner, 2026-12-03).
      3. Under brief lock: call `engine.group_context(&group_id)` to read the live `(epoch, media_secret)` from `GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY`.
      4. Off-lock: derive `file_key = HKDF-Expand(media_secret, "encrypted-media-v2" || 0x00 || plaintext_sha256_bytes || 0x00 || mime || 0x00 || filename || 0x00 || "key", 32)`, sample random 12-byte `nonce`, encrypt with `ChaCha20Poly1305` using exact AAD (`"encrypted-media-v2" || 0x00 || plaintext_sha256_bytes || 0x00 || mime || 0x00 || filename`), compute `ciphertext_sha256`.
      5. Off-lock: upload `ciphertext` to the group's onion Blossom endpoint(s) using `Content-Type: application/octet-stream` and a **fresh one-time keypair per server** for BUD-11 `kind:24242` auth.
@@ -350,6 +350,7 @@ If approved by the owner (see §11 Open Decision #3):
 
 All UI work follows the `ungov-ui` skill (safety rules win over aesthetics):
 
+- **Attachment names:** the file chooser's name is never sent; `media.upload_begin.filename` stays `None` unless the user types a name into a field meant for it (owner, 2026-12-03).
 - **Explicit fetch & honest status (INV-4):** Unfetched images render a calm, bounded card showing sanitized filename/alt text, MIME type, declared byte size (if known), target onion server short-id, and an explicit **"Load image"** button. When the user enables `media_auto_fetch_max_bytes > 0`:
   - Auto-fetch triggers **only** when a followed author's or joined group's item is rendered in the active UI view (never on background sync/ingest, never for strangers on Discover or unjoined communities).
   - Public posts and `kind:0` avatars without a declared `size` **always require a click**.

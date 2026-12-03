@@ -390,8 +390,8 @@ impl PublicImeta {
 }
 
 /// Validated Marmot `encrypted-media-v2` attachment from an inner `kind:9` `imeta` tag
-/// (`docs/specs/marmot/features/encrypted-media.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// (`docs/specs/marmot/features/encrypted-media.md`). `Debug` omits the filename (R-10).
+#[derive(Clone, PartialEq, Eq)]
 pub struct MarmotImetaV2 {
     /// Ordered `(locator_kind, value)` pairs; at least one.
     pub locators: Vec<(String, String)>,
@@ -402,6 +402,19 @@ pub struct MarmotImetaV2 {
     pub filename: String,
     pub dim: Option<(u32, u32)>,
     pub thumbhash: Option<String>,
+}
+
+impl fmt::Debug for MarmotImetaV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MarmotImetaV2")
+            .field("locators", &self.locators.len())
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("plaintext_sha256", &self.plaintext_sha256)
+            .field("mime", &self.mime)
+            .field("filename_len", &self.filename.len())
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
 }
 
 fn is_valid_locator_kind(s: &str) -> bool {
@@ -1088,6 +1101,12 @@ mod tests {
 
         let reparsed = MarmotImetaV2::parse(parsed.to_tag().as_slice()).unwrap();
         assert_eq!(reparsed, parsed);
+        // R-10: `Debug` never shows the attachment name.
+        let dbg = format!("{parsed:?}");
+        assert!(
+            !dbg.contains("photo") && dbg.contains("filename_len"),
+            "{dbg}"
+        );
 
         // blurhash is forbidden in v2.
         let mut with_blur = tag.clone();

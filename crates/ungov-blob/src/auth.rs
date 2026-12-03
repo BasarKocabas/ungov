@@ -148,15 +148,11 @@ pub fn verify_event_json(raw: &str, policy: &AuthPolicy<'_>) -> Result<VerifiedA
     if event.kind.as_u16() != KIND_BLOSSOM_AUTH {
         return Err(AuthError::WrongKind);
     }
-    // Check cheap time bounds before verifying signature? No: check ID + signature first (INV-5),
-    // wait: tag count and kind are constant-time structural checks; verify_id + verify_signature
-    // run immediately before trusting any tag value.
+    // The ID is checked first, so `created_at` and the ID's leading zero bits (PoW) are the
+    // values it commits to. Those cheap checks then run before the costly Schnorr check, and no
+    // tag value is trusted until the signature holds (INV-5).
     event
         .verify_id()
-        .then_some(())
-        .ok_or(AuthError::InvalidSignature)?;
-    event
-        .verify_signature()
         .then_some(())
         .ok_or(AuthError::InvalidSignature)?;
 
@@ -167,6 +163,19 @@ pub fn verify_event_json(raw: &str, policy: &AuthPolicy<'_>) -> Result<VerifiedA
     if created < policy.now.saturating_sub(MAX_CREATED_PAST_SECS) {
         return Err(AuthError::TimeWindow("created_at too old"));
     }
+    if policy.verb == Verb::Upload
+        && policy.upload_min_pow > 0
+        && !pow::meets(&event, policy.upload_min_pow)
+    {
+        return Err(AuthError::InsufficientPow {
+            required: policy.upload_min_pow,
+        });
+    }
+
+    event
+        .verify_signature()
+        .then_some(())
+        .ok_or(AuthError::InvalidSignature)?;
 
     let mut verb_match = false;
     let mut verb_count = 0usize;
@@ -273,15 +282,6 @@ pub fn verify_event_json(raw: &str, policy: &AuthPolicy<'_>) -> Result<VerifiedA
         }
     };
 
-    if policy.verb == Verb::Upload
-        && policy.upload_min_pow > 0
-        && !pow::meets(&event, policy.upload_min_pow)
-    {
-        return Err(AuthError::InsufficientPow {
-            required: policy.upload_min_pow,
-        });
-    }
-
     Ok(VerifiedAuth {
         event_id: event.id,
         pubkey: event.pubkey,
@@ -357,6 +357,77 @@ mod tests {
         let got = verify_header(Some(&hdr), &pol).unwrap();
         assert_eq!(got.pubkey, keys.public_key());
         assert_eq!(got.hash.as_deref(), Some(H));
+    }
+
+    #[test]
+    fn id_first_then_cheap_checks_then_signature() {
+        let keys = Keys::generate();
+        let srv = onion(7);
+        let now = 1_800_000_000;
+        let pol = |pow, t| AuthPolicy {
+            server_onion: &srv,
+            verb: Verb::Upload,
+            expected_hash: Some(H),
+            upload_min_pow: pow,
+            max_header_bytes: 8192,
+            max_tags: 16,
+            now: t,
+        };
+        let decode = |hdr: &str| {
+            let raw = URL_SAFE_NO_PAD
+                .decode(hdr.strip_prefix("Nostr ").unwrap())
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap()
+        };
+        let encode = |v: &serde_json::Value| {
+            format!("Nostr {}", URL_SAFE_NO_PAD.encode(v.to_string().as_bytes()))
+        };
+        // A correct ID with someone else's signature.
+        let mut forged = decode(&build_auth_header(
+            &keys,
+            Verb::Upload,
+            &srv,
+            Some(H),
+            4,
+            now,
+        ));
+        let other = decode(&build_auth_header(
+            &keys,
+            Verb::Upload,
+            &srv,
+            Some(H2),
+            0,
+            now,
+        ));
+        forged["sig"] = other["sig"].clone();
+        let forged = encode(&forged);
+        assert_eq!(
+            verify_header(Some(&forged), &pol(4, now)),
+            Err(AuthError::InvalidSignature)
+        );
+        // Stale or under-mined: refused before the Schnorr check is reached.
+        assert_eq!(
+            verify_header(Some(&forged), &pol(4, now + 10_000)),
+            Err(AuthError::TimeWindow("created_at too old"))
+        );
+        assert_eq!(
+            verify_header(Some(&forged), &pol(16, now)),
+            Err(AuthError::InsufficientPow { required: 16 })
+        );
+        // A tampered `created_at` breaks the ID, which is checked before any of that.
+        let mut tampered = decode(&build_auth_header(
+            &keys,
+            Verb::Upload,
+            &srv,
+            Some(H),
+            0,
+            now,
+        ));
+        tampered["created_at"] = serde_json::json!(now - 100_000);
+        assert_eq!(
+            verify_header(Some(&encode(&tampered)), &pol(0, now)),
+            Err(AuthError::InvalidSignature)
+        );
     }
 
     #[test]
