@@ -1187,6 +1187,9 @@ pub struct CommunityPost {
     /// Validated public onion media attachments from `event_media`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachmentInfo>,
+    /// Optional `content-warning` tag (untrusted text; its images never auto-fetch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_warning: Option<String>,
 }
 
 /// `community.posts`.
@@ -2254,6 +2257,7 @@ mod tests {
                 failed: 0,
             }),
             media: Vec::new(),
+            content_warning: None,
         };
         let page = CommunityPage {
             posts: vec![post],

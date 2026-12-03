@@ -144,6 +144,28 @@ fn limit(mut s: String, max: usize) -> String {
     s
 }
 
+/// Text the user typed or chose (alt text, a title, a file path, a server address) on its way
+/// through a message. `Debug` never shows it (R-10; iced's debug tooling prints messages).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hidden({} bytes)", self.0.len())
+    }
+}
+
+impl From<&str> for Hidden {
+    fn from(s: &str) -> Self {
+        Hidden(s.to_owned())
+    }
+}
+
+/// At most `max` bytes, cut at a character boundary: the daemon's limits count bytes.
+pub fn cap_bytes(s: &str, max: usize) -> String {
+    s[..s.floor_char_boundary(max)].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -201,7 +201,7 @@ impl Post {
         let media = p
             .media
             .iter()
-            .map(|m| media::Attach::public(&p.id, m, None))
+            .map(|m| media::Attach::public(&p.id, m, p.content_warning.as_deref()))
             .collect();
         Post {
             media,
@@ -2700,6 +2700,7 @@ mod tests {
             reported: false,
             delivery: None,
             media: Vec::new(),
+            content_warning: Some("x\u{202E}y".into()),
         });
         assert!(!post.content.contains('\u{202E}'));
         assert!(post.content.lines().count() <= NOTE_LINES);

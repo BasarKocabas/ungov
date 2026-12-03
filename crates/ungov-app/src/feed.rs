@@ -181,7 +181,9 @@ pub struct Compose {
 
 /// NIP-92 attachments on a note; NIP-68 allows more, ours stop at the group limit.
 pub const MAX_IMAGES: usize = 4;
-const WARNING_CHARS: usize = 200;
+/// The daemon's limits on a picture post's title and content warning, in bytes.
+const TITLE_BYTES: usize = 200;
+const WARNING_BYTES: usize = 200;
 
 pub struct Thread {
     pub id: String,
@@ -269,8 +271,8 @@ pub enum FeedMsg {
     Edit(Target, EditAction),
     Picks(media::PickMsg),
     PictureMode(bool),
-    Title(String),
-    Warning(String),
+    Title(text::Hidden),
+    Warning(text::Hidden),
     Post(Target),
     Posted(i64, Target, Result<Published, Fail>),
     Like(String, bool),
@@ -742,15 +744,15 @@ impl App {
                 }
                 Task::none()
             }
-            FeedMsg::Title(v) => {
+            FeedMsg::Title(text::Hidden(v)) => {
                 if let Some(c) = self.composer(pane, Target::Note).filter(|c| !c.posting) {
-                    c.title = v.chars().take(TITLE_CHARS).collect();
+                    c.title = text::cap_bytes(&v, TITLE_BYTES);
                 }
                 Task::none()
             }
-            FeedMsg::Warning(v) => {
+            FeedMsg::Warning(text::Hidden(v)) => {
                 if let Some(c) = self.composer(pane, Target::Note).filter(|c| !c.posting) {
-                    c.warning = v.chars().take(WARNING_CHARS).collect();
+                    c.warning = text::cap_bytes(&v, WARNING_BYTES);
                 }
                 Task::none()
             }
@@ -1689,13 +1691,13 @@ fn composer<'a>(
             );
         }
         if c.picture {
-            let field = |hint: &'static str, v: &'a String, f: fn(String) -> FeedMsg| {
+            let field = |hint: &'static str, v: &'a String, f: fn(text::Hidden) -> FeedMsg| {
                 let mut i = text_input(hint, v)
                     .padding(t::S1)
                     .size(t::META)
                     .style(t::input(accent));
                 if !c.posting {
-                    i = i.on_input(move |s| msg(pane, f(s)));
+                    i = i.on_input(move |s| msg(pane, f(text::Hidden(s))));
                 }
                 i
             };
@@ -1788,11 +1790,13 @@ fn feed_view<'a>(
         .color(t::QUIET)
         .line_height(t::LEADING)
         .into(),
-        Notes::Loaded(notes) => {
-            Column::with_children(notes.iter().map(|n| note(f, m, n, 0, accent)))
-                .spacing(t::S4)
-                .into()
-        }
+        Notes::Loaded(notes) => Column::with_children(
+            notes
+                .iter()
+                .map(|n| note(f, m, Place::Followed, n, 0, accent)),
+        )
+        .spacing(t::S4)
+        .into(),
     };
     if f.older_window {
         col = col.push(
@@ -1861,7 +1865,13 @@ fn thread_view<'a>(
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
     for (depth, n) in &th.notes {
-        col = col.push(note(f, m, n, *depth, accent));
+        // A thread holds replies from anyone: their images wait for a click, ours do not.
+        let at = if n.mine {
+            place(f.pane)
+        } else {
+            Place::Stranger
+        };
+        col = col.push(note(f, m, at, n, *depth, accent));
     }
     if th.more {
         col = col.push(
@@ -2044,8 +2054,13 @@ fn profile_view<'a>(
                 .line_height(t::LEADING),
             );
         }
+        let at = if p.followed || p.mine {
+            place(pane)
+        } else {
+            Place::Stranger
+        };
         for n in &p.notes {
-            col = col.push(note(f, m, n, 0, accent));
+            col = col.push(note(f, m, at, n, 0, accent));
         }
         col = col.push(older(pane, p.next.is_some(), p.older, accent));
     }
@@ -2142,11 +2157,13 @@ fn discover_view<'a>(home: &'a Home, f: &'a Feed, accent: Color) -> Element<'a, 
         .color(t::QUIET)
         .line_height(t::LEADING)
         .into(),
-        Notes::Loaded(notes) => {
-            Column::with_children(notes.iter().map(|n| note(f, m, n, 0, accent)))
-                .spacing(t::S4)
-                .into()
-        }
+        Notes::Loaded(notes) => Column::with_children(
+            notes
+                .iter()
+                .map(|n| note(f, m, Place::Stranger, n, 0, accent)),
+        )
+        .spacing(t::S4)
+        .into(),
     };
     col.push(body)
         .push(older(pane, f.next.is_some(), f.older, accent))
@@ -2262,9 +2279,11 @@ fn place(pane: Pane) -> Place {
     }
 }
 
+/// `at`: whether images here may load without a click (followed) or not (strangers).
 fn note<'a>(
     f: &'a Feed,
     m: &'a media::Media,
+    at: Place,
     n: &'a NoteView,
     depth: usize,
     accent: Color,
@@ -2275,7 +2294,7 @@ fn note<'a>(
             .spacing(t::S2)
             .align_y(Alignment::Center);
         if let Some(p) = &n.picture {
-            head = head.push(media::avatar(m, p, 20.0, place(pane)));
+            head = head.push(media::avatar(m, p, 20.0, at));
         }
         if let Some(who) = &n.name {
             head = head.push(name(label(who).font(t::SANS_BOLD)));
@@ -2345,12 +2364,7 @@ fn note<'a>(
         ));
     }
     let images = (!n.media.is_empty()).then(|| {
-        Column::with_children(
-            n.media
-                .iter()
-                .map(|a| media::card(m, a, place(pane), accent)),
-        )
-        .spacing(t::S2)
+        Column::with_children(n.media.iter().map(|a| media::card(m, a, at, accent))).spacing(t::S2)
     });
     let content = (!n.content.is_empty()).then(|| {
         user(

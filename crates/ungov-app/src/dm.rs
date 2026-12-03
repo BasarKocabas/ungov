@@ -323,8 +323,15 @@ fn chat_view<'a>(
     if c.messages.is_empty() && c.sending.is_none() {
         list = list.push(label("No messages yet.").color(t::QUIET));
     }
+    // Someone the user has written to counts as followed for auto-loading; a stranger who
+    // wrote first does not.
+    let at = if c.messages.iter().any(|m| m.from_me) {
+        crate::media::Place::Followed
+    } else {
+        crate::media::Place::Stranger
+    };
     for m in &c.messages {
-        list = list.push(bubble(m, md, accent));
+        list = list.push(bubble(m, md, at, accent));
     }
     if let Some(d) = &c.sending {
         list = list.push(mine(
@@ -394,13 +401,16 @@ fn chat_view<'a>(
     .into()
 }
 
-/// An open conversation is with someone the user chose to talk to: its images load like a
-/// followed author's.
-fn bubble<'a>(m: &'a Dm, md: &'a crate::media::Media, accent: Color) -> Element<'a, Message> {
+fn bubble<'a>(
+    m: &'a Dm,
+    md: &'a crate::media::Media,
+    at: crate::media::Place,
+    accent: Color,
+) -> Element<'a, Message> {
     let image = m
         .media
         .as_ref()
-        .map(|a| crate::media::card(md, a, crate::media::Place::Followed, accent));
+        .map(|a| crate::media::card(md, a, at, accent));
     if m.from_me {
         let (state, color) = delivery(m.delivery);
         let bubble = mine(&m.text, ago(m.created_at), state, color);

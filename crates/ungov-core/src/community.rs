@@ -282,6 +282,9 @@ pub struct PostView {
     pub reported: bool,
     /// Validated public onion media attachments from `event_media`.
     pub media: Vec<MediaAttachment>,
+    /// Optional NIP-36 `content-warning` tag (untrusted text, truncated): its images never
+    /// load without a click.
+    pub content_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1094,7 +1097,15 @@ impl ViewCtx<'_> {
             Some(rowid) => self.store.event_media_for_rowid(rowid, "attachment")?,
             None => Vec::new(),
         };
+        let content_warning = e.tags.iter().find_map(|t| match t.as_slice() {
+            [k, v, ..] if k == "content-warning" => {
+                Some(v[..v.floor_char_boundary(crate::media::MAX_CONTENT_WARNING_BYTES)].to_owned())
+            }
+            [k] if k == "content-warning" => Some(String::new()),
+            _ => None,
+        });
         Ok(PostView {
+            content_warning,
             id: e.id,
             community: self.community.clone(),
             author: social::author(self.store, &e.pubkey)?,
@@ -1810,6 +1821,30 @@ mod tests {
             assert_eq!(p.id, evs[depth].id);
             assert_eq!(p.depth, depth as u32);
         }
+        assert!(t.posts.iter().all(|p| p.content_warning.is_none()));
+
+        // A content warning comes with the post, so its images can be gated (MEDIA_DESIGN §9).
+        let coord = comm.coord();
+        let owner_hex = comm.owner.to_hex();
+        let warned = signed(
+            &author,
+            KIND_COMMENT,
+            "behind a warning",
+            vec![
+                tag(&["A", &coord]),
+                tag(&["a", &coord]),
+                tag(&["P", &owner_hex]),
+                tag(&["p", &owner_hex]),
+                tag(&["K", "34550"]),
+                tag(&["k", "34550"]),
+                tag(&["content-warning", "spoilers"]),
+            ],
+            NOW - 30,
+            LOCAL_MIN_POW,
+        );
+        ingest_ev(&mut s2, &warned, NOW);
+        let t = thread(&s2, reader.id, &comm, &warned.id).unwrap();
+        assert_eq!(t.posts[0].content_warning.as_deref(), Some("spoilers"));
     }
 
     #[test]

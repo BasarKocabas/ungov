@@ -55,7 +55,8 @@ pub struct MediaSettings {
     pub clear: bool,
 }
 
-#[derive(Debug, Clone)]
+/// `Debug` names the step only: server addresses and typed text stay out (R-10).
+#[derive(Clone)]
 pub enum MediaSet {
     Servers(i64, Result<Vec<MediaServerInfo>, Fail>),
     Stats(i64, Result<MediaCacheStatsInfo, Fail>),
@@ -71,6 +72,26 @@ pub enum MediaSet {
     AutoFetch(u64),
     GroupStream(bool),
     CacheCap(u32),
+}
+
+impl std::fmt::Debug for MediaSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MediaSet::Servers(..) => "MediaSet::Servers",
+            MediaSet::Stats(..) => "MediaSet::Stats",
+            MediaSet::Input(_) => "MediaSet::Input",
+            MediaSet::Add => "MediaSet::Add",
+            MediaSet::AskRemove(_) => "MediaSet::AskRemove",
+            MediaSet::Remove(_) => "MediaSet::Remove",
+            MediaSet::Changed(..) => "MediaSet::Changed",
+            MediaSet::AskClear(_) => "MediaSet::AskClear",
+            MediaSet::Clear => "MediaSet::Clear",
+            MediaSet::Cleared(..) => "MediaSet::Cleared",
+            MediaSet::AutoFetch(_) => "MediaSet::AutoFetch",
+            MediaSet::GroupStream(_) => "MediaSet::GroupStream",
+            MediaSet::CacheCap(_) => "MediaSet::CacheCap",
+        })
+    }
 }
 
 /// Choices for loading images without a click: off, or up to this size.

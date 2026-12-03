@@ -2770,6 +2770,7 @@ fn community_posts_of(
                 .iter()
                 .map(|att| media::attachment_out(core, identity, att))
                 .collect(),
+            content_warning: p.content_warning.clone(),
         })
         .collect())
 }

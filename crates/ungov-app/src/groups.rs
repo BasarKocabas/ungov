@@ -98,7 +98,8 @@ pub struct Group {
     pub channel_of: Option<String>,
     /// The group's encrypted avatar, shown beside its mark once loaded.
     pub avatar: Option<Box<media::Attach>>,
-    /// Onion servers for encrypted images (`0x800b`), sanitised; none: images can't be sent.
+    /// Onion servers for encrypted images (`0x800b`), as the daemon gave them (sent back
+    /// unchanged; sanitised where shown); none: images can't be sent.
     pub media_servers: Vec<String>,
 }
 
@@ -240,6 +241,17 @@ pub struct MembersPane {
     pub avatar: media::Picks,
     pub media_busy: bool,
     pub media_note: Option<(String, bool)>,
+    /// Asking before a change every member gets.
+    pub media_confirm: Option<MediaConfirm>,
+}
+
+/// A group image change that waits for confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaConfirm {
+    /// Remove this server.
+    Server(text::Hidden),
+    /// Remove the group picture.
+    Avatar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +277,9 @@ pub struct ChannelForm {
 #[derive(Debug, Clone)]
 pub enum GroupMsg {
     Picks(media::PickMsg),
-    ServerInput(String),
+    ServerInput(text::Hidden),
+    /// Ask before removing a server or the picture (`None`: keep it).
+    MediaAsk(Option<MediaConfirm>),
     /// Set the group's image servers to this list (admins).
     SetServers(Vec<String>),
     AvatarPicks(media::PickMsg),
@@ -720,7 +734,15 @@ impl App {
                 }
                 Task::none()
             }
-            GroupMsg::ServerInput(v) => {
+            GroupMsg::MediaAsk(c) => {
+                if let Pane::Members(p) = &mut g.pane
+                    && !p.media_busy
+                {
+                    p.media_confirm = c;
+                }
+                Task::none()
+            }
+            GroupMsg::ServerInput(text::Hidden(v)) => {
                 if let Pane::Members(p) = &mut g.pane
                     && !p.media_busy
                 {
@@ -797,6 +819,7 @@ impl App {
                     return Task::none();
                 }
                 p.media_busy = false;
+                p.media_confirm = None;
                 match r {
                     Ok(done) => {
                         p.server_input.clear();
@@ -811,7 +834,10 @@ impl App {
                         ));
                         return self.groups_refresh();
                     }
-                    Err(e) => p.media_note = Some((e.to_string(), false)),
+                    Err(e) => {
+                        p.media_note =
+                            Some((text::line(&e.to_string(), crate::REASON_CHARS), false));
+                    }
                 }
                 Task::none()
             }
@@ -1151,6 +1177,7 @@ impl App {
                     avatar: media::Picks::default(),
                     media_busy: false,
                     media_note: None,
+                    media_confirm: None,
                 });
                 members(&conn, identity, ws)
             }
@@ -1577,11 +1604,7 @@ pub fn loaded(g: &mut Groups, list: GroupList, invites: Invites, past: PastGroup
                 .avatar
                 .as_ref()
                 .map(|a| Box::new(media::Attach::group_avatar(&i.id, a))),
-            media_servers: i
-                .media_servers
-                .iter()
-                .map(|u| text::line(u, SERVER_CHARS))
-                .collect(),
+            media_servers: i.media_servers.clone(),
             name: group_name(&i.name),
             id: i.id,
             members: i.members,
@@ -2500,6 +2523,36 @@ fn review_view<'a>(r: &'a Review, me: &'a Ident, accent: Color) -> Element<'a, M
     pane("Invitation".to_owned(), body, accent, r.busy || r.loading)
 }
 
+/// Asks before a group image change every member gets.
+fn confirm_media<'a>(
+    words: String,
+    go: &'static str,
+    then: Message,
+    busy: bool,
+    accent: Color,
+) -> Element<'a, Message> {
+    container(
+        column![
+            label(words).size(t::META).line_height(t::LEADING),
+            row![
+                button(label(go))
+                    .padding([t::S1, t::S3])
+                    .style(t::primary(t::FAILED))
+                    .on_press_maybe((!busy).then_some(then)),
+                button(label("Keep"))
+                    .padding([t::S1, t::S3])
+                    .style(t::rail_item(false, accent))
+                    .on_press_maybe((!busy).then_some(Message::Groups(GroupMsg::MediaAsk(None)))),
+            ]
+            .spacing(t::S2),
+        ]
+        .spacing(t::S2),
+    )
+    .padding(t::S2)
+    .style(t::raised)
+    .into()
+}
+
 /// Admins: where the group's encrypted images go, and its avatar.
 fn group_media<'a>(x: &'a Group, p: &'a MembersPane, accent: Color) -> Element<'a, Message> {
     let busy = p.media_busy;
@@ -2515,15 +2568,11 @@ fn group_media<'a>(x: &'a Group, p: &'a MembersPane, accent: Color) -> Element<'
         col = col.push(meta("No image server: members can't send images yet."));
     }
     for url in &x.media_servers {
-        let rest: Vec<String> = x
-            .media_servers
-            .iter()
-            .filter(|u| *u != url)
-            .cloned()
-            .collect();
+        let shown = text::line(url, SERVER_CHARS);
+        let asking = p.media_confirm == Some(MediaConfirm::Server(text::Hidden(url.clone())));
         col = col.push(
             row![
-                label(url.as_str())
+                label(shown.clone())
                     .font(t::MONO)
                     .size(t::META)
                     .wrapping(iced::widget::text::Wrapping::Glyph)
@@ -2531,13 +2580,36 @@ fn group_media<'a>(x: &'a Group, p: &'a MembersPane, accent: Color) -> Element<'
                 button(label("Remove").size(t::META))
                     .padding([2.0, t::S2])
                     .style(t::rail_item(false, accent))
-                    .on_press_maybe(
-                        (!busy).then(|| Message::Groups(GroupMsg::SetServers(rest.clone())))
-                    ),
+                    .on_press_maybe((!busy && !asking).then(|| {
+                        Message::Groups(GroupMsg::MediaAsk(Some(MediaConfirm::Server(
+                            text::Hidden(url.clone()),
+                        ))))
+                    })),
             ]
             .spacing(t::S2)
             .align_y(Alignment::Center),
         );
+        if asking {
+            let rest: Vec<String> = x
+                .media_servers
+                .iter()
+                .filter(|u| *u != url)
+                .cloned()
+                .collect();
+            let then = if rest.is_empty() {
+                "It is the last one: nobody in the group can send images until an admin adds \
+                 another."
+            } else {
+                "New images go to the other servers; images sent before stay where they are."
+            };
+            col = col.push(confirm_media(
+                format!("Remove {shown} for every member? {then}"),
+                "Remove server",
+                Message::Groups(GroupMsg::SetServers(rest)),
+                busy,
+                accent,
+            ));
+        }
     }
     let new = p.server_input.trim().to_owned();
     let add = (!busy && !new.is_empty()).then(|| {
@@ -2548,7 +2620,7 @@ fn group_media<'a>(x: &'a Group, p: &'a MembersPane, accent: Color) -> Element<'
     col = col.push(
         row![
             text_input("http://….onion", &p.server_input)
-                .on_input(|s| Message::Groups(GroupMsg::ServerInput(s)))
+                .on_input(|s| Message::Groups(GroupMsg::ServerInput(text::Hidden(s))))
                 .on_submit_maybe(add.clone())
                 .padding(t::S1)
                 .size(t::META)
@@ -2564,12 +2636,24 @@ fn group_media<'a>(x: &'a Group, p: &'a MembersPane, accent: Color) -> Element<'
     );
     col = col.push(label("Group picture").size(t::META));
     if x.avatar.is_some() && p.avatar.is_empty() {
-        col = col.push(
-            button(label("Remove group picture").size(t::META))
-                .padding([2.0, t::S2])
-                .style(t::rail_item(false, accent))
-                .on_press_maybe((!busy).then_some(Message::Groups(GroupMsg::SetAvatar(false)))),
-        );
+        if p.media_confirm == Some(MediaConfirm::Avatar) {
+            col = col.push(confirm_media(
+                "Remove the group picture for every member?".into(),
+                "Remove group picture",
+                Message::Groups(GroupMsg::SetAvatar(false)),
+                busy,
+                accent,
+            ));
+        } else {
+            col = col.push(
+                button(label("Remove group picture").size(t::META))
+                    .padding([2.0, t::S2])
+                    .style(t::rail_item(false, accent))
+                    .on_press_maybe((!busy).then_some(Message::Groups(GroupMsg::MediaAsk(Some(
+                        MediaConfirm::Avatar,
+                    ))))),
+            );
+        }
     }
     col = col.push(media::picks_view(
         &p.avatar,

@@ -71,8 +71,9 @@ pub enum Place {
     Stranger,
 }
 
-/// One image as a screen shows it: outside text sanitised once, on arrival.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One image as a screen shows it: outside text sanitised once, on arrival. `Debug` leaves the
+/// text out (R-10).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attach {
     pub target: MediaFetchTarget,
     pub kind: &'static str,
@@ -86,6 +87,18 @@ pub struct Attach {
     /// The post's content warning: never auto-fetched.
     pub warning: Option<String>,
     pub cached: bool,
+}
+
+impl std::fmt::Debug for Attach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attach")
+            .field("kind", &self.kind)
+            .field("size", &self.size)
+            .field("dim", &self.dim)
+            .field("warning", &self.warning.is_some())
+            .field("cached", &self.cached)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Attach {
@@ -180,10 +193,11 @@ impl Attach {
         }
     }
 
-    /// May load without a click once on screen here: cached already, or auto-fetch is on, the
-    /// view is followed or joined, and there is no content warning.
+    /// May load without a click once on screen here: never behind a content warning (even
+    /// from the cache); otherwise when cached already, or auto-fetch is on and the view is
+    /// followed or joined.
     fn auto(&self, auto_on: bool, place: Place) -> bool {
-        self.cached || (auto_on && place == Place::Followed && self.warning.is_none())
+        self.warning.is_none() && (self.cached || (auto_on && place == Place::Followed))
     }
 }
 
@@ -262,12 +276,14 @@ pub enum MediaMsg {
     Load(MediaFetchTarget),
     /// On screen long enough to load without a click (`media.fetch`, auto).
     Seen(MediaFetchTarget),
+    /// Off screen again: an automatic load still waiting its turn is dropped.
+    Unseen(MediaFetchTarget),
     Done(u64, MediaFetchTarget, Result<Loaded, Fail>),
     /// Open the lightbox on a shown image, with its alt text.
-    Open(MediaFetchTarget, Option<String>),
+    Open(MediaFetchTarget, Option<text::Hidden>),
     Big(u64, MediaFetchTarget, Result<Loaded, Fail>),
     Close,
-    SavePath(String),
+    SavePath(text::Hidden),
     Save,
     Saved(u64, Result<u64, Fail>),
 }
@@ -349,6 +365,16 @@ impl Media {
                 self.queue.push_back((target, MediaFetchMode::Auto));
                 self.pump()
             }
+            MediaMsg::Unseen(target) => {
+                let before = self.queue.len();
+                self.queue
+                    .retain(|(t, m)| !(t == &target && *m == MediaFetchMode::Auto));
+                if self.queue.len() != before {
+                    self.cards.remove(&target);
+                    self.tried.remove(&target);
+                }
+                Task::none()
+            }
             MediaMsg::Done(tag, target, r) => {
                 if tag != self.tag {
                     return Task::none();
@@ -378,7 +404,7 @@ impl Media {
                 let scope = l.scope.clone();
                 self.lightbox = Some(Lightbox {
                     target: target.clone(),
-                    alt,
+                    alt: alt.map(|a| a.0),
                     image: None,
                     error: None,
                     path: String::new(),
@@ -411,7 +437,7 @@ impl Media {
                 }
                 Task::none()
             }
-            MediaMsg::SavePath(p) => {
+            MediaMsg::SavePath(text::Hidden(p)) => {
                 if let Some(lb) = self.lightbox.as_mut().filter(|lb| !lb.saving) {
                     lb.path = p.chars().take(PATH_CHARS).collect();
                     lb.note = None;
@@ -602,7 +628,12 @@ fn save(socket: &Path, identity: i64, scope: MediaScope, path: &Path) -> Result<
             .map_err(|e| Fail::Other(format!("Can't write the file: {e}")))?;
         offset += data.len() as u64;
         if chunk.eof || data.is_empty() {
-            return Ok(offset);
+            // A short export is a failure, never "Saved".
+            return if offset == chunk.total_size {
+                Ok(offset)
+            } else {
+                Err(Fail::Other("The export ended early.".into()))
+            };
         }
     })();
     if r.is_err() {
@@ -720,7 +751,10 @@ pub fn card<'a>(m: &'a Media, a: &'a Attach, place: Place, accent: Color) -> Ele
     let (w, h) = box_size(a.dim);
     let state = m.cards.get(&a.target);
     if let Some(Card::Shown(l)) = state {
-        let open = Message::Media(MediaMsg::Open(a.target.clone(), a.alt.clone()));
+        let open = Message::Media(MediaMsg::Open(
+            a.target.clone(),
+            a.alt.clone().map(text::Hidden),
+        ));
         return container(
             mouse_area(
                 image(l.handle.clone())
@@ -791,11 +825,14 @@ pub fn card<'a>(m: &'a Media, a: &'a Attach, place: Place, accent: Color) -> Ele
         .height(h)
         .clip(true)
         .style(well);
-    if state.is_none() && !m.tried.contains(&a.target) && a.auto(m.auto_on, place) {
+    let waiting = matches!(state, Some(Card::Busy(MediaFetchMode::Auto)));
+    let eligible = state.is_none() && !m.tried.contains(&a.target) && a.auto(m.auto_on, place);
+    if eligible || waiting {
         let target = a.target.clone();
         sensor(body)
             .delay(SEEN_DELAY)
             .on_show(move |_| Message::Media(MediaMsg::Seen(target.clone())))
+            .on_hide(Message::Media(MediaMsg::Unseen(a.target.clone())))
             .into()
     } else {
         body.into()
@@ -888,13 +925,13 @@ pub fn lightbox<'a>(m: &'a Media, accent: Color) -> Option<Element<'a, Message>>
         col = col.push(user(label(alt).size(t::BODY).line_height(t::LEADING)));
     }
     let save_on = lb.image.is_some() && !lb.saving;
-    let mut path = text_input("Save as: full path of a new file", &lb.path)
+    let mut path = text_input("Save as: full path of a new file (not encrypted)", &lb.path)
         .padding(t::S2)
         .size(t::META)
         .style(t::input(accent));
     if !lb.saving {
         path = path
-            .on_input(|s| Message::Media(MediaMsg::SavePath(s)))
+            .on_input(|s| Message::Media(MediaMsg::SavePath(text::Hidden(s))))
             .on_submit(Message::Media(MediaMsg::Save));
     }
     col = col.push(
@@ -943,7 +980,7 @@ pub fn lightbox<'a>(m: &'a Media, accent: Color) -> Option<Element<'a, Message>>
 
 /// Images chosen for a post or message, before upload. The file's own name is shown here
 /// only: it is never sent (DECISIONS 2026-12-03).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Picks {
     pub path: String,
     pub items: Vec<Pick>,
@@ -960,6 +997,14 @@ pub struct Pick {
     pub words: String,
 }
 
+impl std::fmt::Debug for Picks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Picks")
+            .field("items", &self.items)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for Pick {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pick")
@@ -970,9 +1015,9 @@ impl std::fmt::Debug for Pick {
 
 #[derive(Debug, Clone)]
 pub enum PickMsg {
-    Path(String),
+    Path(text::Hidden),
     Add,
-    Words(usize, String),
+    Words(usize, text::Hidden),
     Remove(usize),
 }
 
@@ -987,7 +1032,9 @@ pub enum Words {
 }
 
 pub const STRIP_NOTICE: &str = "Metadata is removed and the image is re-encoded before upload.";
-const WORDS_CHARS: usize = 500;
+/// The daemon's limits, in bytes: alt text (`imeta` `alt`) and a group image's name.
+const ALT_BYTES: usize = 1000;
+const NAME_BYTES: usize = 256;
 
 impl Picks {
     pub fn is_empty(&self) -> bool {
@@ -996,7 +1043,7 @@ impl Picks {
 
     pub fn update(&mut self, m: PickMsg, max: usize) {
         match m {
-            PickMsg::Path(p) => {
+            PickMsg::Path(text::Hidden(p)) => {
                 self.path = p.chars().take(PATH_CHARS).collect();
                 self.error = None;
             }
@@ -1015,9 +1062,9 @@ impl Picks {
                 }
                 Err(e) => self.error = Some(e.into()),
             },
-            PickMsg::Words(i, w) => {
+            PickMsg::Words(i, text::Hidden(w)) => {
                 if let Some(p) = self.items.get_mut(i) {
-                    p.words = w.chars().take(WORDS_CHARS).collect();
+                    p.words = text::cap_bytes(&w, ALT_BYTES);
                 }
             }
             PickMsg::Remove(i) => {
@@ -1091,7 +1138,7 @@ where
                 .style(t::input(accent))
                 .width(Length::FillPortion(3));
             if !busy {
-                field = field.on_input(move |s| wrap(PickMsg::Words(i, s)));
+                field = field.on_input(move |s| wrap(PickMsg::Words(i, text::Hidden(s))));
             }
             r = r.push(field);
         }
@@ -1111,7 +1158,7 @@ where
             .style(t::input(accent));
         if !busy {
             field = field
-                .on_input(move |s| wrap(PickMsg::Path(s)))
+                .on_input(move |s| wrap(PickMsg::Path(text::Hidden(s))))
                 .on_submit_maybe(can.then(|| wrap(PickMsg::Add)));
         }
         col = col.push(
@@ -1155,7 +1202,8 @@ pub fn staged_then<R: Send + 'static>(
         let mut c = connect(&socket)?;
         let mut ids = Vec::with_capacity(picks.len());
         for p in &picks {
-            let name = Some(p.words.trim().to_owned()).filter(|w| named && !w.is_empty());
+            let name = Some(text::cap_bytes(p.words.trim(), NAME_BYTES))
+                .filter(|w| named && !w.is_empty());
             ids.push(upload::stage(&mut c, identity, &p.path, name).map_err(stage_fail)?);
         }
         then(&mut c, ids)
@@ -1361,7 +1409,9 @@ mod tests {
             (false, Some("gore"), true, Followed, false),
             // Cached images cost no network: the daemon answers from its cache first.
             (true, None, false, Stranger, true),
-            (true, Some("gore"), false, Followed, true),
+            // A content warning gates even a cached image: every time, a click.
+            (true, Some("gore"), false, Followed, false),
+            (true, Some("gore"), true, Followed, false),
         ];
         for (cached, warning, on, place, want) in rows {
             assert_eq!(
@@ -1406,18 +1456,21 @@ mod tests {
             ("/nonexistent/x.jpg", "No file"),
             (dir.path().to_str().unwrap(), "not a file"),
         ] {
-            p.update(PickMsg::Path(path.into()), 1);
+            p.update(PickMsg::Path(text::Hidden(path.into())), 1);
             p.update(PickMsg::Add, 1);
             assert!(p.error.as_deref().unwrap().contains(why), "{path}");
             assert!(p.is_empty());
         }
         let empty = dir.path().join("empty.png");
         std::fs::write(&empty, b"").unwrap();
-        p.update(PickMsg::Path(empty.to_str().unwrap().into()), 1);
+        p.update(
+            PickMsg::Path(text::Hidden(empty.to_str().unwrap().into())),
+            1,
+        );
         p.update(PickMsg::Add, 1);
         assert!(p.is_empty());
 
-        p.update(PickMsg::Path(f.to_str().unwrap().into()), 1);
+        p.update(PickMsg::Path(text::Hidden(f.to_str().unwrap().into())), 1);
         p.update(PickMsg::Add, 1);
         assert_eq!(p.items.len(), 1);
         assert_eq!(p.items[0].shown, "IMG_20261201_143022.jpg");
@@ -1425,12 +1478,17 @@ mod tests {
         assert!(p.items[0].words.is_empty());
         assert!(!format!("{:?}", p.items[0]).contains("IMG_"));
         // One at most here.
-        p.update(PickMsg::Path(f.to_str().unwrap().into()), 1);
+        p.update(PickMsg::Path(text::Hidden(f.to_str().unwrap().into())), 1);
         p.update(PickMsg::Add, 1);
         assert_eq!(p.items.len(), 1);
         assert!(p.error.is_some());
-        p.update(PickMsg::Words(0, "x".repeat(WORDS_CHARS + 10)), 1);
-        assert_eq!(p.items[0].words.chars().count(), WORDS_CHARS);
+        // Capped in bytes, at a character boundary: "é" is two.
+        p.update(PickMsg::Words(0, text::Hidden("é".repeat(ALT_BYTES))), 1);
+        assert_eq!(p.items[0].words.len(), ALT_BYTES);
+        assert!(
+            !format!("{:?}", PickMsg::Words(0, text::Hidden("secret".into()))).contains("secret")
+        );
+        assert!(!format!("{p:?}").contains("IMG_"));
         p.update(PickMsg::Remove(0), 1);
         assert!(p.is_empty());
     }

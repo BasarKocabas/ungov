@@ -20,9 +20,9 @@ PoW, relay byte limits, history rule, invitation review, past groups and the 500
 simulation; public communities via NIP-72/22/56 with client-side moderation views, delta-based
 trusted-moderator overrides, followed-first vote ranking, Feed standing filters and bounded
 Oneshot fetch/discovery, `community.*` IPC/CLI and Communities tab). Phase 8 (media, section
-11.5, `docs/MEDIA_DESIGN.md` approved) is under way: tasks 1–5 done (onion Blossom server,
-image pipeline, encrypted cache, group/DM media, IPC/CLI); task 6 (UI) and task 7 (fuzzing,
-close) remain. Attachment names are never taken from local files. For any
+11.5, `docs/MEDIA_DESIGN.md` approved) is under way: tasks 1–6 done (onion Blossom server,
+image pipeline, encrypted cache, group/DM media, IPC/CLI, desktop UI in `ungov-app/src/media.rs`);
+task 7 (fuzzing, close) remains. Attachment names are never taken from local files. For any
 `ungov-app` design or UI code, invoke the `ungov-ui` skill first; it applies the UI safety
 rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where things stand.
 

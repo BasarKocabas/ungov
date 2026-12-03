@@ -109,6 +109,9 @@ pub struct Panel {
     pub banner: Look,
 }
 
+pub const UNOWNED_LOOK: &str = "The published picture or banner wasn't uploaded from this \
+     device, so it can't be kept from here. Choose \"Remove it\" or a new image, then save.";
+
 /// A profile picture or banner in the editor.
 #[derive(Default)]
 pub struct Look {
@@ -889,6 +892,11 @@ impl App {
                                 current: banner,
                                 ..Look::default()
                             };
+                        }
+                        // A picture published from another device can't be resent from
+                        // this one: say what to do instead of the daemon's words.
+                        Err(Fail::Other(m)) if m.contains("unknown or unowned media upload") => {
+                            p.error = Some(UNOWNED_LOOK.into());
                         }
                         Err(e) => p.error = Some(e.to_string()),
                     }
