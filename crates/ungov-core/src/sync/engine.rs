@@ -102,14 +102,29 @@ fn backoff(failures: u32) -> Duration {
     Duration::from_secs((2u64 << failures.min(8)).min(300))
 }
 
+/// Inbox reconnect backoff cap (Phase 8 §10): 90 s with jitter so a transient Arti onion-circuit
+/// failure does not stall DM or group-invite delivery for 10 minutes.
+const INBOX_BACKOFF_CAP_MS: u64 = 90_000;
+
+/// Exponential backoff starting at 2 s, capped at 90 s, with uniform `[75%, 100%]` jitter.
+fn inbox_backoff_with(failures: u32, rng: &mut impl FnMut() -> u64) -> Duration {
+    let base_ms = (2_000u64 << failures.min(6)).min(INBOX_BACKOFF_CAP_MS);
+    let spread = base_ms / 4;
+    let jitter = if spread > 0 { rng() % (spread + 1) } else { 0 };
+    Duration::from_millis(base_ms - spread + jitter)
+}
+
+type GroupSessionHandle = (AbortHandle, watch::Sender<Vec<[u8; 32]>>);
+
 pub struct Engine {
     tasks: JoinSet<()>,
     /// Running tasks per (identity, relay, read, write, inbox), so [`Engine::sync`] touches
     /// only what changed.
     running: HashMap<(i64, i64, bool, bool, bool), Vec<AbortHandle>>,
-    /// Groups sessions per (identity, relay, `h` tags followed there): one for each relay of
-    /// the identity's groups, restarted when its groups there change.
-    groups: HashMap<(i64, i64, Vec<[u8; 32]>), AbortHandle>,
+    /// Groups sessions per (identity, relay): one for each relay of the identity's groups.
+    /// Updating the `h` tags notifies the live session via `watch` to re-subscribe in place
+    /// instead of tearing down and rebuilding its Tor onion circuit (Phase 8 §10).
+    groups: HashMap<(i64, i64), GroupSessionHandle>,
     ctx: Arc<Ctx>,
 }
 
@@ -218,14 +233,11 @@ impl Engine {
             for (relay_id, (relay, mut hs)) in on {
                 hs.sort_unstable();
                 hs.dedup();
-                want_groups.insert(
-                    (identity.id, relay_id, hs.clone()),
-                    (identity.pubkey, relay, hs),
-                );
+                want_groups.insert((identity.id, relay_id), (identity.pubkey, relay, hs));
             }
         }
         drop(store);
-        self.groups.retain(|key, handle| {
+        self.groups.retain(|key, (handle, _)| {
             let keep = want_groups.contains_key(key);
             if !keep {
                 handle.abort();
@@ -233,9 +245,19 @@ impl Engine {
             keep
         });
         for (key, (pubkey, relay, hs)) in want_groups {
-            if !self.groups.contains_key(&key) {
-                let task = groups_task(self.ctx.clone(), key.0, pubkey, relay, hs);
-                self.groups.insert(key, self.tasks.spawn(task));
+            if let Some((_, tx)) = self.groups.get(&key) {
+                tx.send_if_modified(|cur| {
+                    if *cur != hs {
+                        *cur = hs;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            } else {
+                let (tx, rx) = watch::channel(hs);
+                let task = groups_task(self.ctx.clone(), key.0, pubkey, relay, rx);
+                self.groups.insert(key, (self.tasks.spawn(task), tx));
             }
         }
         let ctx = &self.ctx;
@@ -425,20 +447,34 @@ const GROUP_OVERLAP: u64 = 3_600;
 /// Largest kind 445 queued for MDK: Marmot's 2 MiB, what our relays accept (owner, 2026-11-30).
 const MAX_GROUP_EVENT: usize = ungov_proto::MAX_BIG_EVENT;
 
+/// Build the kind-445 `#h` filter and its sync-state hash for one Groups session.
+fn group_filter(hs: &[[u8; 32]]) -> (Filter, Vec<u8>) {
+    let h = SingleLetterTag::from_char('h').expect("a letter");
+    let filter = Filter::new()
+        .kind(KIND_GROUP_EVENT)
+        .custom_tags(h, hs.iter().map(|x| crate::vault::hex(x)));
+    let hash = filter_hash(&filter);
+    (filter, hash)
+}
+
 /// One identity's Groups session on one relay (guide 11.3, section 7): publishes its queued
 /// kind 445 events and follows `kinds:[445] #h:[its groups on this relay]`, handing what
-/// arrives to MDK through `mls_inbox`. Never answers `AUTH`. Restarted by [`Engine::sync`]
-/// when the set of groups changes.
+/// arrives to MDK through `mls_inbox`. Never answers `AUTH`. When [`Engine::sync`] updates the
+/// identity's groups on this relay, `hs_rx` notifies the live session to reconcile and
+/// re-subscribe in place over the existing WebSocket (Phase 8 §10).
 async fn groups_task(
     ctx: Arc<Ctx>,
     identity: i64,
     pubkey: PublicKey,
     relay: RelayRow,
-    hs: Vec<[u8; 32]>,
+    mut hs_rx: watch::Receiver<Vec<[u8; 32]>>,
 ) {
     let key = ctx.iso.key(identity, Class::Groups, &relay.url.to_string());
     let mut failures = 0;
     loop {
+        if hs_rx.borrow().is_empty() {
+            return;
+        }
         if let Ok(mut conn) = RelayConn::open(ctx.transport.as_ref(), &relay.url, &key).await {
             let _ = groups_session(
                 &ctx,
@@ -446,10 +482,13 @@ async fn groups_task(
                 identity,
                 pubkey,
                 &relay,
-                &hs,
+                &mut hs_rx,
                 &mut failures,
             )
             .await;
+            if hs_rx.borrow().is_empty() {
+                return;
+            }
         }
         let _ = lock(&ctx.store).relay_health(relay.id, false, now_ms() / 1000);
         sleep(backoff(failures)).await;
@@ -463,36 +502,19 @@ async fn groups_session(
     identity: i64,
     pubkey: PublicKey,
     relay: &RelayRow,
-    hs: &[[u8; 32]],
+    hs_rx: &mut watch::Receiver<Vec<[u8; 32]>>,
     failures: &mut u32,
 ) -> Result<(), ConnError> {
-    let h = SingleLetterTag::from_char('h').expect("a letter");
-    let filter = Filter::new()
-        .kind(KIND_GROUP_EVENT)
-        .custom_tags(h, hs.iter().map(|x| crate::vault::hex(x)));
-    let hash = filter_hash(&filter);
+    let mut hs = hs_rx.borrow_and_update().clone();
+    if hs.is_empty() {
+        return Ok(());
+    }
+    let (mut filter, mut hash) = group_filter(&hs);
+    let mut hs_updated = false;
     // Queue a group event for MDK and record it as received from this relay (the NIP-77 set);
     // one received already is skipped. `full`: MDK's queue refused it for room, so it is not
     // recorded (the next reconciliation asks again) and fetching stops for this pass.
     let full = std::sync::atomic::AtomicBool::new(false);
-    let take = |raw: &str| {
-        let Some(event) = group_event(raw, pubkey, hs) else {
-            return;
-        };
-        let mut s = lock(&ctx.store);
-        if s.group_seen(identity, relay.id, &event.id).unwrap_or(false) {
-            return;
-        }
-        let queued = s.mls_inbox_add(identity, &event).unwrap_or(false)
-            || s.mls_inbox_has(identity, &event.id).unwrap_or(false);
-        if !queued {
-            full.store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-        if let Some(h) = h_of(&event, hs) {
-            let _ = s.group_seen_add(identity, relay.id, &h, &event);
-        }
-    };
     let mut pruned_at = 0u64;
     // Work a pass left because the relay's request budget ran out, resumed by the next pass
     // rather than redone: windows still to reconcile, IDs found but not fetched, crowded
@@ -520,6 +542,39 @@ async fn groups_session(
         tokio::time::interval_at(tokio::time::Instant::now() + ctx.cfg.poll, ctx.cfg.poll);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if hs_updated || hs_rx.has_changed().unwrap_or(false) {
+            hs_updated = false;
+            hs = hs_rx.borrow_and_update().clone();
+            if hs.is_empty() {
+                return Ok(());
+            }
+            (filter, hash) = group_filter(&hs);
+            todo.clear();
+            need_left.clear();
+            crowded_left.clear();
+            page_cursor = None;
+            resume_at = None;
+            in_full = false;
+            next_full = tokio::time::Instant::now();
+        }
+        let take = |raw: &str| {
+            let Some(event) = group_event(raw, pubkey, &hs) else {
+                return;
+            };
+            let mut s = lock(&ctx.store);
+            if s.group_seen(identity, relay.id, &event.id).unwrap_or(false) {
+                return;
+            }
+            let queued = s.mls_inbox_add(identity, &event).unwrap_or(false)
+                || s.mls_inbox_has(identity, &event.id).unwrap_or(false);
+            if !queued {
+                full.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            if let Some(h) = h_of(&event, &hs) {
+                let _ = s.group_seen_add(identity, relay.id, &h, &event);
+            }
+        };
         // Publish only while no subscription is open: `RelayConn::publish` skips anything
         // but its `OK`. A pass never waits on the relay, so nothing due waits long behind one.
         while let Some(row) = due_row(ctx, Class::Groups, identity, relay.id) {
@@ -577,7 +632,7 @@ async fn groups_session(
                     identity,
                     relay,
                     &filter,
-                    hs,
+                    &hs,
                     &take,
                     &full,
                     (&mut todo, &mut need_left, &mut crowded_left),
@@ -695,6 +750,13 @@ async fn groups_session(
                     }
                     Err(e) => return Err(e),
                 },
+                changed = hs_rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    hs_updated = true;
+                    break;
+                }
                 _ = &mut timer => break,
                 _ = poll.tick() => {
                     // The subscription held a while: the relay is not refusing us any more.
@@ -1166,7 +1228,7 @@ async fn inbox_task(ctx: Arc<Ctx>, identity: i64, pubkey: PublicKey, relay: Rela
             }
             Err(_) => ctx.inbox_state(identity, relay.id, Some("unreachable".into())),
         }
-        sleep(backoff(failures)).await;
+        sleep(inbox_backoff_with(failures, &mut os_rng)).await;
         failures += 1;
     }
 }
@@ -1652,6 +1714,35 @@ mod tests {
         assert_eq!(backoff(0), Duration::from_secs(2));
         assert_eq!(backoff(3), Duration::from_secs(16));
         assert_eq!(backoff(20), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn inbox_backoff_caps_at_90s_with_jitter() {
+        let mut low = || 0u64;
+        let mut max_spread = || 500u64;
+        assert_eq!(
+            inbox_backoff_with(0, &mut low),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            inbox_backoff_with(0, &mut max_spread),
+            Duration::from_millis(2_000)
+        );
+        // Never exceeds 90 s cap regardless of failure count or RNG value.
+        for f in [5u32, 6, 7, 10, 20] {
+            for r in [0u64, 1, 7_777, 22_500, 999_999] {
+                let d = inbox_backoff_with(f, &mut || r);
+                assert!(d <= Duration::from_secs(90), "f={f} r={r} -> {d:?}");
+                assert!(d >= Duration::from_millis(48_000), "f={f} r={r} -> {d:?}");
+            }
+        }
+        // Distinct RNG values produce distinct jittered delays at the 90 s cap.
+        let a = inbox_backoff_with(10, &mut || 0);
+        let b = inbox_backoff_with(10, &mut || 11_250);
+        let c = inbox_backoff_with(10, &mut || 22_500);
+        assert_eq!(a, Duration::from_millis(67_500));
+        assert_eq!(b, Duration::from_millis(78_750));
+        assert_eq!(c, Duration::from_millis(90_000));
     }
 
     #[test]

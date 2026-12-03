@@ -82,6 +82,9 @@ pub struct NoteView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     pub notes: Vec<NoteView>,
+    /// Per-note opaque cursor (`"{created_at}.{rowid}"`), matching `notes` 1:1 so an IPC layer
+    /// that cuts a page on serialized JSON byte budget can still emit a valid `next` cursor.
+    pub cursors: Vec<String>,
     /// Pass back to get the next (older) page; `None` at the end.
     pub next: Option<String>,
 }
@@ -657,13 +660,19 @@ fn page(
     let (notes, cut) = within_budget(&rows, |(rowid, _, raw)| {
         view(store, identity, &me, *rowid, raw)
     })?;
+    let cursors: Vec<String> = rows
+        .iter()
+        .take(notes.len())
+        .map(|(rowid, at, _)| format!("{at}.{rowid}"))
+        .collect();
     let next = (cut || rows.len() == limit)
-        .then(|| {
-            rows.get(notes.len() - 1)
-                .map(|(rowid, at, _)| format!("{at}.{rowid}"))
-        })
+        .then(|| cursors.last().cloned())
         .flatten();
-    Ok(Page { notes, next })
+    Ok(Page {
+        notes,
+        cursors,
+        next,
+    })
 }
 
 /// Bytes of text one response may carry (content, names, abouts), so a page stays well under

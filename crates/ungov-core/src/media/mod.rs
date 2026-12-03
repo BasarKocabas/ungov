@@ -22,7 +22,7 @@ use ungov_proto::media::{
 };
 use ungov_proto::{OnionBlobUrl, OnionHttpBase};
 use ungov_transport::Transport;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use blossom::{
     BlobDescriptor, BlossomAuthMode, BlossomError, DEFAULT_UPLOAD_POW_BITS, HeadInfo,
@@ -423,18 +423,25 @@ pub fn build_public_candidates(
 // ============================================================================
 
 /// Raw image attachment staged by a caller for `group_send_media`.
+/// Zeroizes raw bytes and filename on drop (INV-3, §8.2).
 #[derive(Clone)]
 pub struct StagedAttachment {
     pub raw: Vec<u8>,
     pub filename: String,
 }
 
+impl Drop for StagedAttachment {
+    fn drop(&mut self) {
+        self.raw.zeroize();
+        self.filename.zeroize();
+    }
+}
+
 impl fmt::Debug for StagedAttachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StagedAttachment")
             .field("len", &self.raw.len())
-            .field("filename", &self.filename)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -602,8 +609,9 @@ pub async fn sanitize_group_attachments(
         )));
     }
     let mut out = Vec::with_capacity(attachments.len());
-    for att in attachments {
-        let clean = sanitize::sanitize_upload(att.raw, UploadPurpose::Post).await?;
+    for mut att in attachments {
+        let raw = std::mem::take(&mut att.raw);
+        let clean = sanitize::sanitize_upload(raw, UploadPurpose::Post).await?;
         let canonical_mime = canonicalize_marmot_media_type(&clean.mime)
             .map_err(|_| MediaError::Sanitize(SanitizeError::UnsupportedFormat))?;
         let filename = sanitize_filename(&att.filename, &canonical_mime);

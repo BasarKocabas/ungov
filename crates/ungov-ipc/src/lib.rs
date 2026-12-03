@@ -12,10 +12,31 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Longest line either side accepts, newline excluded.
 pub const MAX_LINE: usize = 1 << 20;
+/// Largest raw upload chunk per `media.upload_chunk` call (512 KiB → <= 684 KiB base64).
+pub const MAX_UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
+/// Largest raw export chunk per `media.read_chunk` call (512 KiB → <= 684 KiB base64).
+pub const MAX_READ_CHUNK_BYTES: usize = 512 * 1024;
+/// Maximum value allowed for `Settings::media_auto_fetch_max_bytes` (8 MiB, §8.3).
+pub const MAX_AUTO_FETCH_BYTES: u64 = 8 * 1024 * 1024;
+/// Default, minimum, and maximum per-identity encrypted media cache budget in MiB (§8.3).
+pub const DEFAULT_MEDIA_CACHE_MAX_MB: u32 = 256;
+pub const MIN_MEDIA_CACHE_MAX_MB: u32 = 16;
+pub const MAX_MEDIA_CACHE_MAX_MB: u32 = 4096;
+/// Allowed `max_dim` range for single-call `media.image` display rendering (§8.2).
+pub const MIN_DISPLAY_DIM: u32 = 64;
+pub const MAX_DISPLAY_DIM: u32 = 1024;
+
+fn default_media_cache_max_mb() -> u32 {
+    DEFAULT_MEDIA_CACHE_MAX_MB
+}
+
+fn default_note_kind() -> u16 {
+    1
+}
 
 /// Error codes: JSON-RPC's own, then the daemon's (-32000 and below).
 pub mod code {
@@ -217,13 +238,18 @@ pub struct KeyRef {
 pub struct DmSend {
     pub identity: i64,
     pub peer: String,
+    #[serde(default)]
     pub text: String,
+    /// Staged `upload_id` for a NIP-17 `kind:15` encrypted DM image (`text` must be empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<String>,
 }
 
 impl std::fmt::Debug for DmSend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DmSend")
             .field("identity", &self.identity)
+            .field("has_attachment", &self.attachment.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -236,7 +262,7 @@ pub struct DmRef {
     pub peer: String,
 }
 
-/// `profile.set`: kind 0 with only these two fields.
+/// `profile.set`: kind 0 with optional name, about, and verified onion picture/banner uploads.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileSet {
@@ -245,6 +271,10 @@ pub struct ProfileSet {
     pub name: Option<String>,
     #[serde(default)]
     pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<UploadRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<UploadRef>,
 }
 
 /// `follow.add|remove`, `mute.add|remove`: `npub`, hex or `nprofile`.
@@ -296,6 +326,9 @@ pub struct NotePublish {
     pub content: String,
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// Verified public onion image uploads (`<= 4`) attached via NIP-92 `imeta`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<UploadRef>,
 }
 
 /// `reaction.set`: like or unlike.
@@ -308,8 +341,8 @@ pub struct ReactionSet {
 }
 
 /// `settings.get` result and `settings.set` params: what `config.toml` holds that the UI may
-/// change. `settings.set` replaces all three at once.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// change. `settings.set` replaces all fields at once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub preset: Preset,
@@ -318,6 +351,28 @@ pub struct Settings {
     /// Cached events by others older than this are pruned; one of [`RETENTION_DAYS`].
     /// `None`: keep everything.
     pub retention_days: Option<u32>,
+    /// Max declared byte size for UI-view auto-fetch (`0` = click-to-load only, cap 8 MiB).
+    #[serde(default)]
+    pub media_auto_fetch_max_bytes: u64,
+    /// Explicit opt-in to stream sizeless Marmot group media up to `media_auto_fetch_max_bytes`.
+    #[serde(default)]
+    pub media_auto_fetch_group_stream: bool,
+    /// Per-identity encrypted media cache cap in MiB (`16..=4096`, default `256`).
+    #[serde(default = "default_media_cache_max_mb")]
+    pub media_cache_max_mb: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            preset: Preset::default(),
+            bridges: Vec::new(),
+            retention_days: None,
+            media_auto_fetch_max_bytes: 0,
+            media_auto_fetch_group_stream: false,
+            media_cache_max_mb: DEFAULT_MEDIA_CACHE_MAX_MB,
+        }
+    }
 }
 
 // Not derived: a censor who learns a bridge line blocks it, so it stays out of logs.
@@ -327,6 +382,15 @@ impl std::fmt::Debug for Settings {
             .field("preset", &self.preset)
             .field("bridges", &self.bridges.len())
             .field("retention_days", &self.retention_days)
+            .field(
+                "media_auto_fetch_max_bytes",
+                &self.media_auto_fetch_max_bytes,
+            )
+            .field(
+                "media_auto_fetch_group_stream",
+                &self.media_auto_fetch_group_stream,
+            )
+            .field("media_cache_max_mb", &self.media_cache_max_mb)
             .finish()
     }
 }
@@ -433,6 +497,9 @@ pub struct Author {
     pub npub: String,
     pub name: Option<String>,
     pub fingerprint: String,
+    /// Validated onion-only profile picture metadata from `kind:0`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Box<ProfileMediaInfo>>,
 }
 
 /// `profile.get`.
@@ -440,6 +507,9 @@ pub struct Author {
 pub struct ProfileInfo {
     pub author: Author,
     pub about: Option<String>,
+    /// Validated onion-only profile banner metadata from `kind:0`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<Box<ProfileMediaInfo>>,
 }
 
 /// One note with its counts. `*_followed` counts the identity's follows and itself;
@@ -447,9 +517,21 @@ pub struct ProfileInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     pub id: String,
+    /// Event kind (`1` = text note, `20` = NIP-68 picture post).
+    #[serde(default = "default_note_kind")]
+    pub kind: u16,
     pub author: Author,
     pub created_at: u64,
+    /// Optional NIP-68 `title` tag (untrusted text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional `content-warning` tag (untrusted text; never auto-fetched).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_warning: Option<String>,
     pub content: String,
+    /// Validated public onion media attachments from `event_media`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<MediaAttachmentInfo>,
     pub reply_to: Option<String>,
     pub root: Option<String>,
     pub likes_followed: u32,
@@ -511,6 +593,9 @@ pub struct DmInfo {
     /// Our sent messages: the peer's copy over the peer's inbox relays. `None` for received
     /// messages, and for sent ones from before delivery was tracked.
     pub delivery: Option<Delivery>,
+    /// NIP-17 `kind:15` encrypted image metadata (never decryption keys/nonces, INV-3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<DmMediaInfo>,
 }
 
 /// "Queued / sent to n relays" for a sent message (guide 12.3).
@@ -620,7 +705,12 @@ pub struct GroupSend {
     pub group: String,
     #[serde(default)]
     pub channel: Option<String>,
+    #[serde(default)]
     pub text: String,
+    /// Staged `upload_id`s (`<= 4`) from `media.upload_begin` / `media.upload_chunk` on this
+    /// IPC connection (encrypted and uploaded via `encrypted-media-v2` inside `ungov-core`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 impl std::fmt::Debug for GroupSend {
@@ -629,6 +719,7 @@ impl std::fmt::Debug for GroupSend {
             .field("identity", &self.identity)
             .field("group", &self.group)
             .field("channel", &self.channel)
+            .field("attachments", &self.attachments.len())
             .finish_non_exhaustive()
     }
 }
@@ -708,6 +799,12 @@ pub struct GroupInfo {
     /// links it. Shown under that workspace, not on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_of: Option<String>,
+    /// Onion Blossom servers from `0x800b` (`marmot.group.encrypted-media.v2`), empty if unset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_servers: Vec<String>,
+    /// Public metadata of the group's `0x8002` encrypted avatar (never keys/nonces), if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<GroupAvatarInfo>,
 }
 
 /// `group.review`: an invitation opened locally, not joined. `name` is the admins' choice.
@@ -805,6 +902,9 @@ pub struct GroupMessageInfo {
     /// Ours: the kind 445 over the group's relays. `None` for received messages, and for
     /// ours while MDK holds the send back (the group is settling a change).
     pub delivery: Option<Delivery>,
+    /// Marmot `encrypted-media-v2` attachments (metadata only; never keys/nonces, INV-3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<GroupMediaInfo>,
 }
 
 impl std::fmt::Debug for GroupMessageInfo {
@@ -943,6 +1043,9 @@ pub struct CommunityPostPublish {
     pub content: String,
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// Verified public onion image uploads (`<= 4`) attached via NIP-92 `imeta`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<UploadRef>,
 }
 
 /// `community.vote`: cast, change, or withdraw a `+` / `-` vote on a community post or reply.
@@ -1079,6 +1182,9 @@ pub struct CommunityPost {
     pub reported: bool,
     /// Our own posts: over our write relays. `None` for others' posts.
     pub delivery: Option<Delivery>,
+    /// Validated public onion media attachments from `event_media`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<MediaAttachmentInfo>,
 }
 
 /// `community.posts`.
@@ -1095,6 +1201,459 @@ pub struct CommunityThread {
     pub root: String,
     pub posts: Vec<CommunityPost>,
     pub more: bool,
+}
+
+// ---- media (phase 8, docs/MEDIA_DESIGN.md §8.2 & §8.3) ----
+
+/// Blossom upload auth policy per configured server (`ephemeral` default, INV-6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlossomAuthMode {
+    #[default]
+    Ephemeral,
+    Identity,
+}
+
+/// Target purpose for `media.upload_commit` (controls max dimension & compression).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadPurpose {
+    #[default]
+    Post,
+    Avatar,
+    Banner,
+}
+
+/// Whether `media.fetch` was explicitly clicked or triggered by UI-view auto-fetch (INV-4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaFetchMode {
+    #[default]
+    Explicit,
+    Auto,
+}
+
+/// Scoped cache key in `<data_dir>/media/<id>.db` — never an arbitrary URL or unscoped hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaScope {
+    Public { sha256: String },
+    Group { group: String, sha256: String },
+    GroupAvatar { group: String, sha256: String },
+    Dm { dm_id: String, sha256: String },
+}
+
+/// Local reference for `media.fetch` — never an arbitrary client-supplied URL (§8.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaFetchTarget {
+    EventAttachment {
+        event_id: String,
+        ord: u32,
+    },
+    ProfilePicture {
+        pubkey: String,
+    },
+    ProfileBanner {
+        pubkey: String,
+    },
+    GroupAttachment {
+        group: String,
+        message_id: String,
+        ord: u32,
+    },
+    GroupAvatar {
+        group: String,
+    },
+    DmAttachment {
+        rumor_id: String,
+    },
+}
+
+/// Reference to a blob previously uploaded by the active identity (`media_upload` verified).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadRef {
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+/// `media.server_add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaServerAdd {
+    pub identity: i64,
+    pub url: String,
+    #[serde(default)]
+    pub auth_mode: BlossomAuthMode,
+}
+
+/// `media.server_remove`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaServerRemove {
+    pub identity: i64,
+    pub url: String,
+}
+
+/// `media.upload_begin`: allocate a connection-scoped staged upload session.
+/// `Debug` omits `filename` (R-10, `docs/MEDIA_DESIGN.md` §2).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaUploadBegin {
+    pub identity: i64,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+impl std::fmt::Debug for MediaUploadBegin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaUploadBegin")
+            .field("identity", &self.identity)
+            .field("has_filename", &self.filename.is_some())
+            .finish()
+    }
+}
+
+/// `media.upload_chunk`: append one base64-encoded chunk (`<= 512 KiB` raw). `Debug` omits data
+/// and `Drop` zeroizes the base64 payload (INV-3, R-10).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaUploadChunk {
+    pub upload_id: String,
+    pub seq: u32,
+    pub data_b64: String,
+}
+
+impl Drop for MediaUploadChunk {
+    fn drop(&mut self) {
+        self.data_b64.zeroize();
+    }
+}
+
+impl std::fmt::Debug for MediaUploadChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaUploadChunk")
+            .field("upload_id", &self.upload_id)
+            .field("seq", &self.seq)
+            .field("data_b64_len", &self.data_b64.len())
+            .finish()
+    }
+}
+
+/// `media.upload_abort`: discard a staged upload session owned by this IPC connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaUploadAbort {
+    pub upload_id: String,
+}
+
+/// `media.upload_commit`: sanitize, strip metadata, re-encode, and upload a staged public image.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaUploadCommit {
+    pub identity: i64,
+    pub upload_id: String,
+    #[serde(default)]
+    pub purpose: UploadPurpose,
+}
+
+/// `picture.publish`: publish a NIP-68 (`kind:20`) picture post.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PicturePublish {
+    pub identity: i64,
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    pub images: Vec<UploadRef>,
+    #[serde(default)]
+    pub content_warning: Option<String>,
+}
+
+/// `media.fetch`: download, verify, decrypt (if private), and cache one local media target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaFetch {
+    pub identity: i64,
+    pub target: MediaFetchTarget,
+    #[serde(default)]
+    pub mode: MediaFetchMode,
+}
+
+/// `media.image`: single-call display render (`<= 600 KiB` raw, `max_dim` in `64..=1024`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaImageReq {
+    pub identity: i64,
+    pub scope: MediaScope,
+    pub max_dim: u32,
+}
+
+/// `media.read_chunk`: chunked full-resolution export of a verified cached blob (`<= 512 KiB`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReadChunk {
+    pub identity: i64,
+    pub scope: MediaScope,
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// `media.delete`: remove a public blob from local cache and uploaded Blossom servers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaDelete {
+    pub identity: i64,
+    pub sha256: String,
+}
+
+/// `group.media_servers_set`: admin-only update of a group's `0x800b` onion Blossom servers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMediaServersSet {
+    pub identity: i64,
+    pub group: String,
+    pub servers: Vec<String>,
+}
+
+/// `group.avatar_set`: admin-only set (`Some(upload_id)`) or clear (`None`) of `0x8002` avatar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupAvatarSet {
+    pub identity: i64,
+    pub group: String,
+    #[serde(default)]
+    pub upload_id: Option<String>,
+}
+
+/// One configured onion Blossom server (`media.server_list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaServerInfo {
+    pub url: String,
+    pub auth_mode: BlossomAuthMode,
+}
+
+/// `media.upload_begin` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaUploadStarted {
+    pub upload_id: String,
+}
+
+/// `media.upload_chunk` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaUploadAck {
+    pub received: u64,
+}
+
+/// Per-server non-fatal failure detail on multi-server upload/delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaServerError {
+    pub server: String,
+    pub reason: String,
+}
+
+/// `media.upload_commit` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaUploaded {
+    pub upload_ref: UploadRef,
+    pub sha256: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    pub mime: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_servers: Vec<MediaServerError>,
+}
+
+/// `media.fetch` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFetched {
+    pub scope: MediaScope,
+    pub plaintext_sha256: String,
+    pub mime: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    /// True when already present in `<data_dir>/media/<id>.db` (zero network traffic).
+    pub cached: bool,
+}
+
+/// `media.image` result: daemon-re-encoded PNG/JPEG guaranteed `<= 600 KiB` raw. `Debug` omits data.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaImage {
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub data_b64: String,
+}
+
+impl std::fmt::Debug for MediaImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaImage")
+            .field("mime", &self.mime)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("data_b64_len", &self.data_b64.len())
+            .finish()
+    }
+}
+
+/// `media.read_chunk` result. `Debug` omits data.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaChunk {
+    pub total_size: u64,
+    pub offset: u64,
+    pub mime: String,
+    pub plaintext_sha256: String,
+    pub eof: bool,
+    pub data_b64: String,
+}
+
+impl std::fmt::Debug for MediaChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaChunk")
+            .field("total_size", &self.total_size)
+            .field("offset", &self.offset)
+            .field("mime", &self.mime)
+            .field("plaintext_sha256", &self.plaintext_sha256)
+            .field("eof", &self.eof)
+            .field("data_b64_len", &self.data_b64.len())
+            .finish()
+    }
+}
+
+/// `media.delete` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaDeleted {
+    pub removed_servers: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_servers: Vec<MediaServerError>,
+}
+
+/// `media.cache_stats` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheStatsInfo {
+    pub entries: u64,
+    pub bytes: u64,
+    pub max_mb: u32,
+}
+
+/// `media.cache_clear` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCacheCleared {
+    pub removed: u64,
+}
+
+/// `group.media_servers_set` / `group.avatar_set` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupUpdateResult {
+    /// True if MDK held the commit back while the group settles an earlier change.
+    pub queued: bool,
+}
+
+/// Validated onion-only profile picture or banner metadata (`kind:0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileMediaInfo {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+/// Validated public onion media attachment (`kind:20`, `kind:1`, `kind:1111`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAttachmentInfo {
+    pub ord: u32,
+    pub url: String,
+    pub sha256: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+/// Public metadata of a group's `0x8002` encrypted Blossom avatar (never keys/nonces, INV-3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAvatarInfo {
+    pub image_hash: String,
+    pub mime: String,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+/// Marmot `encrypted-media-v2` attachment metadata (never keys/nonces, INV-3; `Debug` omits filename).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMediaInfo {
+    pub ord: u32,
+    pub locators: Vec<String>,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub mime: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim: Option<[u32; 2]>,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+impl std::fmt::Debug for GroupMediaInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupMediaInfo")
+            .field("ord", &self.ord)
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("mime", &self.mime)
+            .field("dim", &self.dim)
+            .field("cached", &self.cached)
+            .finish_non_exhaustive()
+    }
+}
+
+/// NIP-17 `kind:15` encrypted DM image metadata (never decryption keys/nonces, INV-3).
+/// `Debug` omits onion URLs and `plaintext_sha256` (R-10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmMediaInfo {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    pub ciphertext_sha256: String,
+    pub plaintext_sha256: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim: Option<[u32; 2]>,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+impl std::fmt::Debug for DmMediaInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmMediaInfo")
+            .field("ciphertext_sha256", &self.ciphertext_sha256)
+            .field("mime", &self.mime)
+            .field("size", &self.size)
+            .field("dim", &self.dim)
+            .field("cached", &self.cached)
+            .finish_non_exhaustive()
+    }
 }
 
 // ---- client ----
@@ -1263,6 +1822,7 @@ mod tests {
             identity: 1,
             peer: "npub1x".into(),
             text: "secret words".into(),
+            attachment: None,
         };
         let info = DmInfo {
             id: "ab".into(),
@@ -1271,6 +1831,7 @@ mod tests {
             text: "secret words".into(),
             truncated: false,
             delivery: None,
+            media: None,
         };
         assert!(!format!("{send:?}{info:?}").contains("secret"));
     }
@@ -1294,15 +1855,20 @@ mod tests {
             npub: "npub1".into(),
             name: Some("n".into()),
             fingerprint: "abcd ef01".into(),
+            picture: None,
         }
     }
 
     fn note() -> Note {
         Note {
             id: "i".into(),
+            kind: 1,
             author: author(),
             created_at: 1,
+            title: None,
+            content_warning: None,
             content: "c".into(),
+            media: Vec::new(),
             reply_to: Some("p".into()),
             root: Some("r".into()),
             likes_followed: 1,
@@ -1350,7 +1916,8 @@ mod tests {
             json!(RpcError::new(1, "m")),
             json!(ProfileInfo {
                 author: author(),
-                about: Some("a".into())
+                about: Some("a".into()),
+                banner: None,
             }),
             json!(Page {
                 notes: vec![note()],
@@ -1556,11 +2123,13 @@ mod tests {
                 npub: "npub1x".into(),
                 name: None,
                 fingerprint: "f".into(),
+                picture: None,
             },
             from_me: true,
             created_at: 5,
             text: "secret words".into(),
             delivery: None,
+            media: Vec::new(),
         };
         assert!(!format!("{m:?}").contains("secret"));
         let page = GroupMessages {
@@ -1632,6 +2201,7 @@ mod tests {
             npub: "npub1x".into(),
             name: Some("Alice".into()),
             fingerprint: "dead beef".into(),
+            picture: None,
         };
         let info = CommunityInfo {
             id: format!("34550:{}:rust", "a".repeat(64)),
@@ -1678,6 +2248,7 @@ mod tests {
                 sent: 1,
                 failed: 0,
             }),
+            media: Vec::new(),
         };
         let page = CommunityPage {
             posts: vec![post],
@@ -1687,5 +2258,186 @@ mod tests {
             serde_json::from_str::<CommunityPage>(&serde_json::to_string(&page).unwrap()).unwrap(),
             page
         );
+    }
+
+    #[test]
+    fn media_ipc_types_roundtrip_and_redact_debug() {
+        assert_eq!(
+            Settings::default().media_cache_max_mb,
+            DEFAULT_MEDIA_CACHE_MAX_MB
+        );
+        assert_eq!(Settings::default().media_auto_fetch_max_bytes, 0);
+        assert!(!Settings::default().media_auto_fetch_group_stream);
+
+        let begin = MediaUploadBegin {
+            identity: 1,
+            filename: Some("secret-passport.jpg".into()),
+        };
+        assert!(!format!("{begin:?}").contains("secret-passport"));
+
+        let dm_media = DmMediaInfo {
+            url: "http://secretblossom.onion/aa".into(),
+            fallbacks: vec!["http://secretfallback.onion/aa".into()],
+            ciphertext_sha256: "aa".repeat(32),
+            plaintext_sha256: "12345678".repeat(8),
+            mime: "image/jpeg".into(),
+            size: Some(456),
+            dim: Some([10, 10]),
+            cached: false,
+        };
+        let dm_dbg = format!("{dm_media:?}");
+        assert!(
+            !dm_dbg.contains("secretblossom")
+                && !dm_dbg.contains("secretfallback")
+                && !dm_dbg.contains("12345678"),
+            "{dm_dbg}"
+        );
+
+        let chunk = MediaUploadChunk {
+            upload_id: "00".repeat(16),
+            seq: 0,
+            data_b64: "SECRET_BASE64_PAYLOAD".into(),
+        };
+        assert!(!format!("{chunk:?}").contains("SECRET_BASE64"));
+
+        let img = MediaImage {
+            mime: "image/jpeg".into(),
+            width: 320,
+            height: 240,
+            data_b64: "SECRET_IMAGE_BYTES".into(),
+        };
+        assert!(!format!("{img:?}").contains("SECRET_IMAGE"));
+
+        let rchunk = MediaChunk {
+            total_size: 100,
+            offset: 0,
+            mime: "image/png".into(),
+            plaintext_sha256: "aa".repeat(32),
+            eof: true,
+            data_b64: "SECRET_EXPORT_BYTES".into(),
+        };
+        assert!(!format!("{rchunk:?}").contains("SECRET_EXPORT"));
+
+        let gm = GroupMediaInfo {
+            ord: 0,
+            locators: vec!["http://x.onion/aa".into()],
+            ciphertext_sha256: "aa".repeat(32),
+            plaintext_sha256: "bb".repeat(32),
+            mime: "image/png".into(),
+            filename: "secret-meeting.png".into(),
+            dim: Some([100, 100]),
+            cached: false,
+        };
+        assert!(!format!("{gm:?}").contains("secret-meeting"));
+
+        let req: MediaFetch = serde_json::from_str(
+            r#"{"identity":1,"target":{"kind":"group_attachment","group":"aa","message_id":"bb","ord":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(req.mode, MediaFetchMode::Explicit);
+        assert_eq!(
+            req.target,
+            MediaFetchTarget::GroupAttachment {
+                group: "aa".into(),
+                message_id: "bb".into(),
+                ord: 0,
+            }
+        );
+
+        let scope: MediaScope =
+            serde_json::from_str(r#"{"kind":"dm","dm_id":"cc","sha256":"dd"}"#).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MediaScope>(&serde_json::to_string(&scope).unwrap()).unwrap(),
+            scope
+        );
+
+        // No media result type carries secret/key/nonce fields (INV-3).
+        let media_results = [
+            json!(MediaServerInfo {
+                url: "http://x.onion".into(),
+                auth_mode: BlossomAuthMode::Ephemeral,
+            }),
+            json!(MediaUploadStarted {
+                upload_id: "aa".into(),
+            }),
+            json!(MediaUploadAck { received: 10 }),
+            json!(MediaUploaded {
+                upload_ref: UploadRef {
+                    sha256: "aa".repeat(32),
+                    alt: None,
+                },
+                sha256: "aa".repeat(32),
+                url: "http://x.onion/aa".into(),
+                fallbacks: vec![],
+                mime: "image/jpeg".into(),
+                size: 123,
+                width: 10,
+                height: 10,
+                failed_servers: vec![],
+            }),
+            json!(MediaFetched {
+                scope: MediaScope::Public {
+                    sha256: "aa".repeat(32),
+                },
+                plaintext_sha256: "aa".repeat(32),
+                mime: "image/jpeg".into(),
+                size: 123,
+                width: 10,
+                height: 10,
+                cached: true,
+            }),
+            json!(img),
+            json!(rchunk),
+            json!(MediaDeleted {
+                removed_servers: 1,
+                failed_servers: vec![],
+            }),
+            json!(MediaCacheStatsInfo {
+                entries: 1,
+                bytes: 123,
+                max_mb: 256,
+            }),
+            json!(MediaCacheCleared { removed: 1 }),
+            json!(GroupUpdateResult { queued: false }),
+            json!(GroupAvatarInfo {
+                image_hash: "aa".repeat(32),
+                mime: "image/png".into(),
+                cached: false,
+            }),
+            json!(gm),
+            json!(DmMediaInfo {
+                url: "http://x.onion/aa".into(),
+                fallbacks: vec![],
+                ciphertext_sha256: "aa".repeat(32),
+                plaintext_sha256: "bb".repeat(32),
+                mime: "image/jpeg".into(),
+                size: Some(456),
+                dim: Some([10, 10]),
+                cached: false,
+            }),
+        ];
+        fn check_keys(v: &serde_json::Value) {
+            if let Some(map) = v.as_object() {
+                for (k, val) in map {
+                    let kl = k.to_lowercase();
+                    assert!(
+                        !kl.contains("secret")
+                            && !kl.contains("nonce")
+                            && !kl.contains("file_key")
+                            && !kl.contains("image_key")
+                            && !kl.contains("decryption_key"),
+                        "unexpected secret key {k:?}"
+                    );
+                    check_keys(val);
+                }
+            } else if let Some(arr) = v.as_array() {
+                for item in arr {
+                    check_keys(item);
+                }
+            }
+        }
+        for v in media_results {
+            check_keys(&v);
+        }
     }
 }

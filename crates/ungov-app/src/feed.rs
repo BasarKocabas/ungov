@@ -707,6 +707,7 @@ impl App {
                     identity,
                     content,
                     reply_to,
+                    attachments: Vec::new(),
                 };
                 // Proof of work: on a connection of its own.
                 Task::perform(

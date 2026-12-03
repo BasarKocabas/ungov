@@ -1201,6 +1201,7 @@ impl App {
                     identity,
                     peer: contact.clone(),
                     text: text.0.clone(),
+                    attachment: None,
                 };
                 // Finding the inbox over Tor and the proof of work can take tens of seconds: a
                 // connection of its own keeps other calls from waiting behind it.
@@ -1647,6 +1648,8 @@ impl App {
                                 identity: info.id,
                                 name: Some(name),
                                 about: None,
+                                picture: None,
+                                banner: None,
                             };
                             // Mines its proof of work: a connection of its own.
                             alone::<_, serde::de::IgnoredAny>(socket, "profile.set", p)
@@ -2425,6 +2428,7 @@ mod tests {
                 npub: "npub1bob".into(),
                 name: Some("bob".into()),
                 fingerprint: "1a2b 3c4d".into(),
+                picture: None,
             },
             messages: vec![],
             more: false,
@@ -2685,13 +2689,18 @@ mod tests {
     fn ipc_note(id: &str, author: &str, reply_to: Option<&str>) -> ungov_ipc::Note {
         ungov_ipc::Note {
             id: id.into(),
+            kind: 1,
             author: ungov_ipc::Author {
                 npub: author.into(),
                 name: None,
                 fingerprint: "abcd ef01".into(),
+                picture: None,
             },
             created_at: 1,
+            title: None,
+            content_warning: None,
             content: "hi".into(),
+            media: Vec::new(),
             reply_to: reply_to.map(Into::into),
             root: None,
             likes_followed: 0,
@@ -3382,6 +3391,7 @@ mod tests {
             npub: npub.into(),
             name: Some(name.into()),
             fingerprint: "abcd ef01".into(),
+            picture: None,
         };
         let _ = app.update(f(feed::FeedMsg::OpenFollowing));
         let first = match &home(&app).feed.view {
@@ -4088,8 +4098,10 @@ mod tests {
                 npub: "npub11".into(),
                 name: Some("Me".into()),
                 fingerprint: "abcd ef01".into(),
+                picture: None,
             },
             about: Some("Hello".into()),
+            banner: None,
         };
         // For another identity: ignored.
         let _ = app.update(id_msg(ident::IdentMsg::Profile(0, 2, Ok(prof.clone()))));
@@ -4149,8 +4161,10 @@ mod tests {
                 npub: "npub11".into(),
                 name: Some("Me\u{202e}gnp".into()),
                 fingerprint: "abcd ef01".into(),
+                picture: None,
             },
             about: None,
+            banner: None,
         };
         let _ = app.update(id_msg(ident::IdentMsg::Profile(0, 1, Ok(info))));
         assert!(

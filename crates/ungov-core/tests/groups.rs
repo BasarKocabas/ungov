@@ -1287,3 +1287,84 @@ async fn junk_around_a_commit(max_neg: Option<usize>, older: u64, reqs: Option<u
         a.group_epoch(alice.id, &group).unwrap()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_resubscribe_in_place_without_reconnecting() {
+    let net = Net::with(1, |cfg| {
+        cfg.pow.kind.insert(1059, 8);
+    })
+    .await;
+    let da = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let (mut a, alice) = member(&net, da.path(), "alice").await;
+    let (mut b, bob) = member(&net, db.path(), "bob").await;
+
+    let g1 = a
+        .group_create(
+            alice.id,
+            "first",
+            HistoryRule::Keep,
+            &[b.share(bob.id).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, g1);
+    a.group_send(alice.id, &g1, None, "hello g1").await.unwrap();
+    settle(&mut [&mut a, &mut b], "bob gets g1", |cs| {
+        has(cs[1], &bob, &g1, "hello g1")
+    })
+    .await;
+
+    let group_conns = |net: &Net| {
+        net.relays[0]
+            .conns()
+            .iter()
+            .filter(|c| {
+                c.filters.iter().any(|f| {
+                    f.kinds
+                        .as_ref()
+                        .is_some_and(|k| k.contains(&nostr::event::Kind::Custom(445)))
+                })
+            })
+            .count()
+    };
+    let conns_before = group_conns(&net);
+    assert_eq!(
+        conns_before, 2,
+        "one Groups connection each for alice and bob"
+    );
+
+    // Wait for Bob's replacement key package to reach the relay before creating group 2.
+    wait_until("bob replacement key package published", || {
+        let s = b.store().unwrap();
+        let relay = s.relays(bob.id).unwrap()[0].id;
+        s.outbox_pending(bob.id, "identity", relay)
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+
+    // Join a second group on the same relay: both members must update `#h` in place over
+    // their existing Groups WebSocket without opening a new connection (Phase 8 §10).
+    let g2 = a
+        .group_create(
+            alice.id,
+            "second",
+            HistoryRule::Keep,
+            &[b.share(bob.id).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(accept_one(&a, &mut b, &bob).await, g2);
+    a.group_send(alice.id, &g2, None, "hello g2").await.unwrap();
+    settle(&mut [&mut a, &mut b], "bob gets g2", |cs| {
+        has(cs[1], &bob, &g2, "hello g2")
+    })
+    .await;
+
+    assert_eq!(
+        group_conns(&net),
+        conns_before,
+        "Groups sessions re-subscribed in place without reconnecting"
+    );
+}

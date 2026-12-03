@@ -701,6 +701,7 @@ impl App {
                     group: group.to_owned(),
                     channel: channel.map(str::to_owned),
                     text: text.0.clone(),
+                    attachments: Vec::new(),
                 };
                 Task::perform(call(&conn, "group.send", params), move |r| {
                     Message::Groups(GroupMsg::Sent(identity, place.clone(), text.clone(), r))
@@ -2552,6 +2553,7 @@ mod tests {
             npub: npub.into(),
             name: Some(name.into()),
             fingerprint: "1234 5678".into(),
+            picture: None,
         }
     }
 
@@ -2566,6 +2568,8 @@ mod tests {
             rule_changed: false,
             broken: false,
             channel_of: None,
+            media_servers: Vec::new(),
+            avatar: None,
         }
     }
 
@@ -2596,6 +2600,7 @@ mod tests {
             created_at: 1,
             text: text.into(),
             delivery: None,
+            media: Vec::new(),
         }
     }
 
@@ -2815,11 +2820,13 @@ mod review_fixes {
                 npub: "npub1b".into(),
                 name: None,
                 fingerprint: "f".into(),
+                picture: None,
             },
             from_me: false,
             created_at: 1,
             text: id.into(),
             delivery: None,
+            media: Vec::new(),
         }
     }
 

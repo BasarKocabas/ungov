@@ -997,6 +997,7 @@ impl App {
                     community: selected,
                     content: text,
                     reply_to: None,
+                    attachments: Vec::new(),
                 };
                 Task::perform(alone(socket, "community.post", params), move |r| {
                     cm(CommunityMsg::Posted(identity, epoch, r))
@@ -1308,6 +1309,7 @@ impl App {
                     community: selected,
                     content: text,
                     reply_to: Some(reply_to),
+                    attachments: Vec::new(),
                 };
                 Task::perform(alone(socket, "community.post", params), move |r| {
                     cm(CommunityMsg::Replied(identity, epoch, post_id.clone(), r))
@@ -2563,6 +2565,7 @@ mod tests {
             npub: npub.into(),
             name: name.map(Into::into),
             fingerprint: fp.into(),
+            picture: None,
         }
     }
 
@@ -2608,6 +2611,7 @@ mod tests {
             approved: true,
             reported: false,
             delivery: None,
+            media: Vec::new(),
         });
         assert!(!post.content.contains('\u{202E}'));
         assert!(post.content.lines().count() <= NOTE_LINES);

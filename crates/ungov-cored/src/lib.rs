@@ -4,12 +4,14 @@
 //! the transport; `vault.lock` stops sync, closes the database and drops the transport, so a
 //! locked daemon has no Tor client and no relay connection (guide 10.2).
 
+mod media;
+
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nostr::event::EventId;
 use nostr::key::PublicKey;
@@ -35,14 +37,16 @@ use ungov_ipc::{
     CommunityDetail, CommunityDiscover, CommunityInfo, CommunityModeratorSet, CommunityPage,
     CommunityPost, CommunityPostPublish, CommunityPosts, CommunityRef, CommunityReport,
     CommunityThread, CommunityThreadRef, CommunityViewSet, CommunityVote, Contact, Conversation,
-    ConversationInfo, Conversations, Delivery, DmInfo, DmRef, DmSend, EventRef, FeedPage, Followed,
-    GroupCreate, GroupCreated, GroupInfo, GroupMember, GroupMembers, GroupMessageInfo,
-    GroupMessages, GroupPage, GroupRef, GroupReview, GroupSend, Groups, HistoryRule,
+    ConversationInfo, Conversations, DEFAULT_MEDIA_CACHE_MAX_MB, Delivery, DmInfo, DmRef, DmSend,
+    EventRef, FeedPage, Followed, GroupCreate, GroupCreated, GroupInfo, GroupMember, GroupMembers,
+    GroupMessageInfo, GroupMessages, GroupPage, GroupRef, GroupReview, Groups, HistoryRule,
     IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityInfo, IdentityRef,
-    InviteInfo, InviteRef, Invites, KeyRef, MAX_LINE, Members, ModerationView, Network, Note,
-    NotePublish, Page, PassParams, PastGroupInfo, PastGroups, ProfileInfo, ProfileSet, Published,
-    RETENTION_DAYS, ReactionSet, RelayAdd, RelayInfo, RelayRef, ReportReason, Request, RpcError,
-    Settings, Shared, Status, ThreadView, VaultState, Vote, code,
+    InviteInfo, InviteRef, Invites, KeyRef, MAX_AUTO_FETCH_BYTES, MAX_LINE, MAX_MEDIA_CACHE_MAX_MB,
+    MIN_MEDIA_CACHE_MAX_MB, MediaUploadAbort, MediaUploadAck, MediaUploadBegin, MediaUploadChunk,
+    MediaUploadStarted, Members, ModerationView, Network, Note, NotePublish, Page, PassParams,
+    PastGroupInfo, PastGroups, ProfileInfo, ProfileSet, Published, RETENTION_DAYS, ReactionSet,
+    RelayAdd, RelayInfo, RelayRef, ReportReason, Request, RpcError, Settings, Shared, Status,
+    ThreadView, VaultState, Vote, code,
 };
 use ungov_proto::OnionUrl;
 use ungov_proto::policy::Preset;
@@ -59,6 +63,8 @@ const RELAY_FAILURE_WINDOW_MS: u64 = 7 * 86_400 * 1000;
 /// definitions/posts (e.g. control-char escaping or many relays) never exceed `MAX_LINE` (INV-5).
 const MAX_COMMUNITY_LIST: usize = 200;
 const MAX_COMMUNITY_JSON: usize = 512 * 1024;
+/// Serialized JSON cap for note/DM/group-message pages with media attachments (< `MAX_LINE`).
+const MAX_PAGE_JSON: usize = 768 * 1024;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -105,6 +111,13 @@ pub struct Daemon {
     /// Identities whose key package is being prepared or mined (`Daemon::key_package`): one
     /// at a time, so two never go out in two slots, which would look like two devices.
     key_packages: std::sync::Mutex<std::collections::HashSet<i64>>,
+    /// Bumped on `vault.lock`, `vault.wipe`, and shutdown to abort in-flight off-lock media
+    /// requests immediately so zero network I/O survives lock (guide 10.2, §8.2).
+    pub(crate) lock_gen: watch::Sender<u64>,
+    /// Monotonic IPC connection IDs for scoping staged upload sessions.
+    next_conn_id: AtomicU64,
+    /// Bounded, zeroized staged upload sessions scoped by `(conn_id, identity)`.
+    pub(crate) uploads: media::UploadPool,
 }
 
 /// What the connection does once a reply is written.
@@ -193,6 +206,23 @@ pub struct Config {
     /// Unset: keep everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
+    /// Max declared image size in bytes for UI-view auto-fetch (`0` = click-to-load only, cap 8 MiB).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub media_auto_fetch_max_bytes: u64,
+    /// Explicit opt-in to stream sizeless Marmot group media up to `media_auto_fetch_max_bytes`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_auto_fetch_group_stream: bool,
+    /// Per-identity encrypted media cache budget in MiB (`16..=4096`; unset = 256 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_cache_max_mb: Option<u32>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 // Not derived: a censor who learns a bridge line blocks it, so it stays out of logs.
@@ -204,18 +234,44 @@ impl std::fmt::Debug for Config {
             .field("transports", &self.transports)
             .field("pow_bits", &self.pow_bits)
             .field("retention_days", &self.retention_days)
+            .field(
+                "media_auto_fetch_max_bytes",
+                &self.media_auto_fetch_max_bytes,
+            )
+            .field(
+                "media_auto_fetch_group_stream",
+                &self.media_auto_fetch_group_stream,
+            )
+            .field("media_cache_max_mb", &self.media_cache_max_mb)
             .finish()
     }
 }
 
 impl Config {
-    /// The publishing policy; also refuses a retention the UI could not show.
+    /// Effective per-identity encrypted media cache cap in MiB.
+    pub fn media_cache_mb(&self) -> u32 {
+        self.media_cache_max_mb
+            .unwrap_or(DEFAULT_MEDIA_CACHE_MAX_MB)
+    }
+
+    /// The publishing policy; also refuses out-of-range retention or media settings.
     pub fn policy(&self) -> Result<ungov_core::Policy, String> {
         if self
             .retention_days
             .is_some_and(|d| !RETENTION_DAYS.contains(&d))
         {
             return Err("retention_days must be 30, 90 or 365".into());
+        }
+        if self.media_auto_fetch_max_bytes > MAX_AUTO_FETCH_BYTES {
+            return Err(format!(
+                "media_auto_fetch_max_bytes must be at most {MAX_AUTO_FETCH_BYTES}"
+            ));
+        }
+        let cache_mb = self.media_cache_mb();
+        if !(MIN_MEDIA_CACHE_MAX_MB..=MAX_MEDIA_CACHE_MAX_MB).contains(&cache_mb) {
+            return Err(format!(
+                "media_cache_max_mb must be between {MIN_MEDIA_CACHE_MAX_MB} and {MAX_MEDIA_CACHE_MAX_MB}"
+            ));
         }
         let min = ungov_core::ingest::LOCAL_MIN_POW;
         let pow_bits = self.pow_bits.unwrap_or(min);
@@ -297,6 +353,7 @@ fn rpc(e: Error) -> RpcError {
         | Error::NotYours
         | Error::WasDeleted
         | Error::Invalid(_) => RpcError::new(code::INVALID, e.to_string()),
+        Error::Media(m) => media::media_rpc(m),
         e => {
             tracing::warn!(error = %e, "request failed");
             err(code::INTERNAL, "internal error")
@@ -321,6 +378,7 @@ impl Daemon {
                 .policy()
                 .map_err(|_| Error::Invalid("invalid config"))?,
         );
+        core.set_media_cache_max_mb(opts.config.media_cache_mb())?;
         let config = opts.config.clone();
         Ok(Arc::new(Self {
             opts,
@@ -336,6 +394,9 @@ impl Daemon {
             bump: watch::Sender::new(0),
             welcomes: watch::Sender::new(0),
             key_packages: Default::default(),
+            lock_gen: watch::Sender::new(0),
+            next_conn_id: AtomicU64::new(1),
+            uploads: media::UploadPool::default(),
         }))
     }
 
@@ -386,8 +447,15 @@ impl Daemon {
     }
 
     /// Lock: stop sync, close the database, drop the transport.
+    /// Abort every in-flight off-lock media request and wipe all staged uploads (guide 10.2).
+    fn cancel_inflight(&self) {
+        self.lock_gen.send_modify(|n| *n = n.wrapping_add(1));
+        self.uploads.clear_all();
+    }
+
     pub async fn shutdown(&self) {
         let mut s = self.state.lock().await;
+        self.cancel_inflight();
         s.core.lock().await;
         s.transport = None;
     }
@@ -398,6 +466,14 @@ impl Daemon {
             Ok(c) if c.uid() == self.opts.own_uid => {}
             _ => return,
         }
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        struct ConnCleanup<'a>(&'a Daemon, u64);
+        impl Drop for ConnCleanup<'_> {
+            fn drop(&mut self) {
+                self.0.uploads.clear_connection(self.1);
+            }
+        }
+        let _cleanup = ConnCleanup(&self, conn_id);
         let (mut r, mut w) = stream.into_split();
         // Lines carry passphrases. No `BufReader` (its buffer is never wiped); bytes only ever
         // live in `Zeroizing` buffers, and growing copies into a new one instead of reallocating.
@@ -427,7 +503,7 @@ impl Daemon {
             // Shifts the rest down in place; the spare capacity is wiped when `pending` drops.
             pending.drain(..=pos);
             let mut after = After::Reply;
-            let reply = self.handle(&line, &mut after).await;
+            let reply = self.handle(conn_id, &line, &mut after).await;
             let sent = w.write_all(format!("{reply}\n").as_bytes()).await;
             match after {
                 // Only the connection that wiped: its reply is written before the daemon exits.
@@ -441,7 +517,8 @@ impl Daemon {
                         return;
                     }
                     // The read buffers may hold an earlier passphrase: gone before a
-                    // subscription that can last for days.
+                    // subscription that can last for days. Drop any staged uploads too.
+                    self.uploads.clear_connection(conn_id);
                     drop((pending, chunk, line));
                     return self.notify(r, w, watch).await;
                 }
@@ -497,7 +574,7 @@ impl Daemon {
     }
 
     /// One request line to one response line.
-    async fn handle(self: &Arc<Self>, line: &[u8], after: &mut After) -> String {
+    async fn handle(self: &Arc<Self>, conn_id: u64, line: &[u8], after: &mut After) -> String {
         let Ok(text) = std::str::from_utf8(line) else {
             return ungov_ipc::response_line::<()>(None, Err(err(code::PARSE, "not UTF-8")));
         };
@@ -514,7 +591,7 @@ impl Daemon {
         let result = if req.jsonrpc != "2.0" {
             Err(err(code::INVALID_REQUEST, "jsonrpc must be 2.0"))
         } else {
-            self.call(req.method, req.params, after).await
+            self.call(conn_id, req.method, req.params, after).await
         };
         let line = ungov_ipc::response_line(Some(req.id), result);
         if line.len() > MAX_LINE {
@@ -526,6 +603,7 @@ impl Daemon {
 
     async fn call(
         self: &Arc<Self>,
+        conn_id: u64,
         method: &str,
         p: Option<&RawValue>,
         after: &mut After,
@@ -536,7 +614,7 @@ impl Daemon {
                 "all data was deleted; the daemon is exiting",
             ));
         }
-        if let Some(r) = self.call_unlocked(method, p).await {
+        if let Some(r) = self.call_unlocked(conn_id, method, p).await {
             return r;
         }
         // Declared first, so it bumps after the lock below is released.
@@ -592,6 +670,7 @@ impl Daemon {
                 json(())
             }
             "vault.lock" => {
+                self.cancel_inflight();
                 s.core.lock().await;
                 s.transport = None;
                 s.tor_error = None;
@@ -600,6 +679,7 @@ impl Daemon {
             "vault.wipe" => {
                 let p: PassParams = params(p)?;
                 block_in_place(|| s.core.check_passphrase(&p.passphrase.0)).map_err(rpc)?;
+                self.cancel_inflight();
                 s.core.lock().await;
                 s.transport = None;
                 // From here on nothing this daemon holds is valid: it exits after replying,
@@ -624,6 +704,9 @@ impl Daemon {
                 preset: s.config.preset,
                 bridges: s.config.bridges.clone(),
                 retention_days: s.config.retention_days,
+                media_auto_fetch_max_bytes: s.config.media_auto_fetch_max_bytes,
+                media_auto_fetch_group_stream: s.config.media_auto_fetch_group_stream,
+                media_cache_max_mb: s.config.media_cache_mb(),
             }),
             "settings.set" => {
                 let p: Settings = params(p)?;
@@ -665,6 +748,10 @@ impl Daemon {
             "identity.delete" => {
                 let p: IdentityDelete = params(p)?;
                 block_in_place(|| s.core.delete_identity(p.id, &p.passphrase.0)).map_err(rpc)?;
+                self.uploads.clear_identity(p.id);
+                // Cancel any in-flight off-lock media fetch/upload that was started for the
+                // deleted identity before its passphrase was verified.
+                self.lock_gen.send_modify(|n| *n = n.wrapping_add(1));
                 json(())
             }
             "relay.list" => {
@@ -732,6 +819,10 @@ impl Daemon {
                 json(ProfileInfo {
                     author: author(&prof.author),
                     about: prof.about,
+                    banner: prof
+                        .banner
+                        .as_ref()
+                        .map(|pm| Box::new(media::profile_media_out(None, None, pm))),
                 })
             }
             "follow.list" | "mute.list" => {
@@ -780,21 +871,39 @@ impl Daemon {
             "dm.list" => {
                 let p: DmRef = params(p)?;
                 let (peer, _) = social::parse_contact(&p.peer).map_err(rpc)?;
-                let (messages, more) = s.core.dm_list(p.identity, &peer).map_err(rpc)?;
+                let (messages, mut more) = s.core.dm_list(p.identity, &peer).map_err(rpc)?;
                 let peer = s.core.profile(&peer).map_err(rpc)?;
+                let mut kept = Vec::with_capacity(messages.len());
+                let mut json_bytes = 0usize;
+                for m in messages.into_iter().rev() {
+                    let media_info = m
+                        .media
+                        .as_ref()
+                        .map(|att| media::dm_media_out(&s.core, p.identity, &m.rumor_id, att));
+                    let item = DmInfo {
+                        id: m.rumor_id.to_hex(),
+                        from_me: m.state == "sent",
+                        created_at: m.created_at,
+                        text: m.content,
+                        truncated: m.truncated,
+                        delivery: m.delivery.map(delivery),
+                        media: media_info,
+                    };
+                    let bytes = serde_json::to_string(&item)
+                        .map_err(|_| err(code::INTERNAL, "internal error"))?
+                        .len()
+                        + 1;
+                    if !kept.is_empty() && json_bytes + bytes > MAX_PAGE_JSON {
+                        more = true;
+                        break;
+                    }
+                    json_bytes += bytes;
+                    kept.push(item);
+                }
+                kept.reverse();
                 json(Conversation {
-                    peer: author(&peer.author),
-                    messages: messages
-                        .into_iter()
-                        .map(|m| DmInfo {
-                            id: m.rumor_id.to_hex(),
-                            from_me: m.state == "sent",
-                            created_at: m.created_at,
-                            text: m.content,
-                            truncated: m.truncated,
-                            delivery: m.delivery.map(delivery),
-                        })
-                        .collect(),
+                    peer: author_for(&s.core, p.identity, &peer.author),
+                    messages: kept,
                     more,
                 })
             }
@@ -850,16 +959,29 @@ impl Daemon {
                 json(Groups {
                     groups: groups
                         .into_iter()
-                        .map(|g| GroupInfo {
-                            channel_of: channel_of.get(&g.group_id).cloned(),
-                            id: hex(&g.group_id),
-                            admin: g.admins.contains(&me),
-                            members: g.members.len() as u32,
-                            name: g.name,
-                            epoch: g.epoch,
-                            history: rule_out(g.history),
-                            rule_changed: g.rule_changed,
-                            broken: g.broken,
+                        .map(|g| {
+                            let id = hex(&g.group_id);
+                            let avatar = g
+                                .avatar
+                                .as_ref()
+                                .map(|av| media::group_avatar_out(&s.core, p.identity, &id, av));
+                            GroupInfo {
+                                channel_of: channel_of.get(&g.group_id).cloned(),
+                                id,
+                                admin: g.admins.contains(&me),
+                                members: g.members.len() as u32,
+                                name: g.name,
+                                epoch: g.epoch,
+                                history: rule_out(g.history),
+                                rule_changed: g.rule_changed,
+                                broken: g.broken,
+                                media_servers: g
+                                    .media_servers
+                                    .into_iter()
+                                    .map(|u| u.to_string())
+                                    .collect(),
+                                avatar,
+                            }
                         })
                         .collect(),
                 })
@@ -908,11 +1030,12 @@ impl Daemon {
             "group.messages" => {
                 let p: GroupPage = params(p)?;
                 let gid = group_id(&p.group)?;
+                let gid_hex = hex(&gid);
                 let me = s.core.store().map_err(rpc)?.identity_pubkey(p.identity);
                 let me = me.map_err(rpc)?;
                 let limit = p.limit.unwrap_or(100) as usize;
                 let before = p.before.as_deref().map(cursor_parse).transpose()?;
-                let (list, more) = s
+                let (list, mut more) = s
                     .core
                     .group_messages(
                         p.identity,
@@ -922,37 +1045,60 @@ impl Daemon {
                         limit,
                     )
                     .map_err(rpc)?;
-                let cursor = list
+                let mut kept: Vec<(ungov_core::store::MessageCursor, GroupMessageInfo)> =
+                    Vec::with_capacity(list.len());
+                let mut json_bytes = 0usize;
+                for m in list.into_iter().rev() {
+                    let cur = m.cursor();
+                    let sender = PublicKey::from_slice(&m.sender)
+                        .map_err(|_| err(code::INTERNAL, "internal error"))?;
+                    let from_me = sender == me;
+                    // A held-back send has MDK's intent id, which no outbox row names.
+                    let delivery = match EventId::from_slice(&m.message_id) {
+                        Ok(id) if from_me => s
+                            .core
+                            .store()
+                            .map_err(rpc)?
+                            .event_delivery(p.identity, &id, "groups")
+                            .map_err(rpc)?
+                            .map(delivery),
+                        _ => None,
+                    };
+                    let media_list = m
+                        .media
+                        .iter()
+                        .map(|att| media::group_media_out(&s.core, p.identity, &gid_hex, att))
+                        .collect();
+                    let item = GroupMessageInfo {
+                        id: hex(&m.message_id),
+                        sender: author_for(
+                            &s.core,
+                            p.identity,
+                            &s.core.profile(&sender).map_err(rpc)?.author,
+                        ),
+                        from_me,
+                        created_at: m.created_at,
+                        text: m.content,
+                        delivery,
+                        media: media_list,
+                    };
+                    let bytes = serde_json::to_string(&item)
+                        .map_err(|_| err(code::INTERNAL, "internal error"))?
+                        .len()
+                        + 1;
+                    if !kept.is_empty() && json_bytes + bytes > MAX_PAGE_JSON {
+                        more = true;
+                        break;
+                    }
+                    json_bytes += bytes;
+                    kept.push((cur, item));
+                }
+                kept.reverse();
+                let cursor = kept
                     .first()
                     .filter(|_| more)
-                    .map(|m| cursor_format(&m.cursor()));
-                let messages = list
-                    .into_iter()
-                    .map(|m| {
-                        let sender = PublicKey::from_slice(&m.sender)
-                            .map_err(|_| err(code::INTERNAL, "internal error"))?;
-                        let from_me = sender == me;
-                        // A held-back send has MDK's intent id, which no outbox row names.
-                        let delivery = match EventId::from_slice(&m.message_id) {
-                            Ok(id) if from_me => s
-                                .core
-                                .store()
-                                .map_err(rpc)?
-                                .event_delivery(p.identity, &id, "groups")
-                                .map_err(rpc)?
-                                .map(delivery),
-                            _ => None,
-                        };
-                        Ok(GroupMessageInfo {
-                            id: hex(&m.message_id),
-                            sender: author(&s.core.profile(&sender).map_err(rpc)?.author),
-                            from_me,
-                            created_at: m.created_at,
-                            text: m.content,
-                            delivery,
-                        })
-                    })
-                    .collect::<Result<_, RpcError>>()?;
+                    .map(|(cur, _)| cursor_format(cur));
+                let messages = kept.into_iter().map(|(_, m)| m).collect();
                 json(GroupMessages {
                     messages,
                     more,
@@ -989,15 +1135,6 @@ impl Daemon {
                 let p: GroupRef = params(p)?;
                 let gid = group_id(&p.group)?;
                 s.core.group_past_delete(p.identity, &gid).map_err(rpc)?;
-                json(())
-            }
-            "group.send" => {
-                let p: GroupSend = params(p)?;
-                let gid = group_id(&p.group)?;
-                s.core
-                    .group_send(p.identity, &gid, p.channel.as_deref(), &p.text)
-                    .await
-                    .map_err(rpc)?;
                 json(())
             }
             "group.leave" => {
@@ -1221,6 +1358,43 @@ impl Daemon {
                     .map_err(rpc)?;
                 json(())
             }
+            "media.server_list" => {
+                let p: IdentityRef = params(p)?;
+                json(Daemon::media_server_list_info(&s.core, p.identity)?)
+            }
+            "media.upload_begin" => {
+                let p: MediaUploadBegin = params(p)?;
+                let store = s.core.store().map_err(rpc)?;
+                known_identity(&store, p.identity)?;
+                drop(store);
+                let upload_id = self
+                    .uploads
+                    .begin(conn_id, p.identity, p.filename.as_deref())?;
+                json(MediaUploadStarted { upload_id })
+            }
+            "media.upload_chunk" => {
+                let p: MediaUploadChunk = params(p)?;
+                if s.core.is_locked() {
+                    return Err(rpc(Error::Locked));
+                }
+                let received = self
+                    .uploads
+                    .chunk(conn_id, &p.upload_id, p.seq, &p.data_b64)?;
+                json(MediaUploadAck { received })
+            }
+            "media.upload_abort" => {
+                let p: MediaUploadAbort = params(p)?;
+                self.uploads.abort(conn_id, &p.upload_id)?;
+                json(())
+            }
+            "media.cache_stats" => {
+                let p: IdentityRef = params(p)?;
+                json(Daemon::media_cache_stats_info(&s.core, p.identity)?)
+            }
+            "media.cache_clear" => {
+                let p: IdentityRef = params(p)?;
+                json(Daemon::media_cache_cleared(&s.core, p.identity)?)
+            }
             _ => Err(err(code::METHOD_NOT_FOUND, "method not found")),
         }
     }
@@ -1231,6 +1405,7 @@ impl Daemon {
     /// stopped the read).
     async fn call_unlocked(
         &self,
+        conn_id: u64,
         method: &str,
         p: Option<&RawValue>,
     ) -> Option<Result<Value, RpcError>> {
@@ -1239,12 +1414,18 @@ impl Daemon {
                 self.publish(|core| {
                     let p: NotePublish = params(p)?;
                     let parent = p.reply_to.as_deref().map(event_id).transpose()?;
-                    core.prepare_post(p.identity, &p.content, parent.as_ref())
+                    let atts: Vec<ungov_core::media::UploadRef> = p
+                        .attachments
+                        .iter()
+                        .map(media::upload_ref_in)
+                        .collect::<Result<_, _>>()?;
+                    core.prepare_post_with_media(p.identity, &p.content, parent.as_ref(), &atts)
                         .map(Some)
                         .map_err(rpc)
                 })
                 .await
             }
+            "picture.publish" => self.picture_publish(p).await,
             "reaction.set" => {
                 self.publish(|core| {
                     let p: ReactionSet = params(p)?;
@@ -1264,9 +1445,17 @@ impl Daemon {
             "profile.set" => {
                 self.publish(|core| {
                     let p: ProfileSet = params(p)?;
-                    core.prepare_profile(p.identity, p.name.as_deref(), p.about.as_deref())
-                        .map(Some)
-                        .map_err(rpc)
+                    let pic = p.picture.as_ref().map(media::upload_ref_in).transpose()?;
+                    let ban = p.banner.as_ref().map(media::upload_ref_in).transpose()?;
+                    core.prepare_profile_with_media(
+                        p.identity,
+                        p.name.as_deref(),
+                        p.about.as_deref(),
+                        pic.as_ref(),
+                        ban.as_ref(),
+                    )
+                    .map(Some)
+                    .map_err(rpc)
                 })
                 .await
             }
@@ -1276,9 +1465,20 @@ impl Daemon {
                     let p: CommunityPostPublish = params(p)?;
                     let (id, _) = community_ref(&p.community)?;
                     let parent = p.reply_to.as_deref().map(event_id).transpose()?;
-                    core.prepare_community_post(p.identity, &id, &p.content, parent.as_ref())
-                        .map(Some)
-                        .map_err(rpc)
+                    let atts: Vec<ungov_core::media::UploadRef> = p
+                        .attachments
+                        .iter()
+                        .map(media::upload_ref_in)
+                        .collect::<Result<_, _>>()?;
+                    core.prepare_community_post_with_media(
+                        p.identity,
+                        &id,
+                        &p.content,
+                        parent.as_ref(),
+                        &atts,
+                    )
+                    .map(Some)
+                    .map_err(rpc)
                 })
                 .await
             }
@@ -1322,15 +1522,25 @@ impl Daemon {
             }
             "community.fetch" => self.community_fetch(p).await,
             "community.discover" => self.community_discover(p).await,
-            "dm.send" => self.dm_send(p).await,
+            "dm.send" => self.dm_send(conn_id, p).await,
             "group.create" => self.group_create(p).await,
             "group.invite" => self.group_invite(p).await,
             "group.accept" => self.group_accept(p).await,
             "group.review" => self.group_review(p).await,
+            "group.send" => self.group_send(conn_id, p).await,
+            "group.media_servers_set" => self.group_media_servers_set(p).await,
+            "group.avatar_set" => self.group_avatar_set(conn_id, p).await,
             "channel.create_private" => self.channel_private(p).await,
             "feed.relay" => self.relay_view(p).await,
             "thread.get" => self.thread(p).await,
             "profile.fetch" => self.profile_fetch(p).await,
+            "media.server_add" => self.media_server_add(p).await,
+            "media.server_remove" => self.media_server_remove(p).await,
+            "media.upload_commit" => self.media_upload_commit(conn_id, p).await,
+            "media.fetch" => self.media_fetch(p).await,
+            "media.image" => self.media_image(p).await,
+            "media.read_chunk" => self.media_read_chunk(p).await,
+            "media.delete" => self.media_delete(p).await,
             _ => return None,
         };
         Some(r)
@@ -1338,8 +1548,11 @@ impl Daemon {
 
     /// Look up the peer's inbox list (a relay read, without the lock), prepare under the lock,
     /// mine both wraps without it, store and queue under it again.
-    async fn dm_send(&self, p: Option<&RawValue>) -> Result<Value, RpcError> {
-        let p: DmSend = params(p)?;
+    async fn dm_send(&self, conn_id: u64, p: Option<&RawValue>) -> Result<Value, RpcError> {
+        let mut p: DmSend = params(p)?;
+        if let Some(upload_id) = p.attachment.take() {
+            return self.dm_send_media(conn_id, p, upload_id).await;
+        }
         let (peer, rx) = self
             .state
             .lock()
@@ -1620,10 +1833,26 @@ impl Daemon {
         }
         let s = self.state.lock().await;
         let t = s.core.thread_local(p.identity, &id).map_err(rpc)?;
+        let all = notes(&s.core, p.identity, &t.notes)?;
+        let mut out = Vec::with_capacity(all.len());
+        let mut json_bytes = 0usize;
+        let mut more = t.more;
+        for item in all {
+            let bytes = serde_json::to_string(&item)
+                .map_err(|_| err(code::INTERNAL, "internal error"))?
+                .len()
+                + 1;
+            if !out.is_empty() && json_bytes + bytes > MAX_PAGE_JSON {
+                more = true;
+                break;
+            }
+            json_bytes += bytes;
+            out.push(item);
+        }
         json(ThreadView {
             root: t.root.to_hex(),
-            notes: notes(&s.core, p.identity, &t.notes)?,
-            more: t.more,
+            notes: out,
+            more,
         })
     }
 
@@ -1640,6 +1869,9 @@ impl Daemon {
             .map(String::from)
             .collect();
         next.retention_days = p.retention_days;
+        next.media_auto_fetch_max_bytes = p.media_auto_fetch_max_bytes;
+        next.media_auto_fetch_group_stream = p.media_auto_fetch_group_stream;
+        next.media_cache_max_mb = Some(p.media_cache_max_mb);
         next.policy().map_err(|m| err(code::INVALID, &m))?;
         // The checks Arti makes at start: a saved config must never make unlock fail.
         self.arti(&next).check().map_err(|e| match e {
@@ -1658,10 +1890,16 @@ impl Daemon {
         let old = std::mem::replace(&mut s.config, next);
         s.core
             .set_policy(s.config.policy().map_err(|m| err(code::INVALID, &m))?);
+        s.core
+            .set_media_cache_max_mb(s.config.media_cache_mb())
+            .map_err(rpc)?;
         if s.core.is_locked() {
             return Ok(());
         }
         if old.bridges != s.config.bridges {
+            // Abort in-flight off-lock Blossom transfers on the old Tor client before
+            // starting the new bridged/unbridged transport (INV-1).
+            self.lock_gen.send_modify(|n| *n = n.wrapping_add(1));
             // As lock then unlock: the old Tor client is gone before the new one starts.
             s.core.stop_sync().await;
             s.transport = None;
@@ -1675,6 +1913,10 @@ impl Daemon {
         }
         if old.retention_days != s.config.retention_days {
             self.prune(s);
+        } else if s.config.media_cache_mb() < old.media_cache_mb()
+            && let Err(e) = block_in_place(|| s.core.prune_media_caches())
+        {
+            tracing::warn!(error = %e, "media cache prune failed");
         }
         Ok(())
     }
@@ -1766,7 +2008,37 @@ impl Daemon {
         self.refresh_key_packages(s);
         self.settle_group_commits(s);
         self.mine_welcomes(s);
+        self.sweep_uploads(s);
         Ok(())
+    }
+
+    /// Periodically sweep expired (`> 5 min` idle) staged upload sessions even on quiet
+    /// persistent IPC connections (`ungov-app`). Stops when `round` advances or vault locks.
+    fn sweep_uploads(self: &Arc<Self>, s: &State) {
+        let (me, round) = (self.clone(), s.round);
+        let mut locked = self.lock_gen.subscribe();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = locked.changed() => {
+                        let st = me.state.lock().await;
+                        if st.core.is_locked() || st.round != round {
+                            return;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        me.uploads.sweep_now();
+                        let st = me.state.lock().await;
+                        if st.core.is_locked() || st.round != round {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Staged group changes are applied once a relay accepted their commit, and their
@@ -2238,15 +2510,39 @@ fn author(a: &social::Author) -> Author {
         npub: npub(&a.pubkey),
         name: a.name.clone(),
         fingerprint: a.fingerprint.clone(),
+        picture: a
+            .picture
+            .as_ref()
+            .map(|pm| Box::new(media::profile_media_out(None, None, pm))),
     }
 }
 
-fn note(n: &social::NoteView) -> Note {
+fn author_for(core: &Core, identity: i64, a: &social::Author) -> Author {
+    Author {
+        npub: npub(&a.pubkey),
+        name: a.name.clone(),
+        fingerprint: a.fingerprint.clone(),
+        picture: a
+            .picture
+            .as_ref()
+            .map(|pm| Box::new(media::profile_media_out(Some(core), Some(identity), pm))),
+    }
+}
+
+fn note(core: &Core, identity: i64, n: &social::NoteView) -> Note {
     Note {
         id: n.id.to_hex(),
-        author: author(&n.author),
+        kind: n.kind,
+        author: author_for(core, identity, &n.author),
         created_at: n.created_at,
+        title: n.title.clone(),
+        content_warning: n.content_warning.clone(),
         content: n.content.clone(),
+        media: n
+            .media
+            .iter()
+            .map(|att| media::attachment_out(core, identity, att))
+            .collect(),
         reply_to: n.reply_to.map(|i| i.to_hex()),
         root: n.root.map(|i| i.to_hex()),
         likes_followed: n.likes_followed,
@@ -2260,28 +2556,61 @@ fn note(n: &social::NoteView) -> Note {
 }
 
 fn page_of(core: &Core, identity: i64, page: &social::Page) -> Result<Page, RpcError> {
-    Ok(Page {
-        notes: notes(core, identity, &page.notes)?,
-        next: page.next.clone(),
-    })
+    let all = notes(core, identity, &page.notes)?;
+    let mut out = Vec::with_capacity(all.len());
+    let mut json_bytes = 0usize;
+    let mut cut = false;
+    for item in all {
+        let bytes = serde_json::to_string(&item)
+            .map_err(|_| err(code::INTERNAL, "internal error"))?
+            .len()
+            + 1;
+        if !out.is_empty() && json_bytes + bytes > MAX_PAGE_JSON {
+            cut = true;
+            break;
+        }
+        json_bytes += bytes;
+        out.push(item);
+    }
+    let next = if cut {
+        out.len()
+            .checked_sub(1)
+            .and_then(|idx| page.cursors.get(idx).cloned())
+    } else {
+        page.next.clone()
+    };
+    Ok(Page { notes: out, next })
 }
 
 /// Our own notes carry their delivery over our write relays (guide 12.3).
 fn notes(core: &Core, identity: i64, list: &[social::NoteView]) -> Result<Vec<Note>, RpcError> {
-    let store = core.store().map_err(rpc)?;
-    let me = store.identity_pubkey(identity).map_err(rpc)?;
-    list.iter()
-        .map(|n| {
-            let mut out = note(n);
-            if n.author.pubkey == me {
-                out.delivery = store
-                    .event_delivery(identity, &n.id, "identity")
-                    .map_err(rpc)?
-                    .map(delivery);
-            }
-            Ok(out)
+    // Collect deliveries while holding `store`, then release `store` before `note()` calls
+    // `core.media_cache_meta()` (which acquires `store` briefly to verify `identity`).
+    let deliveries: Vec<Option<Delivery>> = {
+        let store = core.store().map_err(rpc)?;
+        let me = store.identity_pubkey(identity).map_err(rpc)?;
+        list.iter()
+            .map(|n| {
+                if n.author.pubkey == me {
+                    store
+                        .event_delivery(identity, &n.id, "identity")
+                        .map_err(rpc)
+                        .map(|d| d.map(delivery))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(list
+        .iter()
+        .zip(deliveries)
+        .map(|(n, del)| {
+            let mut out = note(core, identity, n);
+            out.delivery = del;
+            out
         })
-        .collect()
+        .collect())
 }
 
 fn rule_in(h: HistoryRule) -> ungov_core::groups::HistoryRule {
@@ -2398,39 +2727,51 @@ fn community_posts_of(
     identity: i64,
     list: &[community::PostView],
 ) -> Result<Vec<CommunityPost>, RpcError> {
-    let store = core.store().map_err(rpc)?;
-    let me = store.identity_pubkey(identity).map_err(rpc)?;
-    list.iter()
-        .map(|p| {
-            let del = if p.author.pubkey == me {
-                store
-                    .event_delivery(identity, &p.id, "identity")
-                    .map_err(rpc)?
-                    .map(delivery)
-            } else {
-                None
-            };
-            Ok(CommunityPost {
-                id: p.id.to_hex(),
-                community: p.community.coord(),
-                author: author(&p.author),
-                created_at: p.created_at,
-                content: p.content.clone(),
-                truncated: p.truncated,
-                parent_id: p.parent_id.map(|id| id.to_hex()),
-                depth: p.depth,
-                score_followed: p.score_followed,
-                score_total_unverified: p.score_total,
-                upvotes_total_unverified: p.upvotes_total,
-                downvotes_total_unverified: p.downvotes_total,
-                my_vote: vote_out(p.my_vote),
-                replies_total_unverified: p.replies_total,
-                approved: p.approved,
-                reported: p.reported,
-                delivery: del,
+    // Release `store` before `author_for` / `attachment_out` call `core.media_cache_meta()`.
+    let deliveries: Vec<Option<Delivery>> = {
+        let store = core.store().map_err(rpc)?;
+        let me = store.identity_pubkey(identity).map_err(rpc)?;
+        list.iter()
+            .map(|p| {
+                if p.author.pubkey == me {
+                    store
+                        .event_delivery(identity, &p.id, "identity")
+                        .map_err(rpc)
+                        .map(|d| d.map(delivery))
+                } else {
+                    Ok(None)
+                }
             })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(list
+        .iter()
+        .zip(deliveries)
+        .map(|(p, del)| CommunityPost {
+            id: p.id.to_hex(),
+            community: p.community.coord(),
+            author: author_for(core, identity, &p.author),
+            created_at: p.created_at,
+            content: p.content.clone(),
+            truncated: p.truncated,
+            parent_id: p.parent_id.map(|id| id.to_hex()),
+            depth: p.depth,
+            score_followed: p.score_followed,
+            score_total_unverified: p.score_total,
+            upvotes_total_unverified: p.upvotes_total,
+            downvotes_total_unverified: p.downvotes_total,
+            my_vote: vote_out(p.my_vote),
+            replies_total_unverified: p.replies_total,
+            approved: p.approved,
+            reported: p.reported,
+            delivery: del,
+            media: p
+                .media
+                .iter()
+                .map(|att| media::attachment_out(core, identity, att))
+                .collect(),
         })
-        .collect()
+        .collect())
 }
 
 fn community_page_of(
@@ -2438,10 +2779,30 @@ fn community_page_of(
     identity: i64,
     page: &community::CommunityPage,
 ) -> Result<CommunityPage, RpcError> {
-    Ok(CommunityPage {
-        posts: community_posts_of(core, identity, &page.posts)?,
-        next: page.next.clone(),
-    })
+    let all = community_posts_of(core, identity, &page.posts)?;
+    let mut out = Vec::with_capacity(all.len());
+    let mut json_bytes = 0usize;
+    let mut cut = false;
+    for item in all {
+        let bytes = serde_json::to_string(&item)
+            .map_err(|_| err(code::INTERNAL, "internal error"))?
+            .len()
+            + 1;
+        if !out.is_empty() && json_bytes + bytes > MAX_PAGE_JSON {
+            cut = true;
+            break;
+        }
+        json_bytes += bytes;
+        out.push(item);
+    }
+    let next = if cut {
+        out.len()
+            .checked_sub(1)
+            .and_then(|idx| page.cursors.get(idx).cloned())
+    } else {
+        page.next.clone()
+    };
+    Ok(CommunityPage { posts: out, next })
 }
 
 fn published(id: Option<EventId>) -> Published {

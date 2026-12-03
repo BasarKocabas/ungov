@@ -277,6 +277,23 @@ impl Core {
         Ok(())
     }
 
+    /// Enforce the current `media_cache_max_mb` LRU cap across every identity's media cache.
+    pub fn prune_media_caches(&self) -> Result<usize, Error> {
+        let ids: Vec<i64> = self
+            .store()?
+            .identity_list()?
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let max_bytes = self.media_cache_max_bytes();
+        let mut cache = self.media_cache()?;
+        let mut total = 0usize;
+        for id in ids {
+            total += cache.prune(id, 0, max_bytes)?;
+        }
+        Ok(total)
+    }
+
     pub fn media_cache_max_mb(&self) -> u32 {
         self.media_cache_max_mb
     }
@@ -665,6 +682,19 @@ impl Core {
         self.store()?.blossom_servers(identity)
     }
 
+    /// Configure an onion Blossom server for `identity` and return the `kind:10063` update
+    /// ready to mine off-lock.
+    pub fn prepare_media_server_add(
+        &self,
+        identity: i64,
+        url: &OnionHttpBase,
+        auth_mode: media::BlossomAuthMode,
+    ) -> Result<sync::outbox::Pending, Error> {
+        self.store()?.blossom_server_add(identity, url, auth_mode)?;
+        let draft = social::blossom_server_list(&*self.store()?, identity)?;
+        self.prepare(identity, draft)
+    }
+
     /// Configure an onion Blossom server for `identity` and publish updated `kind:10063`.
     pub fn media_server_add(
         &mut self,
@@ -672,9 +702,21 @@ impl Core {
         url: &OnionHttpBase,
         auth_mode: media::BlossomAuthMode,
     ) -> Result<EventId, Error> {
-        self.store()?.blossom_server_add(identity, url, auth_mode)?;
+        self.publish(self.prepare_media_server_add(identity, url, auth_mode)?)
+    }
+
+    /// Remove an onion Blossom server for `identity` and return the `kind:10063` update ready
+    /// to mine off-lock (`None` if the server was not configured).
+    pub fn prepare_media_server_remove(
+        &self,
+        identity: i64,
+        url: &OnionHttpBase,
+    ) -> Result<Option<sync::outbox::Pending>, Error> {
+        if !self.store()?.blossom_server_remove(identity, url)? {
+            return Ok(None);
+        }
         let draft = social::blossom_server_list(&*self.store()?, identity)?;
-        self.publish(self.prepare(identity, draft)?)
+        self.prepare(identity, draft).map(Some)
     }
 
     /// Remove an onion Blossom server for `identity` and publish updated `kind:10063` if removed.
@@ -683,11 +725,9 @@ impl Core {
         identity: i64,
         url: &OnionHttpBase,
     ) -> Result<Option<EventId>, Error> {
-        if !self.store()?.blossom_server_remove(identity, url)? {
-            return Ok(None);
-        }
-        let draft = social::blossom_server_list(&*self.store()?, identity)?;
-        self.publish(self.prepare(identity, draft)?).map(Some)
+        self.prepare_media_server_remove(identity, url)?
+            .map(|p| self.publish(p))
+            .transpose()
     }
 
     /// Step 1 of public media upload (brief lock): collect configured servers and (only if an
@@ -1840,6 +1880,29 @@ impl Core {
         }
         let mined = self.prepare_dm(identity, &peer, text)?.mine()?;
         self.dm_finish(mined)
+    }
+
+    /// Step 1 of NIP-17 `kind:15` DM image send (brief lock): verify `peer` is eligible (not a
+    /// sibling vault identity and has at least one inbox relay) and collect this identity's
+    /// configured onion Blossom servers before touching any network (INV-6).
+    pub fn prepare_dm_media_upload_for(
+        &self,
+        identity: i64,
+        peer: &PublicKey,
+    ) -> Result<media::DmMediaUploadJob, Error> {
+        {
+            let store = self.store()?;
+            store.identity_pubkey(identity)?;
+            if store.identity_by_pubkey(peer)?.is_some() {
+                return Err(Error::LinksIdentities);
+            }
+            if store.inbox_relays(peer)?.is_empty() {
+                return Err(Error::Invalid(
+                    "this contact has no inbox relays and cannot receive messages yet",
+                ));
+            }
+        }
+        self.prepare_dm_media_upload(identity)
     }
 
     /// Step 1 of NIP-17 `kind:15` DM image send (brief lock): collect this identity's configured

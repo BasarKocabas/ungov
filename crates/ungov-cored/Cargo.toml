@@ -15,6 +15,8 @@ ungov-ipc.workspace = true
 ungov-proto.workspace = true
 ungov-transport.workspace = true
 nostr.workspace = true
+base64 = { workspace = true, features = ["alloc"] }
+getrandom.workspace = true
 clap = { workspace = true, features = ["derive"] }
 rustix = { workspace = true, features = ["process"] }
 secrecy.workspace = true
@@ -29,4 +31,6 @@ zeroize.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 ungov-relay.workspace = true
+ungov-blob.workspace = true
+image = { workspace = true, features = ["png", "jpeg"] }
 ungov-transport = { workspace = true, features = ["dev"] }

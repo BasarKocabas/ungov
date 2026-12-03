@@ -751,6 +751,8 @@ impl App {
                     identity: p.id,
                     name: (!name.is_empty()).then_some(name),
                     about: (!about.is_empty()).then_some(about),
+                    picture: None,
+                    banner: None,
                 };
                 let id = p.id;
                 // Mines its proof of work: a connection of its own.

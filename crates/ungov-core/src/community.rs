@@ -287,6 +287,8 @@ pub struct PostView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunityPage {
     pub posts: Vec<PostView>,
+    /// Per-post opaque ranked cursor matching `posts` 1:1 for IPC JSON-budget paging.
+    pub cursors: Vec<String>,
     pub next: Option<String>,
 }
 
@@ -1153,6 +1155,7 @@ pub fn posts(
     if view == ModerationView::ApprovedOnly && mods.is_empty() {
         return Ok(CommunityPage {
             posts: Vec::new(),
+            cursors: Vec::new(),
             next: None,
         });
     }
@@ -1295,13 +1298,19 @@ pub fn posts(
         json_used += json_size;
         out.push(v);
     }
+    let cursors: Vec<String> = rows
+        .iter()
+        .take(out.len())
+        .map(|(rowid, at, _, sf, st)| format!("{sf}.{st}.{at}.{rowid}"))
+        .collect();
     let next = (cut || rows.len() == limit)
-        .then(|| {
-            rows.get(out.len().saturating_sub(1))
-                .map(|(rowid, at, _, sf, st)| format!("{sf}.{st}.{at}.{rowid}"))
-        })
+        .then(|| cursors.last().cloned())
         .flatten();
-    Ok(CommunityPage { posts: out, next })
+    Ok(CommunityPage {
+        posts: out,
+        cursors,
+        next,
+    })
 }
 
 /// Walk up from `id` within `community` to its top-level post (depth 0), bounded by [`MAX_DEPTH`].

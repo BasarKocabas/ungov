@@ -6,6 +6,7 @@ compile_error!("INV-11: the `dev` feature must never be enabled in a release bui
 
 #[cfg(feature = "dev")]
 mod dev;
+mod media;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -18,11 +19,11 @@ use ungov_ipc::{
     AuthorPage, ChangePassphrase, ChannelAdd, ChannelPrivate, ChannelRef, ChannelRename, Client,
     CommunityApprove, CommunityCreate, CommunityDiscover, CommunityModeratorSet,
     CommunityPostPublish, CommunityPosts, CommunityRef, CommunityReport, CommunityThreadRef,
-    CommunityViewSet, CommunityVote, Contact, DmRef, DmSend, EventRef, FeedPage, GroupCreate,
-    GroupMembers, GroupPage, GroupRef, GroupSend, HistoryRule, IdentityCreate, IdentityDelete,
-    IdentityExport, IdentityImport, IdentityRef, InviteRef, KeyRef, ModerationView, NoParams,
-    NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet, RelayAdd, RelayRef, ReportReason,
-    Vote,
+    CommunityViewSet, CommunityVote, Contact, DmRef, DmSend, EventRef, FeedPage, GroupAvatarSet,
+    GroupCreate, GroupMediaServersSet, GroupMembers, GroupPage, GroupRef, GroupSend, HistoryRule,
+    IdentityCreate, IdentityDelete, IdentityExport, IdentityImport, IdentityRef, InviteRef, KeyRef,
+    ModerationView, NoParams, NotePublish, PassParams, Passphrase, ProfileSet, ReactionSet,
+    RelayAdd, RelayRef, ReportReason, UploadPurpose, UploadRef, Vote,
 };
 use zeroize::Zeroizing;
 
@@ -52,6 +53,9 @@ enum Cmd {
         text: String,
         #[arg(long)]
         reply_to: Option<String>,
+        /// Image files to upload and attach via NIP-92 `imeta` (up to 4).
+        #[arg(long = "attach")]
+        attach: Vec<PathBuf>,
     },
     Like {
         identity: i64,
@@ -102,6 +106,12 @@ enum Cmd {
     /// Public communities (NIP-72 + NIP-22). Communities are public, not private.
     #[command(subcommand)]
     Community(Community),
+    /// Blossom media servers, uploads, gated fetches, display renders, exports and cache.
+    #[command(subcommand)]
+    Media(media::MediaCmd),
+    /// Daemon settings (`config.toml`), including media auto-fetch and cache limits.
+    #[command(subcommand)]
+    Settings(media::SettingsCmd),
     /// Development commands that bypass the client daemon.
     #[cfg(feature = "dev")]
     #[command(subcommand)]
@@ -166,15 +176,27 @@ enum Profile {
         name: Option<String>,
         #[arg(long)]
         about: Option<String>,
+        /// Image file to upload as this identity's onion-only profile avatar.
+        #[arg(long)]
+        avatar: Option<PathBuf>,
+        /// Image file to upload as this identity's onion-only profile banner.
+        #[arg(long)]
+        banner: Option<PathBuf>,
     },
 }
 
 /// The peer is `npub`, hex or `nprofile`.
 #[derive(Subcommand)]
 enum Dm {
-    /// Send a message (fails if the peer has published no inbox relays). The text is read
-    /// from stdin, never taken as an argument, so it stays out of shell history.
-    Send { identity: i64, peer: String },
+    /// Send a message (fails if the peer has published no inbox relays). Text is read from
+    /// stdin unless `--attach <file>` is given (sends an encrypted NIP-17 `kind:15` image).
+    Send {
+        identity: i64,
+        peer: String,
+        /// Image file to encrypt and send as a NIP-17 `kind:15` DM attachment.
+        #[arg(long)]
+        attach: Option<PathBuf>,
+    },
     /// The newest messages of one conversation.
     Show { identity: i64, peer: String },
     /// The identity's conversations, newest first.
@@ -255,12 +277,25 @@ enum Group {
         group: String,
     },
     /// Send a message, read from stdin (never an argument, so it stays out of shell history).
+    /// May attach 1..=4 images via `--attach <file>` (encrypted via Marmot `encrypted-media-v2`).
     Send {
         identity: i64,
         group: String,
         #[arg(long)]
         channel: Option<String>,
+        #[arg(long = "attach")]
+        attach: Vec<PathBuf>,
     },
+    /// Set the group's `0x800b` onion Blossom media servers (admins only).
+    MediaServers {
+        identity: i64,
+        group: String,
+        #[arg(required = true)]
+        servers: Vec<String>,
+    },
+    /// Set or clear the group's encrypted `0x8002` Blossom avatar (admins only).
+    #[command(subcommand)]
+    Avatar(media::GroupAvatarCmd),
     /// The newest messages of a channel (default: the default channel).
     Show {
         identity: i64,
@@ -366,6 +401,9 @@ enum Community {
         text: String,
         #[arg(long)]
         reply_to: Option<String>,
+        /// Image files to upload and attach via NIP-92 `imeta` (up to 4).
+        #[arg(long = "attach")]
+        attach: Vec<PathBuf>,
     },
     /// Cast, change, or withdraw a `+` / `-` vote on a community post or reply.
     Vote {
@@ -629,14 +667,30 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
             identity,
             text,
             reply_to,
-        } => c.call(
-            "note.publish",
-            &NotePublish {
-                identity,
-                content: text,
-                reply_to,
-            },
-        )?,
+            attach,
+        } => {
+            if attach.len() > 4 {
+                return Err("a note accepts at most 4 attachments".into());
+            }
+            let mut attachments = Vec::with_capacity(attach.len());
+            for file in &attach {
+                let uploaded =
+                    media::upload_public_file(&mut c, identity, file, UploadPurpose::Post)?;
+                attachments.push(UploadRef {
+                    sha256: uploaded.sha256,
+                    alt: None,
+                });
+            }
+            c.call(
+                "note.publish",
+                &NotePublish {
+                    identity,
+                    content: text,
+                    reply_to,
+                    attachments,
+                },
+            )?
+        }
         Cmd::Like { identity, id } => c.call(
             "reaction.set",
             &ReactionSet {
@@ -699,30 +753,78 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
             identity,
             name,
             about,
-        }) => c.call(
-            "profile.set",
-            &ProfileSet {
-                identity,
-                name,
-                about,
-            },
-        )?,
-        Cmd::Dm(Dm::Send { identity, peer }) => {
-            let text = read_message()?;
+            avatar,
+            banner,
+        }) => {
+            let picture = match avatar {
+                Some(file) => {
+                    let u =
+                        media::upload_public_file(&mut c, identity, &file, UploadPurpose::Avatar)?;
+                    Some(UploadRef {
+                        sha256: u.sha256,
+                        alt: None,
+                    })
+                }
+                None => None,
+            };
+            let banner = match banner {
+                Some(file) => {
+                    let u =
+                        media::upload_public_file(&mut c, identity, &file, UploadPurpose::Banner)?;
+                    Some(UploadRef {
+                        sha256: u.sha256,
+                        alt: None,
+                    })
+                }
+                None => None,
+            };
             c.call(
-                "dm.send",
-                &DmSend {
+                "profile.set",
+                &ProfileSet {
                     identity,
-                    peer,
-                    text,
+                    name,
+                    about,
+                    picture,
+                    banner,
                 },
             )?
+        }
+        Cmd::Dm(Dm::Send {
+            identity,
+            peer,
+            attach,
+        }) => {
+            if let Some(file) = attach {
+                let upload_id = media::stage_file(&mut c, identity, &file)?;
+                c.call(
+                    "dm.send",
+                    &DmSend {
+                        identity,
+                        peer,
+                        text: String::new(),
+                        attachment: Some(upload_id),
+                    },
+                )?
+            } else {
+                let text = read_message()?;
+                c.call(
+                    "dm.send",
+                    &DmSend {
+                        identity,
+                        peer,
+                        text,
+                        attachment: None,
+                    },
+                )?
+            }
         }
         Cmd::Dm(Dm::Show { identity, peer }) => c.call("dm.list", &DmRef { identity, peer })?,
         Cmd::Dm(Dm::List { identity }) => c.call("dm.conversations", &IdentityRef { identity })?,
         Cmd::Group(g) => group(&mut c, g)?,
         Cmd::Channel(ch) => channel(&mut c, ch)?,
         Cmd::Community(cm) => community(&mut c, cm)?,
+        Cmd::Media(m) => media::run_media(&mut c, m)?,
+        Cmd::Settings(s) => media::run_settings(&mut c, s)?,
         Cmd::Relay(Relay::List { identity }) => c.call("relay.list", &IdentityRef { identity })?,
         Cmd::Relay(Relay::Add {
             identity,
@@ -814,8 +916,16 @@ fn group(c: &mut Client, cmd: Group) -> Result<Value, Box<dyn std::error::Error>
             identity,
             group,
             channel,
+            attach,
         } => {
+            if attach.len() > 4 {
+                return Err("a group message accepts at most 4 attachments".into());
+            }
             let text = read_message()?;
+            let mut attachments = Vec::with_capacity(attach.len());
+            for file in &attach {
+                attachments.push(media::stage_file(c, identity, file)?);
+            }
             c.call(
                 "group.send",
                 &GroupSend {
@@ -823,9 +933,45 @@ fn group(c: &mut Client, cmd: Group) -> Result<Value, Box<dyn std::error::Error>
                     group,
                     channel,
                     text,
+                    attachments,
                 },
             )?
         }
+        Group::MediaServers {
+            identity,
+            group,
+            servers,
+        } => c.call(
+            "group.media_servers_set",
+            &GroupMediaServersSet {
+                identity,
+                group,
+                servers,
+            },
+        )?,
+        Group::Avatar(media::GroupAvatarCmd::Set {
+            identity,
+            group,
+            file,
+        }) => {
+            let upload_id = media::stage_file(c, identity, &file)?;
+            c.call(
+                "group.avatar_set",
+                &GroupAvatarSet {
+                    identity,
+                    group,
+                    upload_id: Some(upload_id),
+                },
+            )?
+        }
+        Group::Avatar(media::GroupAvatarCmd::Clear { identity, group }) => c.call(
+            "group.avatar_set",
+            &GroupAvatarSet {
+                identity,
+                group,
+                upload_id: None,
+            },
+        )?,
         Group::Show {
             identity,
             group,
@@ -987,15 +1133,30 @@ fn community(c: &mut Client, cmd: Community) -> Result<Value, Box<dyn std::error
             community,
             text,
             reply_to,
-        } => c.call(
-            "community.post",
-            &CommunityPostPublish {
-                identity,
-                community,
-                content: text,
-                reply_to,
-            },
-        )?,
+            attach,
+        } => {
+            if attach.len() > 4 {
+                return Err("a community post accepts at most 4 attachments".into());
+            }
+            let mut attachments = Vec::with_capacity(attach.len());
+            for file in &attach {
+                let uploaded = media::upload_public_file(c, identity, file, UploadPurpose::Post)?;
+                attachments.push(UploadRef {
+                    sha256: uploaded.sha256,
+                    alt: None,
+                });
+            }
+            c.call(
+                "community.post",
+                &CommunityPostPublish {
+                    identity,
+                    community,
+                    content: text,
+                    reply_to,
+                    attachments,
+                },
+            )?
+        }
         Community::Vote {
             identity,
             target,
@@ -1246,5 +1407,82 @@ mod tests {
         assert!(parse(&["community", "mod", "1", "c", "npub1a", "reset"]).is_ok());
         assert!(parse(&["community", "report", "1", "c", "00", "--reason", "spam"]).is_ok());
         assert!(parse(&["community", "discover", "1", "--relay", "ws://x.onion"]).is_ok());
+    }
+
+    #[test]
+    fn media_and_settings_commands_parse() {
+        assert!(parse(&["media", "server", "list", "1"]).is_ok());
+        assert!(
+            parse(&[
+                "media",
+                "server",
+                "add",
+                "1",
+                "http://x.onion",
+                "--auth",
+                "identity"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["media", "server", "remove", "1", "http://x.onion"]).is_ok());
+        assert!(parse(&["media", "upload", "1", "a.jpg", "--purpose", "avatar"]).is_ok());
+        assert!(
+            parse(&[
+                "media",
+                "post-picture",
+                "1",
+                "Sunset",
+                "a.jpg",
+                "b.png",
+                "--content",
+                "nice",
+                "--content-warning",
+                "spoiler",
+                "--alt",
+                "sky"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["media", "fetch", "event", "1", "aa", "--ord", "0", "--auto"]).is_ok());
+        assert!(parse(&["media", "fetch", "profile-picture", "1", "npub1x"]).is_ok());
+        assert!(parse(&["media", "fetch", "profile-banner", "1", "npub1x"]).is_ok());
+        assert!(parse(&["media", "fetch", "group", "1", "aa", "bb", "--ord", "1"]).is_ok());
+        assert!(parse(&["media", "fetch", "group-avatar", "1", "aa"]).is_ok());
+        assert!(parse(&["media", "fetch", "dm", "1", "cc"]).is_ok());
+        assert!(parse(&["media", "save", "public", "1", "aa", "out.jpg"]).is_ok());
+        assert!(parse(&["media", "save", "group", "1", "gg", "aa", "out.jpg"]).is_ok());
+        assert!(parse(&["media", "save", "group-avatar", "1", "gg", "aa", "out.jpg"]).is_ok());
+        assert!(parse(&["media", "save", "dm", "1", "dd", "aa", "out.jpg"]).is_ok());
+        assert!(parse(&["media", "render", "public", "1", "aa", "--max-dim", "256"]).is_ok());
+        assert!(parse(&["media", "delete", "1", "aa"]).is_ok());
+        assert!(parse(&["media", "cache", "stats", "1"]).is_ok());
+        assert!(parse(&["media", "cache", "clear", "1"]).is_ok());
+        assert!(parse(&["post", "1", "hi", "--attach", "a.jpg", "--attach", "b.png"]).is_ok());
+        assert!(parse(&["community", "post", "1", "c", "hi", "--attach", "a.jpg"]).is_ok());
+        assert!(
+            parse(&[
+                "profile", "set", "1", "--avatar", "a.jpg", "--banner", "b.jpg"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["group", "send", "1", "aa", "--attach", "a.jpg"]).is_ok());
+        assert!(parse(&["group", "media-servers", "1", "aa", "http://x.onion"]).is_ok());
+        assert!(parse(&["group", "avatar", "set", "1", "aa", "a.jpg"]).is_ok());
+        assert!(parse(&["group", "avatar", "clear", "1", "aa"]).is_ok());
+        assert!(parse(&["dm", "send", "1", "npub1x", "--attach", "a.jpg"]).is_ok());
+        assert!(parse(&["settings", "get"]).is_ok());
+        assert!(
+            parse(&[
+                "settings",
+                "set",
+                "--media-auto-fetch-max-bytes",
+                "1048576",
+                "--media-auto-fetch-group-stream",
+                "true",
+                "--media-cache-max-mb",
+                "512"
+            ])
+            .is_ok()
+        );
     }
 }

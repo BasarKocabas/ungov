@@ -1192,6 +1192,13 @@ async fn group_media_tamper_invalidation_and_history_rules() {
     }
 
     // Send a real image in the keep-rule group, Bob fetches & caches it.
+    // Ensure any post-join self-update commit has finished settling before epoch-pinned send.
+    settle_idle(
+        &mut [&mut alice, &mut bob],
+        "keep group ready for media send",
+        |cs| cs[0].prepare_group_media_send(a_id.id, &keep_gid).is_ok(),
+    )
+    .await;
     alice
         .group_send_media(
             a_id.id,

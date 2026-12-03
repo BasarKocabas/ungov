@@ -499,20 +499,24 @@ async fn run_bounded<T: Send + 'static>(
 }
 
 /// Off-lock, concurrency-bounded upload sanitization (`MAX_CONCURRENT_IMAGE_JOBS == 2`).
+/// Wraps `raw` in `Zeroizing` so pre-strip private image bytes are wiped on completion or abort.
 pub async fn sanitize_upload(
     raw: Vec<u8>,
     purpose: UploadPurpose,
 ) -> Result<CleanImage, SanitizeError> {
+    let raw = zeroize::Zeroizing::new(raw);
     run_bounded(move || sanitize_upload_sync(&raw, purpose)).await
 }
 
 /// Off-lock, concurrency-bounded verification of downloaded image bytes.
 pub async fn verify_downloaded_image(raw: Vec<u8>) -> Result<VerifiedImage, SanitizeError> {
+    let raw = zeroize::Zeroizing::new(raw);
     run_bounded(move || verify_downloaded_image_sync(&raw)).await
 }
 
 /// Off-lock, concurrency-bounded progressive display render (`<= 600 KiB`).
 pub async fn render_display(raw: Vec<u8>, max_dim: u32) -> Result<DisplayImage, SanitizeError> {
+    let raw = zeroize::Zeroizing::new(raw);
     run_bounded(move || render_display_sync(&raw, max_dim)).await
 }
 

@@ -8721,6 +8721,7 @@ dependencies = [
 name = "ungov-cli"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
  "futures-util",
  "getrandom 0.4.3",
@@ -8778,7 +8779,10 @@ dependencies = [
 name = "ungov-cored"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "getrandom 0.4.3",
+ "image",
  "nostr",
  "rustix 1.1.6",
  "secrecy",
@@ -8789,6 +8793,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "ungov-blob",
  "ungov-core",
  "ungov-ipc",
  "ungov-proto",

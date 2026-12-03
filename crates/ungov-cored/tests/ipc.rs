@@ -731,10 +731,24 @@ async fn settings_are_saved_checked_and_applied() {
     let file = env.dir.path().join("config/config.toml");
     assert_eq!(
         ok(&env.sock, "settings.get", json!({})).await,
-        json!({"preset": "fast", "bridges": [], "retention_days": null})
+        json!({
+            "preset": "fast",
+            "bridges": [],
+            "retention_days": null,
+            "media_auto_fetch_max_bytes": 0,
+            "media_auto_fetch_group_stream": false,
+            "media_cache_max_mb": 256,
+        })
     );
     // Locked: saved, applied at unlock.
-    let set = json!({"preset": "paranoid", "bridges": [], "retention_days": 90});
+    let set = json!({
+        "preset": "paranoid",
+        "bridges": [],
+        "retention_days": 90,
+        "media_auto_fetch_max_bytes": 0,
+        "media_auto_fetch_group_stream": false,
+        "media_cache_max_mb": 256,
+    });
     ok(&env.sock, "settings.set", set.clone()).await;
     assert_eq!(ok(&env.sock, "settings.get", json!({})).await, set);
     let saved = std::fs::read_to_string(&file).unwrap();

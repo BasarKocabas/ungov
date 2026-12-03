@@ -90,6 +90,16 @@ else
   echo "none"
 fi
 
+step "allowed_kinds missing from the installed relay.toml"
+kinds() { awk '/^[[:space:]]*allowed_kinds[[:space:]]*=/ { f = 1 } f { print; if (/\]/) exit }' | grep -oE '[0-9]+' | sort -u; }
+missing_kinds=$(comm -23 <(kinds < crates/ungov-relay/relay.example.toml) <(sudo cat "$cfg" | kinds) | sort -n)
+if [[ -n $missing_kinds ]]; then
+  echo "WARNING: $cfg lacks these allowed_kinds of relay.example.toml (Phase 8 media needs 20, 10063):"
+  echo "  $(tr '\n' ' ' <<<"$missing_kinds")"
+else
+  echo "none"
+fi
+
 step "report"
 systemctl is-active ungov-relayd tor || true
 sudo ls -laZ /run/ungov-relay /run/ungov-relay-admin
