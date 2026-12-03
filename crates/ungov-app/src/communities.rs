@@ -22,6 +22,7 @@ use ungov_ipc::{
 
 use crate::dm::{self, Draft, Who};
 use crate::feed::{EditAction, MAX_NOTE};
+use crate::media::{self, Place};
 use crate::theme as t;
 use crate::{
     App, Fail, Home, Ident, Message, NAME_CHARS, NOTE_CHARS, NOTE_LINES, REASON_CHARS, Screen, ago,
@@ -192,11 +193,18 @@ pub struct Post {
     pub approved: bool,
     pub reported: bool,
     pub delivery: Option<Delivery>,
+    pub media: Vec<media::Attach>,
 }
 
 impl Post {
     pub fn from(p: CommunityPost) -> Self {
+        let media = p
+            .media
+            .iter()
+            .map(|m| media::Attach::public(&p.id, m, None))
+            .collect();
         Post {
+            media,
             id: p.id,
             author: Who::from(p.author),
             created_at: p.created_at,
@@ -1524,7 +1532,12 @@ impl App {
 
 // ---- views ----
 
-pub fn view<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+pub fn view<'a>(
+    c: &'a Communities,
+    md: &'a media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let banner = container(
         row![
             identicon(&me.npub, 20.0, Some(accent)),
@@ -1548,7 +1561,7 @@ pub fn view<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'a,
     let main_row = row![
         sidebar(c, accent),
         rule::vertical(1).style(line_rule),
-        main_pane(c, me, accent),
+        main_pane(c, md, me, accent),
     ]
     .height(Length::Fill);
 
@@ -1673,7 +1686,12 @@ fn sidebar_item<'a>(
     .into()
 }
 
-fn main_pane<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+fn main_pane<'a>(
+    c: &'a Communities,
+    md: &'a media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let inner: Element<'a, Message> = match &c.pane {
         Pane::Empty => column![
             label("Public communities")
@@ -1688,8 +1706,8 @@ fn main_pane<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'a
         ]
         .spacing(t::S2)
         .into(),
-        Pane::Posts => posts_view(c, me, accent),
-        Pane::Thread(th) => thread_view(c, th, me, accent),
+        Pane::Posts => posts_view(c, md, me, accent),
+        Pane::Thread(th) => thread_view(c, md, th, me, accent),
         Pane::Moderators(m) => mods_view(c, m, accent),
         Pane::Create(f) => create_view(f, me, accent),
     };
@@ -1703,7 +1721,12 @@ fn main_pane<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'a
     .into()
 }
 
-fn posts_view<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+fn posts_view<'a>(
+    c: &'a Communities,
+    md: &'a media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let mut col = Column::new().spacing(t::S3);
 
     // Header
@@ -1881,7 +1904,7 @@ fn posts_view<'a>(c: &'a Communities, me: &'a Ident, accent: Color) -> Element<'
         ));
     } else {
         for p in &c.posts {
-            col = col.push(post_card(c, p, me, accent, false, None));
+            col = col.push(post_card(c, md, p, me, accent, false, None));
         }
     }
 
@@ -1978,6 +2001,7 @@ fn compose_box<'a>(
 
 fn post_card<'a>(
     c: &'a Communities,
+    md: &'a media::Media,
     p: &'a Post,
     me: &'a Ident,
     accent: Color,
@@ -2022,6 +2046,15 @@ fn post_card<'a>(
     ));
     if p.truncated {
         body = body.push(meta("Post text was truncated to 16 KiB."));
+    }
+    // A joined community counts as followed for auto-fetch; one only browsed does not.
+    let at = if c.detail.as_ref().is_some_and(|d| d.info.joined) {
+        Place::Followed
+    } else {
+        Place::Stranger
+    };
+    for a in &p.media {
+        body = body.push(media::card(md, a, at, accent));
     }
 
     // Votes & actions row
@@ -2198,6 +2231,7 @@ fn post_card<'a>(
 
 fn thread_view<'a>(
     c: &'a Communities,
+    md: &'a media::Media,
     th: &'a ThreadPane,
     me: &'a Ident,
     accent: Color,
@@ -2223,7 +2257,7 @@ fn thread_view<'a>(
         col = col.push(label(e.as_str()).size(t::META).color(t::FAILED));
     }
     for p in &th.posts {
-        col = col.push(post_card(c, p, me, accent, true, Some(&th.reply_to)));
+        col = col.push(post_card(c, md, p, me, accent, true, Some(&th.reply_to)));
     }
     if th.more {
         col = col.push(meta("Later replies aren't shown to keep this view fast."));

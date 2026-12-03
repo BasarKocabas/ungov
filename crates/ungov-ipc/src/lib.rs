@@ -4,6 +4,8 @@
 //! (guide 10.6). No result type carries a secret key (INV-3); a passphrase only ever travels
 //! from client to daemon, as [`Passphrase`].
 
+pub mod upload;
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1234,7 +1236,7 @@ pub enum MediaFetchMode {
 }
 
 /// Scoped cache key in `<data_dir>/media/<id>.db` — never an arbitrary URL or unscoped hash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaScope {
     Public { sha256: String },
@@ -1244,7 +1246,7 @@ pub enum MediaScope {
 }
 
 /// Local reference for `media.fetch` — never an arbitrary client-supplied URL (§8.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaFetchTarget {
     EventAttachment {

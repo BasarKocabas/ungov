@@ -13,6 +13,7 @@ mod frames;
 mod groups;
 mod ident;
 mod identicon;
+mod media;
 mod relays;
 mod settings;
 mod setup;
@@ -26,8 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
-    Column, Space, button, column, container, operation, row, rule, scrollable, text as label,
-    text_input,
+    Column, Space, button, column, container, operation, row, rule, scrollable, stack,
+    text as label, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Subscription, Task, Theme};
 use secrecy::SecretString;
@@ -148,6 +149,8 @@ struct Home {
     /// "Getting started" instead of the tabs: set when Home first opens with no identity.
     setup: bool,
     settings: settings::State,
+    /// Images of the active identity, as `messages`: replaced on every switch.
+    media: media::Media,
     /// The time animations are drawn at, refreshed every frame only while one runs.
     now: std::time::Instant,
 }
@@ -233,6 +236,7 @@ enum Message {
     Discover(feed::FeedMsg),
     Groups(groups::GroupMsg),
     Communities(communities::CommunityMsg),
+    Media(media::MediaMsg),
     Tab(Tab),
     ToggleSwitcher,
     CloseSwitcher,
@@ -823,6 +827,13 @@ impl App {
             Message::Identities(epoch, _) if epoch != self.epoch => Task::none(),
             Message::Identities(_, Ok(list)) => {
                 let identities = ident::idents(list);
+                let old_media = match &mut self.screen {
+                    Screen::Home(h) => Some(std::mem::replace(
+                        &mut h.media,
+                        media::Media::new(self.socket.clone(), 0, false),
+                    )),
+                    _ => None,
+                };
                 // A late or repeated list never switches away from the identity the user chose.
                 let (
                     chosen,
@@ -923,6 +934,12 @@ impl App {
                 if let communities::Pane::Thread(th) = &mut community_state.pane {
                     th.loading = false;
                 }
+                let auto_on = settings.auto_fetch();
+                let media = old_media
+                    .filter(|m| Some(m.identity()) == id)
+                    .unwrap_or_else(|| {
+                        media::Media::new(self.socket.clone(), id.unwrap_or(0), auto_on)
+                    });
                 self.screen = Screen::Home(Box::new(Home {
                     identities,
                     active,
@@ -938,6 +955,7 @@ impl App {
                     back,
                     setup,
                     settings,
+                    media,
                     now: std::time::Instant::now(),
                 }));
                 Task::batch([self.load_feed(), self.refresh_tab()])
@@ -969,6 +987,11 @@ impl App {
                 home.groups = groups::Groups::default();
                 home.communities = communities::Communities::default();
                 home.relays = relays::Relays::default();
+                home.media = media::Media::new(
+                    self.socket.clone(),
+                    home.identities[i].id,
+                    home.settings.auto_fetch(),
+                );
                 Task::batch([self.load_feed(), self.refresh_tab()])
             }
             Message::Tab(tab) => {
@@ -1011,6 +1034,9 @@ impl App {
             // Esc: close the switcher, else leave a thread or profile.
             Message::CloseSwitcher => {
                 if let Screen::Home(home) = &mut self.screen {
+                    if home.media.lightbox.is_some() {
+                        return home.media.update(media::MediaMsg::Close);
+                    }
                     if home.setup {
                     } else if home.switcher_open {
                         home.switcher_open = false;
@@ -1409,6 +1435,7 @@ impl App {
                 st.loading = false;
                 match r {
                     Ok(s) => {
+                        home.media.set_auto(s.media_auto_fetch_max_bytes > 0);
                         st.bridges =
                             iced::widget::text_editor::Content::with_text(&s.bridges.join("\n"));
                         st.saved = Some(s);
@@ -1702,6 +1729,10 @@ impl App {
             Message::Ident(m) => self.ident_update(m),
             Message::Groups(m) => self.groups_update(m),
             Message::Communities(m) => self.communities_update(m),
+            Message::Media(m) => match &mut self.screen {
+                Screen::Home(home) => home.media.update(m),
+                _ => Task::none(),
+            },
             Message::IdentityPass(Typed(s)) => {
                 if let Screen::Home(home) = &mut self.screen
                     && let Some(p) = &mut home.manage.panel
@@ -1932,7 +1963,10 @@ impl App {
             column![
                 self.top_bar(home),
                 rule::horizontal(1).style(line_rule),
-                body(home)
+                match media::lightbox(&home.media, accent) {
+                    Some(lb) => stack![body(home), lb].into(),
+                    None => body(home),
+                }
             ]
             .width(Length::Fill),
         ]
@@ -2135,19 +2169,21 @@ fn body(home: &Home) -> Element<'_, Message> {
         (Tab::Home, _) => return feed::view(home, feed::Pane::Home, home.accent()),
         (Tab::Discover, _) => return feed::view(home, feed::Pane::Discover, home.accent()),
         (Tab::Messages, _) => match home.identities.get(home.active) {
-            Some(me) => return dm::view(&home.messages, me, home.accent()),
+            Some(me) => return dm::view(&home.messages, &home.media, me, home.accent()),
             None => hint(
                 "Create an identity first: open the identity switcher, then Manage identities.",
             ),
         },
         (Tab::Groups, _) => match home.identities.get(home.active) {
-            Some(me) => return groups::view(&home.groups, me, home.accent()),
+            Some(me) => return groups::view(&home.groups, &home.media, me, home.accent()),
             None => hint(
                 "Create an identity first: open the identity switcher, then Manage identities.",
             ),
         },
         (Tab::Communities, _) => match home.identities.get(home.active) {
-            Some(me) => return communities::view(&home.communities, me, home.accent()),
+            Some(me) => {
+                return communities::view(&home.communities, &home.media, me, home.accent());
+            }
             None => hint(
                 "Create an identity first: open the identity switcher, then Manage identities.",
             ),

@@ -42,6 +42,8 @@ pub struct Who {
     pub npub: String,
     pub name: Option<String>,
     pub fingerprint: String,
+    /// Their onion-only profile picture, if they set one: shown beside the identicon.
+    pub picture: Option<Box<crate::media::Attach>>,
 }
 
 impl Who {
@@ -52,6 +54,10 @@ impl Who {
                 .map(|s| text::line(&s, NAME_CHARS))
                 .filter(|s| !s.is_empty()),
             fingerprint: text::line(&a.fingerprint, 16),
+            picture: a
+                .picture
+                .as_deref()
+                .map(|p| Box::new(crate::media::Attach::profile(&a.npub, false, p))),
             npub: a.npub,
         }
     }
@@ -76,6 +82,8 @@ pub struct Dm {
     pub created_at: u64,
     pub text: String,
     pub delivery: Option<Delivery>,
+    /// An encrypted image (NIP-17 `kind:15`).
+    pub media: Option<crate::media::Attach>,
 }
 
 /// Message text as typed. `Debug` never shows it (R-10; iced's debug tooling prints messages).
@@ -146,6 +154,7 @@ pub fn refresh(chat: &mut Chat, c: Conversation) {
                 text.push('…');
             }
             Dm {
+                media: m.media.as_ref().map(|a| crate::media::Attach::dm(&m.id, a)),
                 from_me: m.from_me,
                 created_at: m.created_at,
                 text,
@@ -183,7 +192,12 @@ pub fn delivery(d: Option<Delivery>) -> (String, Color) {
     }
 }
 
-pub fn view<'a>(m: &'a Messages, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+pub fn view<'a>(
+    m: &'a Messages,
+    md: &'a crate::media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let open = text_input("npub or nprofile", &m.peer_input)
         .id(PEER_ID)
         .on_input(Message::PeerInput)
@@ -256,7 +270,7 @@ pub fn view<'a>(m: &'a Messages, me: &'a Ident, accent: Color) -> Element<'a, Me
         )
         .padding([t::S3, t::S4])
         .into(),
-        Some(c) => chat_view(c, me, accent),
+        Some(c) => chat_view(c, md, me, accent),
     };
 
     row![
@@ -269,7 +283,12 @@ pub fn view<'a>(m: &'a Messages, me: &'a Ident, accent: Color) -> Element<'a, Me
     .into()
 }
 
-fn chat_view<'a>(c: &'a Chat, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+fn chat_view<'a>(
+    c: &'a Chat,
+    md: &'a crate::media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let mut head = row![identicon(&c.peer.npub, 24.0, None)]
         .spacing(t::S2)
         .align_y(Alignment::Center);
@@ -295,7 +314,7 @@ fn chat_view<'a>(c: &'a Chat, me: &'a Ident, accent: Color) -> Element<'a, Messa
         list = list.push(label("No messages yet.").color(t::QUIET));
     }
     for m in &c.messages {
-        list = list.push(bubble(m));
+        list = list.push(bubble(m, md, accent));
     }
     if let Some(d) = &c.sending {
         list = list.push(mine(
@@ -351,24 +370,43 @@ fn chat_view<'a>(c: &'a Chat, me: &'a Ident, accent: Color) -> Element<'a, Messa
     .into()
 }
 
-fn bubble(m: &Dm) -> Element<'_, Message> {
+/// An open conversation is with someone the user chose to talk to: its images load like a
+/// followed author's.
+fn bubble<'a>(m: &'a Dm, md: &'a crate::media::Media, accent: Color) -> Element<'a, Message> {
+    let image = m
+        .media
+        .as_ref()
+        .map(|a| crate::media::card(md, a, crate::media::Place::Followed, accent));
     if m.from_me {
         let (state, color) = delivery(m.delivery);
-        return mine(&m.text, ago(m.created_at), state, color);
+        let bubble = mine(&m.text, ago(m.created_at), state, color);
+        return match image {
+            Some(img) => column![
+                container(img)
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right),
+                bubble
+            ]
+            .spacing(2)
+            .into(),
+            None => bubble,
+        };
     }
     // Theirs: left, no background, no status line. A peer's text cannot pass for ours.
-    column![
-        user(
+    let mut col = column![].spacing(2).max_width(t::COLUMN);
+    if !m.text.is_empty() {
+        col = col.push(user(
             label(&m.text)
                 .size(t::BODY)
                 .line_height(t::LEADING)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-        ),
-        label(ago(m.created_at)).size(t::META).color(t::QUIET),
-    ]
-    .spacing(2)
-    .max_width(t::COLUMN)
-    .into()
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        ));
+    }
+    if let Some(img) = image {
+        col = col.push(img);
+    }
+    col.push(label(ago(m.created_at)).size(t::META).color(t::QUIET))
+        .into()
 }
 
 /// Ours: right, raised, with the app's own delivery line under it.

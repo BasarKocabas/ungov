@@ -6,6 +6,8 @@ use iced::{Background, Border, Color, Font, Theme, color, font};
 
 pub const GROUND: Color = color!(0x1c2026);
 pub const RAISED: Color = color!(0x252a31);
+/// Recessed: an image not loaded yet, and the box a loaded one sits in.
+pub const WELL: Color = color!(0x161a1f);
 pub const LINE: Color = color!(0x343b44);
 pub const TEXT: Color = color!(0xe4e7eb);
 pub const QUIET: Color = color!(0x8e98a4);
@@ -249,11 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn text_colours_meet_wcag_aa_on_both_surfaces() {
+    fn text_colours_meet_wcag_aa_on_every_surface() {
         let mut fg = vec![TEXT, QUIET, QUEUED, SENT, FAILED];
         fg.extend(HUES);
         for c in fg {
-            for bg in [GROUND, RAISED] {
+            for bg in [GROUND, RAISED, WELL] {
                 assert!(
                     contrast(c, bg) >= 4.5,
                     "{c:?} on {bg:?}: {}",

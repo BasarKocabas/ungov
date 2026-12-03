@@ -15,6 +15,7 @@ use ungov_ipc::{
     Page, ProfileInfo, Published, ReactionSet, RelayInfo, ThreadView,
 };
 
+use crate::media::{self, Place};
 use crate::theme as t;
 use crate::{
     App, Fail, Home, Ident, Message, NAME_CHARS, NOTE_CHARS, NOTE_LINES, Screen, VaultState, ago,
@@ -22,6 +23,8 @@ use crate::{
 };
 
 pub const FIND_ID: &str = "find";
+/// A picture post's title.
+const TITLE_CHARS: usize = 200;
 /// The daemon's limit on a note, in bytes (`social::MAX_NOTE`).
 pub const MAX_NOTE: usize = 16 * 1024;
 /// An nprofile with a handful of onion relay hints fits easily.
@@ -186,6 +189,7 @@ pub struct Profile {
     pub contact: String,
     pub who: Option<crate::dm::Who>,
     pub about: Option<String>,
+    pub banner: Option<Box<media::Attach>>,
     pub followed: bool,
     pub muted: bool,
     /// One of the vault's own identities: no follow or mute buttons.
@@ -221,6 +225,13 @@ pub struct NoteView {
     pub delivery: Option<Delivery>,
     /// Written by the active identity.
     pub mine: bool,
+    /// A picture post's (`kind:20`) title.
+    pub title: Option<String>,
+    /// A picture post: its images come first.
+    pub picture_post: bool,
+    pub media: Vec<media::Attach>,
+    /// The author's profile picture, beside the identicon.
+    pub picture: Option<media::Attach>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,8 +349,26 @@ pub fn note_view(n: ungov_ipc::Note, me: &str) -> NoteView {
     if n.truncated && !content.ends_with('…') {
         content.push('…');
     }
+    let media = n
+        .media
+        .iter()
+        .map(|m| media::Attach::public(&n.id, m, n.content_warning.as_deref()))
+        .collect();
+    let picture = n
+        .author
+        .picture
+        .as_deref()
+        .map(|p| media::Attach::profile(&n.author.npub, false, p));
     NoteView {
         mine: n.author.npub == me,
+        title: n
+            .title
+            .as_deref()
+            .map(|s| text::line(s, TITLE_CHARS))
+            .filter(|s| !s.is_empty()),
+        picture_post: n.kind == 20,
+        media,
+        picture,
         id: n.id,
         name: n
             .author
@@ -932,6 +961,7 @@ impl App {
                     contact: contact.clone(),
                     who: None,
                     about: None,
+                    banner: None,
                     followed: false,
                     muted: false,
                     mine,
@@ -1005,6 +1035,10 @@ impl App {
                             .about
                             .map(|a| text::block(&a, NOTE_CHARS, NOTE_LINES))
                             .filter(|a| !a.is_empty());
+                        p.banner = info
+                            .banner
+                            .as_deref()
+                            .map(|b| Box::new(media::Attach::profile(&info.author.npub, true, b)));
                         p.who = Some(dm::Who::from(info.author));
                         p.followed = followed;
                         p.muted = muted;
@@ -1430,10 +1464,10 @@ pub fn view<'a>(home: &'a Home, pane: Pane, accent: Color) -> Element<'a, Messag
     };
     let f = home.pane(pane);
     let content: Element<'_, Message> = match (&f.view, pane) {
-        (View::Feed, Pane::Home) => feed_view(f, me, accent),
+        (View::Feed, Pane::Home) => feed_view(f, &home.media, me, accent),
         (View::Feed, Pane::Discover) => discover_view(home, f, accent),
-        (View::Thread(th), _) => thread_view(f, th, me, accent),
-        (View::Profile(p), _) => profile_view(f, p, accent),
+        (View::Thread(th), _) => thread_view(f, &home.media, th, me, accent),
+        (View::Profile(p), _) => profile_view(f, &home.media, p, accent),
         (View::Following(fl), _) => following_view(f, fl, accent),
     };
     let list = scrollable(
@@ -1561,7 +1595,12 @@ fn composer<'a>(
     .into()
 }
 
-fn feed_view<'a>(f: &'a Feed, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+fn feed_view<'a>(
+    f: &'a Feed,
+    m: &'a media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let find = contact(&f.find);
     let pane = f.pane;
     let mut col = Column::new().spacing(t::S3).push(composer(
@@ -1607,9 +1646,11 @@ fn feed_view<'a>(f: &'a Feed, me: &'a Ident, accent: Color) -> Element<'a, Messa
         .color(t::QUIET)
         .line_height(t::LEADING)
         .into(),
-        Notes::Loaded(notes) => Column::with_children(notes.iter().map(|n| note(f, n, 0, accent)))
-            .spacing(t::S4)
-            .into(),
+        Notes::Loaded(notes) => {
+            Column::with_children(notes.iter().map(|n| note(f, m, n, 0, accent)))
+                .spacing(t::S4)
+                .into()
+        }
     };
     if f.older_window {
         col = col.push(
@@ -1662,6 +1703,7 @@ fn home_footer<'a>(f: &Feed, accent: Color) -> Element<'a, Message> {
 
 fn thread_view<'a>(
     f: &'a Feed,
+    m: &'a media::Media,
     th: &'a Thread,
     me: &'a Ident,
     accent: Color,
@@ -1677,7 +1719,7 @@ fn thread_view<'a>(
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
     for (depth, n) in &th.notes {
-        col = col.push(note(f, n, *depth, accent));
+        col = col.push(note(f, m, n, *depth, accent));
     }
     if th.more {
         col = col.push(
@@ -1723,16 +1765,33 @@ fn thread_view<'a>(
     .into()
 }
 
-fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, Message> {
+fn profile_view<'a>(
+    f: &'a Feed,
+    m: &'a media::Media,
+    p: &'a Profile,
+    accent: Color,
+) -> Element<'a, Message> {
     let pane = f.pane;
     let mut col = Column::new().spacing(t::S3).push(back(f));
     if p.loading && p.who.is_none() {
         col = col.push(label("Loading the profile…").color(t::QUIET));
     }
     if let Some(w) = &p.who {
+        // Their own and followed profiles load like the home feed; strangers' wait for a click.
+        let at = if p.followed || p.mine {
+            place(pane)
+        } else {
+            Place::Stranger
+        };
+        if let Some(b) = &p.banner {
+            col = col.push(media::card(m, b, at, accent));
+        }
         let mut head = row![identicon(&w.npub, 40.0, None)]
             .spacing(t::S3)
             .align_y(Alignment::Center);
+        if let Some(pic) = &w.picture {
+            head = head.push(media::avatar(m, pic, 40.0, at));
+        }
         let mut names = Column::new().spacing(2);
         names = names.push(match &w.name {
             Some(n) => name(label(n).font(t::SANS_BOLD).size(t::TITLE)),
@@ -1751,6 +1810,13 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
         );
         head = head.push(names);
         col = col.push(head);
+        if let Some(load) = w
+            .picture
+            .as_ref()
+            .and_then(|pic| media::load_button(m, pic, "Load profile picture", accent))
+        {
+            col = col.push(load);
+        }
         col = col.push(
             label(&w.npub)
                 .font(t::MONO)
@@ -1837,7 +1903,7 @@ fn profile_view<'a>(f: &'a Feed, p: &'a Profile, accent: Color) -> Element<'a, M
             );
         }
         for n in &p.notes {
-            col = col.push(note(f, n, 0, accent));
+            col = col.push(note(f, m, n, 0, accent));
         }
         col = col.push(older(pane, p.next.is_some(), p.older, accent));
     }
@@ -1858,6 +1924,7 @@ fn older<'a>(pane: Pane, more: bool, loading: bool, accent: Color) -> Element<'a
 
 /// Discover: pick one of the identity's relays and read its recent notes.
 fn discover_view<'a>(home: &'a Home, f: &'a Feed, accent: Color) -> Element<'a, Message> {
+    let m = &home.media;
     let pane = f.pane;
     let urls: Vec<String> = home.relays.list.iter().map(|r| r.url.clone()).collect();
     let mut col = Column::new().spacing(t::S3);
@@ -1933,9 +2000,11 @@ fn discover_view<'a>(home: &'a Home, f: &'a Feed, accent: Color) -> Element<'a, 
         .color(t::QUIET)
         .line_height(t::LEADING)
         .into(),
-        Notes::Loaded(notes) => Column::with_children(notes.iter().map(|n| note(f, n, 0, accent)))
-            .spacing(t::S4)
-            .into(),
+        Notes::Loaded(notes) => {
+            Column::with_children(notes.iter().map(|n| note(f, m, n, 0, accent)))
+                .spacing(t::S4)
+                .into()
+        }
     };
     col.push(body)
         .push(older(pane, f.next.is_some(), f.older, accent))
@@ -2042,12 +2111,30 @@ fn back<'a>(f: &Feed) -> Element<'a, Message> {
         .into()
 }
 
-fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Element<'a, Message> {
+/// Discover shows strangers: images there always wait for a click (the daemon also refuses
+/// to load a stranger's image without one).
+fn place(pane: Pane) -> Place {
+    match pane {
+        Pane::Home => Place::Followed,
+        Pane::Discover => Place::Stranger,
+    }
+}
+
+fn note<'a>(
+    f: &'a Feed,
+    m: &'a media::Media,
+    n: &'a NoteView,
+    depth: usize,
+    accent: Color,
+) -> Element<'a, Message> {
     let pane = f.pane;
     let author = button({
         let mut head = row![identicon(&n.npub, 20.0, None)]
             .spacing(t::S2)
             .align_y(Alignment::Center);
+        if let Some(p) = &n.picture {
+            head = head.push(media::avatar(m, p, 20.0, place(pane)));
+        }
         if let Some(who) = &n.name {
             head = head.push(name(label(who).font(t::SANS_BOLD)));
         }
@@ -2105,18 +2192,43 @@ fn note<'a>(f: &'a Feed, n: &'a NoteView, depth: usize, accent: Color) -> Elemen
         ));
     }
 
-    let mut col = column![
-        head,
+    let mut col = column![head].spacing(t::S1);
+    if let Some(title) = &n.title {
+        col = col.push(user(
+            label(title)
+                .size(t::BODY)
+                .font(t::SANS_BOLD)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+        ));
+    }
+    let images = (!n.media.is_empty()).then(|| {
+        Column::with_children(
+            n.media
+                .iter()
+                .map(|a| media::card(m, a, place(pane), accent)),
+        )
+        .spacing(t::S2)
+    });
+    let content = (!n.content.is_empty()).then(|| {
         user(
             // Fill: the default alignment follows the text's direction (right-to-left on the right).
             label(&n.content)
                 .size(t::BODY)
                 .line_height(t::LEADING)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-        ),
-    ]
-    .spacing(t::S1);
+                .width(Length::Fill),
+        )
+    });
+    // A picture post leads with its images; a note with its words.
+    let (first, second) = if n.picture_post {
+        (images.map(Element::from), content)
+    } else {
+        (content, images.map(Element::from))
+    };
+    for part in [first, second].into_iter().flatten() {
+        col = col.push(part);
+    }
     let mut meta = row![].spacing(t::S3);
     for c in [
         counts("like", "likes", n.likes_followed, n.likes_total),

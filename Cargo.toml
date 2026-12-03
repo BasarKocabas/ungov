@@ -44,6 +44,8 @@ futures-util = { version = "=0.3.34", default-features = false }
 hyper = { version = "=1.13.0", default-features = false }
 http-body-util = { version = "=0.1.5", default-features = false }
 image = { version = "=0.25.10", default-features = false }
+png = "=0.18.1"
+zune-jpeg = "=0.5.15"
 rusqlite = { version = "=0.40.2", default-features = false }
 argon2 = "=0.6.0"
 hkdf = "=0.13.0"

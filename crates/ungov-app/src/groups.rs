@@ -16,6 +16,7 @@ use ungov_ipc::{
 };
 
 use crate::dm::{self, Draft, Who};
+use crate::media;
 use crate::theme as t;
 use crate::{
     App, Fail, Home, Ident, Message, NAME_CHARS, NOTE_CHARS, NOTE_LINES, Screen, ago, alone, call,
@@ -95,6 +96,8 @@ pub struct Group {
     pub rule_changed: bool,
     pub broken: bool,
     pub channel_of: Option<String>,
+    /// The group's encrypted avatar, shown beside its mark once loaded.
+    pub avatar: Option<Box<media::Attach>>,
 }
 
 pub struct Invite {
@@ -184,6 +187,7 @@ pub struct Msg {
     pub created_at: u64,
     pub text: String,
     pub delivery: Option<Delivery>,
+    pub media: Vec<media::Attach>,
 }
 
 #[derive(Default)]
@@ -364,8 +368,13 @@ fn display(name: Option<&str>) -> &str {
     name.unwrap_or("Unnamed group")
 }
 
-fn msg(m: ungov_ipc::GroupMessageInfo) -> Msg {
+fn msg(group: &str, m: ungov_ipc::GroupMessageInfo) -> Msg {
     Msg {
+        media: m
+            .media
+            .iter()
+            .map(|a| media::Attach::group(group, &m.id, a))
+            .collect(),
         id: m.id,
         sender: Who::from(m.sender),
         from_me: m.from_me,
@@ -379,7 +388,8 @@ fn msg(m: ungov_ipc::GroupMessageInfo) -> Msg {
 /// newest page now shows.
 pub fn refresh(chat: &mut Chat, page: GroupMessages) {
     chat.loading = false;
-    let new: Vec<Msg> = page.messages.into_iter().map(msg).collect();
+    let group = chat.place.target().0.to_owned();
+    let new: Vec<Msg> = page.messages.into_iter().map(|m| msg(&group, m)).collect();
     let old = std::mem::replace(&mut chat.recent, new);
     if !chat.older.is_empty() {
         // Shown before and pushed out of the newest page by new ones: they join the older
@@ -405,6 +415,7 @@ pub fn refresh(chat: &mut Chat, page: GroupMessages) {
 /// An older page goes in front; messages already shown are skipped.
 pub fn prepend(chat: &mut Chat, page: GroupMessages) {
     chat.older_loading = false;
+    let group = chat.place.target().0.to_owned();
     let shown: std::collections::HashSet<String> = chat
         .older
         .iter()
@@ -415,7 +426,7 @@ pub fn prepend(chat: &mut Chat, page: GroupMessages) {
         .messages
         .into_iter()
         .filter(|m| !shown.contains(&m.id))
-        .map(msg)
+        .map(|m| msg(&group, m))
         .collect();
     older.append(&mut chat.older);
     chat.older = older;
@@ -853,6 +864,7 @@ impl App {
                         npub: i.inviter.npub.clone(),
                         name: i.inviter.name.clone(),
                         fingerprint: i.inviter.fingerprint.clone(),
+                        picture: None,
                     },
                     group: None,
                     loading: true,
@@ -1404,6 +1416,10 @@ pub fn loaded(g: &mut Groups, list: GroupList, invites: Invites, past: PastGroup
         .groups
         .into_iter()
         .map(|i| Group {
+            avatar: i
+                .avatar
+                .as_ref()
+                .map(|a| Box::new(media::Attach::group_avatar(&i.id, a))),
             name: group_name(&i.name),
             id: i.id,
             members: i.members,
@@ -1538,7 +1554,12 @@ fn person<'a>(w: &'a Who, size: f32) -> Element<'a, Message> {
     .into()
 }
 
-pub fn view<'a>(g: &'a Groups, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+pub fn view<'a>(
+    g: &'a Groups,
+    md: &'a media::Media,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let busy = g.busy();
     let mut side = Column::new().spacing(t::S1).padding([t::S3, t::S3]);
     if let Some(n) = &g.notice {
@@ -1602,6 +1623,10 @@ pub fn view<'a>(g: &'a Groups, me: &'a Ident, accent: Color) -> Element<'a, Mess
             button(
                 row![
                     mark(&x.id, 24.0),
+                    match &x.avatar {
+                        Some(a) => media::avatar(md, a, 24.0, media::Place::Followed),
+                        None => Space::new().width(0).into(),
+                    },
                     column![
                         name(label(display(x.name.as_deref())).font(t::SANS_BOLD)),
                         meta(sub),
@@ -1679,7 +1704,7 @@ pub fn view<'a>(g: &'a Groups, me: &'a Ident, accent: Color) -> Element<'a, Mess
         Pane::Members(m) => members_view(g, m, me, accent),
         Pane::Channel(f) => form_view(f, accent),
         Pane::Chat => match &g.chat {
-            Some(c) => chat_view(g, c, me, accent),
+            Some(c) => chat_view(g, md, c, me, accent),
             None => container(meta(
                 "Pick a group, or create one. Group messages are end-to-end encrypted for the \
                  members; relays see that the group is active and when, not who wrote.",
@@ -1800,7 +1825,13 @@ fn channel_name(g: &Groups, place: &Place) -> String {
     }
 }
 
-fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> Element<'a, Message> {
+fn chat_view<'a>(
+    g: &'a Groups,
+    md: &'a media::Media,
+    c: &'a Chat,
+    me: &'a Ident,
+    accent: Color,
+) -> Element<'a, Message> {
     let past = match &c.place {
         Place::Past(id) => g.past.iter().find(|p| &p.id == id),
         _ => None,
@@ -1810,8 +1841,16 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
         .map(|p| display(p.name.as_deref()))
         .or_else(|| group.map(|x| display(x.name.as_deref())))
         .unwrap_or("Unnamed group");
+    let avatar = group
+        .filter(|_| past.is_none())
+        .and_then(|x| x.avatar.as_deref())
+        .map_or_else(
+            || Space::new().width(0).into(),
+            |a| media::avatar(md, a, 24.0, media::Place::Followed),
+        );
     let mut head = row![
         mark(c.place.workspace(), 24.0),
+        avatar,
         name(label(gname).font(t::SANS_BOLD)),
     ]
     .spacing(t::S2)
@@ -1956,6 +1995,12 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
     if all.is_empty() && c.sending.is_none() && !c.loading {
         list = list.push(meta("No messages yet."));
     }
+    // A group the identity is in counts as followed for auto-fetch; a past one does not.
+    let at = if past.is_some() {
+        media::Place::Stranger
+    } else {
+        media::Place::Followed
+    };
     let mut last: Option<&str> = None;
     for m in all {
         if m.from_me {
@@ -1964,6 +2009,18 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
                 None => ("Waiting for the group to settle".into(), t::QUEUED),
             };
             list = list.push(dm::mine(&m.text, ago(m.created_at), state, color));
+            if !m.media.is_empty() {
+                list = list.push(
+                    container(
+                        Column::with_children(
+                            m.media.iter().map(|a| media::card(md, a, at, accent)),
+                        )
+                        .spacing(t::S2),
+                    )
+                    .width(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right),
+                );
+            }
             last = None;
         } else {
             // Each run of one sender starts with who it is (identicon, name, fingerprint).
@@ -1975,12 +2032,17 @@ fn chat_view<'a>(g: &'a Groups, c: &'a Chat, me: &'a Ident, accent: Color) -> El
                         .align_y(Alignment::Center),
                 );
             }
-            col = col.push(user(
-                label(&m.text)
-                    .size(t::BODY)
-                    .line_height(t::LEADING)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            ));
+            if !m.text.is_empty() {
+                col = col.push(user(
+                    label(&m.text)
+                        .size(t::BODY)
+                        .line_height(t::LEADING)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                ));
+            }
+            for a in &m.media {
+                col = col.push(media::card(md, a, at, accent));
+            }
             list = list.push(col);
             last = Some(m.sender.npub.as_str());
         }

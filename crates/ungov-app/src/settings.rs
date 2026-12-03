@@ -30,6 +30,15 @@ pub struct State {
     pub vault: VaultPass,
 }
 
+impl State {
+    /// Images load without a click (`media_auto_fetch_max_bytes > 0`); off until loaded.
+    pub fn auto_fetch(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_some_and(|s| s.media_auto_fetch_max_bytes > 0)
+    }
+}
+
 /// Changing the vault passphrase: the current one, the new one twice.
 #[derive(Default)]
 pub struct VaultPass {

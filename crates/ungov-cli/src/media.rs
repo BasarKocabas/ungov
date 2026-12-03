@@ -2,8 +2,8 @@
 //! chunked upload helpers shared with `post`, `community post`, `profile set`, `group send`,
 //! `group avatar`, and `dm send` (Phase 8 Task 5, `docs/MEDIA_DESIGN.md` §8.3).
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -12,16 +12,11 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use ungov_ipc::{
-    BlossomAuthMode, Client, IdentityRef, MAX_READ_CHUNK_BYTES, MAX_UPLOAD_CHUNK_BYTES, MediaChunk,
-    MediaDelete, MediaFetch, MediaFetchMode, MediaFetchTarget, MediaImage, MediaImageReq,
-    MediaReadChunk, MediaScope, MediaServerAdd, MediaServerRemove, MediaUploadAbort,
-    MediaUploadAck, MediaUploadBegin, MediaUploadChunk, MediaUploadCommit, MediaUploadStarted,
-    MediaUploaded, NoParams, PicturePublish, Preset, Settings, UploadPurpose, UploadRef,
+    BlossomAuthMode, Client, IdentityRef, MAX_READ_CHUNK_BYTES, MediaChunk, MediaDelete,
+    MediaFetch, MediaFetchMode, MediaFetchTarget, MediaImage, MediaImageReq, MediaReadChunk,
+    MediaScope, MediaServerAdd, MediaServerRemove, MediaUploadCommit, MediaUploaded, NoParams,
+    PicturePublish, Preset, Settings, UploadPurpose, UploadRef,
 };
-use zeroize::Zeroizing;
-
-/// Max raw upload file size accepted locally before staging (16 MiB, matches daemon cap).
-const MAX_LOCAL_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(crate) enum MediaCmd {
@@ -261,71 +256,14 @@ pub(crate) enum PresetArg {
     Paranoid,
 }
 
-/// Stream a local file into a connection-scoped staged upload session (`<= 512 KiB` per chunk).
-/// Sends no file name: the daemon names the image `image.<ext>`.
+/// Stream a local file into a connection-scoped staged upload session. Sends no file name: the
+/// daemon names the image `image.<ext>`.
 pub(crate) fn stage_file(
     c: &mut Client,
     identity: i64,
     path: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut f = File::open(path)?;
-    let meta = f.metadata()?;
-    if meta.len() == 0 {
-        return Err("image file is empty".into());
-    }
-    if meta.len() > MAX_LOCAL_UPLOAD_BYTES {
-        return Err(format!(
-            "image file exceeds maximum staged upload size ({MAX_LOCAL_UPLOAD_BYTES} bytes)"
-        )
-        .into());
-    }
-    // Never the local file name: it can carry a capture time or a real name that
-    // group members would see next to the stripped image (DECISIONS 2026-12-03).
-    let started: MediaUploadStarted = c.call(
-        "media.upload_begin",
-        &MediaUploadBegin {
-            identity,
-            filename: None,
-        },
-    )?;
-    let upload_id = started.upload_id;
-    let mut buf = Zeroizing::new(vec![0u8; MAX_UPLOAD_CHUNK_BYTES]);
-    let mut seq = 0u32;
-    loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                let _: Result<Value, _> = c.call(
-                    "media.upload_abort",
-                    &MediaUploadAbort {
-                        upload_id: upload_id.clone(),
-                    },
-                );
-                return Err(e.into());
-            }
-        };
-        let data_b64 = B64.encode(&buf[..n]);
-        let res: Result<MediaUploadAck, _> = c.call(
-            "media.upload_chunk",
-            &MediaUploadChunk {
-                upload_id: upload_id.clone(),
-                seq,
-                data_b64,
-            },
-        );
-        if let Err(e) = res {
-            let _: Result<Value, _> = c.call(
-                "media.upload_abort",
-                &MediaUploadAbort {
-                    upload_id: upload_id.clone(),
-                },
-            );
-            return Err(e.into());
-        }
-        seq = seq.checked_add(1).ok_or("too many upload chunks")?;
-    }
-    Ok(upload_id)
+    Ok(ungov_ipc::upload::stage(c, identity, path, None)?)
 }
 
 /// Stage and commit one public image upload, returning the daemon's `MediaUploaded` descriptor.
