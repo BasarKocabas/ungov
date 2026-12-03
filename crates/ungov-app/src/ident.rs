@@ -11,10 +11,11 @@ use iced::{Alignment, Color, Element, Length, Task};
 use secrecy::SecretString;
 use ungov_ipc::{
     IdentityImport, IdentityInfo, IdentityRef, KeyRef, Passphrase, ProfileInfo, ProfileSet,
-    Published, Shared,
+    Published, Shared, UploadPurpose, UploadRef,
 };
 use zeroize::Zeroizing;
 
+use crate::media;
 use crate::theme as t;
 use crate::{App, Fail, Home, Ident, Message, Screen, Typed, VaultState, alone, call, ident_entry};
 
@@ -61,7 +62,12 @@ pub enum IdentMsg {
     ProfileName(String),
     ProfileAbout(crate::feed::EditAction),
     SaveProfile,
-    ProfileSaved(u64, i64, Result<Published, Fail>),
+    /// The picture's and banner's hashes as now published.
+    ProfileSaved(u64, i64, Result<(Option<String>, Option<String>), Fail>),
+    /// A picture (`false`) or banner (`true`) to upload.
+    ProfilePicks(bool, media::PickMsg),
+    /// Drop the published picture (`false`) or banner (`true`), or keep it.
+    ProfileDrop(bool, bool),
     ImportOpen(bool),
     ImportKey(Typed),
     ImportPass(Typed),
@@ -97,6 +103,28 @@ pub struct Panel {
     pub saved: bool,
     /// Profile: the current values arrived; without them there is no form to save.
     pub loaded: bool,
+    /// Profile: a new picture or banner to upload, the ones published now (their hashes) and
+    /// whether to drop them. A profile is replaced whole: saving resends what is kept.
+    pub picture: Look,
+    pub banner: Look,
+}
+
+/// A profile picture or banner in the editor.
+#[derive(Default)]
+pub struct Look {
+    pub picks: media::Picks,
+    pub current: Option<String>,
+    pub drop: bool,
+}
+
+impl Look {
+    /// What `profile.set` gets: a new upload, the current one, or nothing.
+    fn kept(&self) -> Option<UploadRef> {
+        self.current
+            .clone()
+            .filter(|_| !self.drop && self.picks.is_empty())
+            .map(|sha256| UploadRef { sha256, alt: None })
+    }
 }
 
 impl Panel {
@@ -120,6 +148,8 @@ impl Panel {
             about: text_editor::Content::new(),
             saved: false,
             loaded: false,
+            picture: Look::default(),
+            banner: Look::default(),
         }
     }
 }
@@ -496,6 +526,9 @@ fn profile_panel<'a>(p: &'a Panel, ident: &'a Ident) -> Element<'a, Message> {
                     .size(t::BODY)
                     .style(t::editor(hue)),
             );
+        col = col
+            .push(look(&p.picture, false, p.busy, hue))
+            .push(look(&p.banner, true, p.busy, hue));
         if let Some(e) = &p.error {
             col = col.push(small(e.clone(), t::FAILED));
         } else if p.saved {
@@ -513,6 +546,48 @@ fn profile_panel<'a>(p: &'a Panel, ident: &'a Ident) -> Element<'a, Message> {
         );
     }
     container(col).padding(t::S2).style(t::raised).into()
+}
+
+/// The picture or banner part of the profile editor.
+fn look<'a>(l: &'a Look, banner: bool, busy: bool, hue: Color) -> Element<'a, Message> {
+    let what = if banner { "Banner" } else { "Picture" };
+    let mut col = column![label(what).size(t::META).font(t::SANS_BOLD)].spacing(t::S1);
+    if l.current.is_some() && l.picks.is_empty() {
+        let (words, action, drop) = if l.drop {
+            ("Removed when you save.", "Keep it", false)
+        } else {
+            ("The published one stays.", "Remove it", true)
+        };
+        col = col.push(
+            row![
+                small(words, t::QUIET),
+                button(label(action).size(t::META))
+                    .padding([2.0, t::S2])
+                    .style(t::rail_item(false, hue))
+                    .on_press_maybe(
+                        (!busy).then_some(Message::Ident(IdentMsg::ProfileDrop(banner, drop)))
+                    ),
+            ]
+            .spacing(t::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    col = col.push(media::picks_view(
+        &l.picks,
+        1,
+        media::Words::None,
+        busy,
+        move |m| Message::Ident(IdentMsg::ProfilePicks(banner, m)),
+        hue,
+    ));
+    if !l.picks.is_empty() {
+        col = col.push(small(
+            "Shown next to your identicon and fingerprint, never instead of them. Anyone can \
+             download it from the image server.",
+            t::QUIET,
+        ));
+    }
+    col.into()
 }
 
 /// "Import an identity", under Create.
@@ -602,6 +677,14 @@ pub fn open_panel(app: &App, id: i64, kind: Kind) -> Task<Message> {
 }
 
 impl App {
+    /// The open panel of `kind`, whichever identity it is for.
+    fn panel_of_open(&mut self, kind: Kind) -> Option<&mut Panel> {
+        match &mut self.screen {
+            Screen::Home(home) => home.manage.panel.as_mut().filter(|p| p.kind == kind),
+            _ => None,
+        }
+    }
+
     /// The open panel of `kind` for identity `id`, if any.
     fn panel_of(&mut self, id: i64, kind: Kind) -> Option<&mut Panel> {
         match &mut self.screen {
@@ -672,6 +755,14 @@ impl App {
                             usize::MAX,
                         );
                         p.about = text_editor::Content::with_text(&about);
+                        p.picture = Look {
+                            current: info.author.picture.as_ref().map(|m| m.sha256.clone()),
+                            ..Look::default()
+                        };
+                        p.banner = Look {
+                            current: info.banner.as_ref().map(|m| m.sha256.clone()),
+                            ..Look::default()
+                        };
                         p.loaded = true;
                     }
                     Err(e) => {
@@ -747,18 +838,37 @@ impl App {
                 p.error = None;
                 let name = p.name.trim().to_owned();
                 let about = p.about.text().trim().to_owned();
-                let params = ProfileSet {
+                let mut params = ProfileSet {
                     identity: p.id,
                     name: (!name.is_empty()).then_some(name),
                     about: (!about.is_empty()).then_some(about),
-                    picture: None,
-                    banner: None,
+                    picture: p.picture.kept(),
+                    banner: p.banner.kept(),
                 };
                 let id = p.id;
-                // Mines its proof of work: a connection of its own.
-                Task::perform(alone(socket, "profile.set", params), move |r| {
-                    Message::Ident(IdentMsg::ProfileSaved(epoch, id, r))
-                })
+                let new_picture = p.picture.picks.items.clone();
+                let new_banner = p.banner.picks.items.clone();
+                // Uploads over Tor, then mines its proof of work: a connection of its own.
+                Task::perform(
+                    media::uploaded_then(socket, id, new_picture, UploadPurpose::Avatar, {
+                        move |c, picture| {
+                            if let Some(r) = picture.into_iter().next() {
+                                params.picture = Some(r);
+                            }
+                            let banner =
+                                media::upload_on(c, id, &new_banner, UploadPurpose::Banner)?;
+                            if let Some(r) = banner.into_iter().next() {
+                                params.banner = Some(r);
+                            }
+                            let _: Published = c.call("profile.set", &params)?;
+                            Ok((
+                                params.picture.map(|r| r.sha256),
+                                params.banner.map(|r| r.sha256),
+                            ))
+                        }
+                    }),
+                    move |r| Message::Ident(IdentMsg::ProfileSaved(epoch, id, r)),
+                )
             }
             IdentMsg::ProfileSaved(_, id, r) => {
                 match &r {
@@ -769,9 +879,43 @@ impl App {
                 if let Some(p) = self.panel_of(id, Kind::Profile).filter(|p| p.busy) {
                     p.busy = false;
                     match r {
-                        Ok(_) => p.saved = true,
+                        Ok((picture, banner)) => {
+                            p.saved = true;
+                            p.picture = Look {
+                                current: picture,
+                                ..Look::default()
+                            };
+                            p.banner = Look {
+                                current: banner,
+                                ..Look::default()
+                            };
+                        }
                         Err(e) => p.error = Some(e.to_string()),
                     }
+                }
+                Task::none()
+            }
+            IdentMsg::ProfilePicks(banner, m) => {
+                if let Some(p) = self.panel_of_open(Kind::Profile).filter(|p| !p.busy) {
+                    let look = if banner {
+                        &mut p.banner
+                    } else {
+                        &mut p.picture
+                    };
+                    look.picks.update(m, 1);
+                    p.saved = false;
+                }
+                Task::none()
+            }
+            IdentMsg::ProfileDrop(banner, drop) => {
+                if let Some(p) = self.panel_of_open(Kind::Profile).filter(|p| !p.busy) {
+                    let look = if banner {
+                        &mut p.banner
+                    } else {
+                        &mut p.picture
+                    };
+                    look.drop = drop;
+                    p.saved = false;
                 }
                 Task::none()
             }
@@ -880,5 +1024,32 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    #[test]
+    fn saving_a_profile_keeps_its_picture_unless_removed_or_replaced() {
+        let mut l = Look {
+            current: Some("ab".repeat(32)),
+            ..Look::default()
+        };
+        // kind 0 is replaced whole: the published picture goes with every save.
+        assert_eq!(l.kept().map(|r| r.sha256), Some("ab".repeat(32)));
+        l.drop = true;
+        assert!(l.kept().is_none());
+        l.drop = false;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("me.png");
+        std::fs::write(&f, b"x").unwrap();
+        l.picks
+            .update(media::PickMsg::Path(f.to_str().unwrap().into()), 1);
+        l.picks.update(media::PickMsg::Add, 1);
+        // A new one replaces it (uploaded on save).
+        assert!(l.kept().is_none());
+        assert!(Look::default().kept().is_none());
     }
 }

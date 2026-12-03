@@ -17,7 +17,7 @@ use ungov_ipc::{
     CommunityDetail, CommunityDiscover, CommunityInfo, CommunityModeratorSet, CommunityPage,
     CommunityPost, CommunityPostPublish, CommunityPosts, CommunityRef, CommunityReport,
     CommunityThread, CommunityThreadRef, CommunityViewSet, CommunityVote, Delivery, EventRef,
-    IdentityRef, ModerationView, Published, ReportReason, VaultState, Vote,
+    IdentityRef, ModerationView, Published, ReportReason, UploadPurpose, VaultState, Vote,
 };
 
 use crate::dm::{self, Draft, Who};
@@ -229,6 +229,8 @@ pub struct Compose {
     pub content: text_editor::Content,
     pub sending: bool,
     pub error: Option<String>,
+    /// Images for a new post (not replies).
+    pub picks: media::Picks,
 }
 
 pub struct ThreadPane {
@@ -376,6 +378,7 @@ impl Communities {
 
 #[derive(Debug, Clone)]
 pub enum CommunityMsg {
+    Picks(media::PickMsg),
     ListLoaded(i64, CommEpoch, Result<CommunityList, Fail>),
     Discover,
     Discovered(i64, CommEpoch, Result<bool, Fail>),
@@ -982,6 +985,12 @@ impl App {
                     }
                 }
             }
+            CommunityMsg::Picks(m) => {
+                if !c.compose.sending {
+                    c.compose.picks.update(m, crate::feed::MAX_IMAGES);
+                }
+                Task::none()
+            }
             CommunityMsg::ComposeAction(EditAction(action)) => {
                 if !c.compose.sending {
                     apply_edit(&mut c.compose.content, action);
@@ -994,22 +1003,41 @@ impl App {
                     return Task::none();
                 };
                 let text = c.compose.content.text();
-                if c.compose.sending || text.trim().is_empty() {
+                if c.compose.sending || (text.trim().is_empty() && c.compose.picks.is_empty()) {
                     return Task::none();
                 }
                 c.compose.sending = true;
                 c.compose.error = None;
                 let epoch = c.epoch;
-                let params = CommunityPostPublish {
-                    identity,
-                    community: selected,
-                    content: text,
-                    reply_to: None,
-                    attachments: Vec::new(),
-                };
-                Task::perform(alone(socket, "community.post", params), move |r| {
-                    cm(CommunityMsg::Posted(identity, epoch, r))
-                })
+                let picks = c.compose.picks.items.clone();
+                let done = move |r| cm(CommunityMsg::Posted(identity, epoch, r));
+                if picks.is_empty() {
+                    let params = CommunityPostPublish {
+                        identity,
+                        community: selected,
+                        content: text,
+                        reply_to: None,
+                        attachments: Vec::new(),
+                    };
+                    return Task::perform(alone(socket, "community.post", params), done);
+                }
+                Task::perform(
+                    media::uploaded_then(socket, identity, picks, UploadPurpose::Post, {
+                        move |cl, attachments| {
+                            Ok(cl.call(
+                                "community.post",
+                                &CommunityPostPublish {
+                                    identity,
+                                    community: selected,
+                                    content: text,
+                                    reply_to: None,
+                                    attachments,
+                                },
+                            )?)
+                        }
+                    }),
+                    done,
+                )
             }
             CommunityMsg::Posted(_, epoch, res) => {
                 if epoch != c.epoch {
@@ -1019,6 +1047,7 @@ impl App {
                 match res {
                     Ok(_) => {
                         c.compose.content = text_editor::Content::new();
+                        c.compose.picks = media::Picks::default();
                         c.compose.error = None;
                         c.posts_loading = false;
                         self.communities_refresh()
@@ -1884,12 +1913,15 @@ fn posts_view<'a>(
         // Compose box only shown once the community itself loaded.
         col = col.push(compose_box(
             &c.compose,
-            POST_COMPOSE_ID,
-            format!("Write a public post as {}", me.label),
-            "Post publicly",
+            BoxWords {
+                id: POST_COMPOSE_ID,
+                placeholder: format!("Write a public post as {}", me.label),
+                submit: "Post publicly",
+            },
             accent,
             |a| cm(CommunityMsg::ComposeAction(EditAction(a))),
             cm(CommunityMsg::PostSubmit),
+            Some(|m| cm(CommunityMsg::Picks(m))),
         ));
         col = col.push(rule::horizontal(1).style(line_rule));
     } else if c.detail_loading || c.fetching {
@@ -1945,21 +1977,28 @@ fn view_btn<'a>(
         .into()
 }
 
-fn compose_box<'a>(
-    c: &'a Compose,
+/// A compose box's words: its widget id, placeholder and button.
+struct BoxWords {
     id: &'static str,
     placeholder: String,
-    submit_label: &'static str,
+    submit: &'static str,
+}
+
+fn compose_box<'a>(
+    c: &'a Compose,
+    words: BoxWords,
     accent: Color,
     on_action: impl Fn(text_editor::Action) -> Message + 'a,
     on_submit: Message,
+    picks: Option<fn(media::PickMsg) -> Message>,
 ) -> Element<'a, Message> {
-    let can = !c.sending && !c.content.text().trim().is_empty();
+    let can = !c.sending
+        && (!c.content.text().trim().is_empty() || (picks.is_some() && !c.picks.is_empty()));
     let submit = can.then_some(on_submit);
     let binding_submit = submit.clone();
     let editor = text_editor(&c.content)
-        .id(id)
-        .placeholder(placeholder)
+        .id(words.id)
+        .placeholder(words.placeholder)
         .on_action(on_action)
         .key_binding(move |kp| {
             if kp.modifiers.command() && matches!(kp.key.as_ref(), Key::Named(Named::Enter)) {
@@ -1975,12 +2014,24 @@ fn compose_box<'a>(
         .size(t::BODY)
         .style(t::editor(accent));
     let mut col = column![editor].spacing(t::S1);
+    if let Some(wrap) = picks {
+        col = col.push(media::picks_view(
+            &c.picks,
+            crate::feed::MAX_IMAGES,
+            media::Words::Alt,
+            c.sending,
+            wrap,
+            accent,
+        ));
+    }
     if let Some(e) = &c.error {
         col = col.push(label(e.as_str()).size(t::META).color(t::FAILED));
     }
     col.push(
         row![
-            label(if c.sending {
+            label(if c.sending && !c.picks.is_empty() {
+                "Publishing: uploading over Tor, then proof of work…"
+            } else if c.sending {
                 "Publishing: proof of work…"
             } else {
                 PUBLIC_NOTICE
@@ -1988,7 +2039,7 @@ fn compose_box<'a>(
             .size(t::META)
             .color(t::QUIET),
             Space::new().width(Length::Fill),
-            button(label(submit_label).size(t::META))
+            button(label(words.submit).size(t::META))
                 .padding([t::S1, t::S3])
                 .style(t::primary(accent))
                 .on_press_maybe(submit),
@@ -2278,12 +2329,15 @@ fn thread_view<'a>(
 
     col = col.push(compose_box(
         &th.reply,
-        REPLY_COMPOSE_ID,
-        format!("Write a public reply as {}", me.label),
-        "Reply publicly",
+        BoxWords {
+            id: REPLY_COMPOSE_ID,
+            placeholder: format!("Write a public reply as {}", me.label),
+            submit: "Reply publicly",
+        },
         accent,
         |a| cm(CommunityMsg::ReplyAction(EditAction(a))),
         cm(CommunityMsg::ReplySubmit),
+        None,
     ));
 
     col.into()

@@ -237,6 +237,7 @@ enum Message {
     Groups(groups::GroupMsg),
     Communities(communities::CommunityMsg),
     Media(media::MediaMsg),
+    MediaSet(settings::MediaSet),
     Tab(Tab),
     ToggleSwitcher,
     CloseSwitcher,
@@ -250,6 +251,7 @@ enum Message {
     Open(String),
     ChatLoaded(i64, String, Result<Conversation, Fail>),
     DraftChanged(dm::Draft),
+    DmPicks(media::PickMsg),
     Send,
     Sent(i64, String, dm::Draft, Result<Published, Fail>),
     RelaysLoaded(i64, Result<Vec<RelayInfo>, Fail>),
@@ -570,7 +572,12 @@ impl App {
             } else {
                 Task::none()
             };
-        Task::batch([settings, self.refresh_lists()])
+        let media = if matches!(&self.screen, Screen::Home(h) if h.tab == Tab::Settings) {
+            self.load_media_settings()
+        } else {
+            Task::none()
+        };
+        Task::batch([settings, media, self.refresh_lists()])
     }
 
     fn refresh_lists(&mut self) -> Task<Message> {
@@ -1206,6 +1213,15 @@ impl App {
                 }
                 Task::none()
             }
+            Message::DmPicks(m) => {
+                if let Screen::Home(home) = &mut self.screen
+                    && let Some(chat) = home.messages.chat.as_mut().filter(|c| c.sending.is_none())
+                {
+                    chat.picks.update(m, 1);
+                    chat.error = None;
+                }
+                Task::none()
+            }
             Message::Send => {
                 let Screen::Home(home) = &mut self.screen else {
                     return Task::none();
@@ -1216,24 +1232,42 @@ impl App {
                 let Some(chat) = &mut home.messages.chat else {
                     return Task::none();
                 };
-                if chat.sending.is_some() || chat.draft.0.trim().is_empty() {
+                let image = !chat.picks.is_empty();
+                if chat.sending.is_some() || (chat.draft.0.trim().is_empty() && !image) {
+                    return Task::none();
+                }
+                if image && !chat.draft.0.trim().is_empty() {
+                    chat.error = Some(dm::IMAGE_ALONE.into());
                     return Task::none();
                 }
                 let text = std::mem::take(&mut chat.draft);
                 chat.sending = Some(text.clone());
+                chat.sending_image = image;
                 chat.error = None;
                 let contact = chat.contact.clone();
-                let params = DmSend {
+                let mut params = DmSend {
                     identity,
                     peer: contact.clone(),
                     text: text.0.clone(),
                     attachment: None,
                 };
+                let done = move |r| Message::Sent(identity, contact.clone(), text.clone(), r);
+                if image {
+                    // Staged on a connection of its own; `dm.send` must run on the same one.
+                    let picks = chat.picks.items.clone();
+                    return Task::perform(
+                        media::staged_then(self.socket.clone(), identity, picks, false, {
+                            move |cl, ids| {
+                                params.attachment = ids.into_iter().next();
+                                Ok(cl.call("dm.send", &params)?)
+                            }
+                        }),
+                        done,
+                    );
+                }
                 // Finding the inbox over Tor and the proof of work can take tens of seconds: a
                 // connection of its own keeps other calls from waiting behind it.
-                Task::perform(alone(self.socket.clone(), "dm.send", params), move |r| {
-                    Message::Sent(identity, contact.clone(), text.clone(), r)
-                })
+                Task::perform(alone(self.socket.clone(), "dm.send", params), done)
             }
             Message::Sent(identity, contact, text, r) => {
                 // A reply for another identity or conversation is dropped; the message was still
@@ -1246,8 +1280,12 @@ impl App {
                     return Task::none();
                 };
                 chat.sending = None;
+                chat.sending_image = false;
                 match r {
-                    Ok(_) => self.load_chat(contact),
+                    Ok(_) => {
+                        chat.picks = media::Picks::default();
+                        self.load_chat(contact)
+                    }
                     Err(Fail::Locked) => self.follow_vault(VaultState::Locked),
                     Err(e) => {
                         dm::restore(chat, text);
@@ -1497,6 +1535,8 @@ impl App {
                     Err(Fail::Gone(e)) => return self.lost(e),
                     Err(e) => st.error = Some(e.to_string()),
                 }
+                let on = home.settings.auto_fetch();
+                home.media.set_auto(on);
                 Task::none()
             }
             Message::ShowBridges => {
@@ -1729,6 +1769,7 @@ impl App {
             Message::Ident(m) => self.ident_update(m),
             Message::Groups(m) => self.groups_update(m),
             Message::Communities(m) => self.communities_update(m),
+            Message::MediaSet(m) => self.media_settings(m),
             Message::Media(m) => match &mut self.screen {
                 Screen::Home(home) => home.media.update(m),
                 _ => Task::none(),
@@ -4157,7 +4198,7 @@ mod tests {
         let _ = app.update(id_msg(ident::IdentMsg::ProfileSaved(
             0,
             1,
-            Ok(Published { id: None }),
+            Ok((None, None)),
         )));
         assert!(home(&app).manage.panel.as_ref().unwrap().saved);
 

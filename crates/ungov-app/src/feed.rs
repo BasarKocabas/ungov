@@ -12,7 +12,8 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Task};
 use ungov_ipc::{
     Author, AuthorPage, Contact, Delivery, EventRef, FeedPage, IdentityRef, KeyRef, NotePublish,
-    Page, ProfileInfo, Published, ReactionSet, RelayInfo, ThreadView,
+    Page, PicturePublish, ProfileInfo, Published, ReactionSet, RelayInfo, ThreadView,
+    UploadPurpose,
 };
 
 use crate::media::{self, Place};
@@ -170,7 +171,17 @@ pub struct Compose {
     pub content: text_editor::Content,
     pub posting: bool,
     pub error: Option<String>,
+    /// Images for a new note (not replies).
+    pub picks: media::Picks,
+    /// Post the images as a picture post (`kind:20`) with this title and content warning.
+    pub picture: bool,
+    pub title: String,
+    pub warning: String,
 }
+
+/// NIP-92 attachments on a note; NIP-68 allows more, ours stop at the group limit.
+pub const MAX_IMAGES: usize = 4;
+const WARNING_CHARS: usize = 200;
 
 pub struct Thread {
     pub id: String,
@@ -256,6 +267,10 @@ impl std::fmt::Debug for EditAction {
 pub enum FeedMsg {
     Loaded(i64, FeedEpoch, Load, Result<Page, Fail>),
     Edit(Target, EditAction),
+    Picks(media::PickMsg),
+    PictureMode(bool),
+    Title(String),
+    Warning(String),
     Post(Target),
     Posted(i64, Target, Result<Published, Fail>),
     Like(String, bool),
@@ -434,6 +449,16 @@ pub fn depths(root: &str, notes: Vec<NoteView>) -> Vec<(usize, NoteView)> {
 /// Only public-key forms: a hex string could be a secret key pasted by mistake.
 pub fn contact(input: &str) -> Option<String> {
     dm::contact(input)
+}
+
+/// Words to post, or (a new note) images; a picture post needs its title.
+fn postable(c: &Compose, target: Target) -> bool {
+    let words = !c.content.text().trim().is_empty();
+    match target {
+        Target::Reply => words,
+        Target::Note if c.picture => !c.picks.is_empty() && !c.title.trim().is_empty(),
+        Target::Note => words || !c.picks.is_empty(),
+    }
 }
 
 /// Applies an editor action, refusing edits that would pass the daemon's limit.
@@ -702,6 +727,33 @@ impl App {
                 }
                 Task::none()
             }
+            FeedMsg::Picks(m) => {
+                if let Some(c) = self.composer(pane, Target::Note).filter(|c| !c.posting) {
+                    c.picks.update(m, MAX_IMAGES);
+                    if c.picks.is_empty() {
+                        c.picture = false;
+                    }
+                }
+                Task::none()
+            }
+            FeedMsg::PictureMode(on) => {
+                if let Some(c) = self.composer(pane, Target::Note).filter(|c| !c.posting) {
+                    c.picture = on && !c.picks.is_empty();
+                }
+                Task::none()
+            }
+            FeedMsg::Title(v) => {
+                if let Some(c) = self.composer(pane, Target::Note).filter(|c| !c.posting) {
+                    c.title = v.chars().take(TITLE_CHARS).collect();
+                }
+                Task::none()
+            }
+            FeedMsg::Warning(v) => {
+                if let Some(c) = self.composer(pane, Target::Note).filter(|c| !c.posting) {
+                    c.warning = v.chars().take(WARNING_CHARS).collect();
+                }
+                Task::none()
+            }
             FeedMsg::Edit(target, EditAction(a)) => {
                 if let Some(c) = self.composer(pane, target) {
                     // Read-only while posting: the result clears exactly what was sent.
@@ -723,25 +775,68 @@ impl App {
                     (_, Target::Reply) => return Task::none(),
                     (_, Target::Note) => None,
                 };
+                let socket = self.socket.clone();
                 let Some(c) = self.composer(pane, target) else {
                     return Task::none();
                 };
                 let content = c.content.text();
-                if c.posting || content.trim().is_empty() {
+                if c.posting || !postable(c, target) {
                     return Task::none();
                 }
                 c.posting = true;
                 c.error = None;
-                let params = NotePublish {
-                    identity,
-                    content,
-                    reply_to,
-                    attachments: Vec::new(),
+                let picks = match target {
+                    Target::Note => c.picks.items.clone(),
+                    Target::Reply => Vec::new(),
                 };
-                // Proof of work: on a connection of its own.
+                let done = move |r| msg(pane, FeedMsg::Posted(identity, target, r));
+                if picks.is_empty() {
+                    let params = NotePublish {
+                        identity,
+                        content,
+                        reply_to,
+                        attachments: Vec::new(),
+                    };
+                    // Proof of work: on a connection of its own.
+                    return Task::perform(alone(socket, "note.publish", params), done);
+                }
+                if c.picture {
+                    let title = c.title.trim().to_owned();
+                    let content_warning =
+                        Some(c.warning.trim().to_owned()).filter(|w| !w.is_empty());
+                    return Task::perform(
+                        media::uploaded_then(socket, identity, picks, UploadPurpose::Post, {
+                            move |cl, images| {
+                                Ok(cl.call(
+                                    "picture.publish",
+                                    &PicturePublish {
+                                        identity,
+                                        title,
+                                        content,
+                                        images,
+                                        content_warning,
+                                    },
+                                )?)
+                            }
+                        }),
+                        done,
+                    );
+                }
                 Task::perform(
-                    alone(self.socket.clone(), "note.publish", params),
-                    move |r| msg(pane, FeedMsg::Posted(identity, target, r)),
+                    media::uploaded_then(socket, identity, picks, UploadPurpose::Post, {
+                        move |cl, attachments| {
+                            Ok(cl.call(
+                                "note.publish",
+                                &NotePublish {
+                                    identity,
+                                    content,
+                                    reply_to,
+                                    attachments,
+                                },
+                            )?)
+                        }
+                    }),
+                    done,
                 )
             }
             FeedMsg::Posted(identity, target, r) => {
@@ -755,6 +850,10 @@ impl App {
                 match r {
                     Ok(_) => {
                         c.content = text_editor::Content::new();
+                        c.picks = media::Picks::default();
+                        c.picture = false;
+                        c.title.clear();
+                        c.warning.clear();
                         // In an older window the note lands out of sight: say where it went.
                         if let (Screen::Home(h), Some(conn), Target::Note, Pane::Home) =
                             (&self.screen, &self.conn, target, pane)
@@ -1547,7 +1646,7 @@ fn composer<'a>(
     accent: Color,
     id: &'static str,
 ) -> Element<'a, Message> {
-    let can = !c.posting && !c.content.text().trim().is_empty();
+    let can = !c.posting && postable(c, target);
     let post = can.then_some(msg(pane, FeedMsg::Post(target)));
     let binding_post = post.clone();
     let editor = text_editor(&c.content)
@@ -1568,12 +1667,55 @@ fn composer<'a>(
         .size(t::BODY)
         .style(t::editor(accent));
     let mut col = column![editor].spacing(t::S1);
+    if target == Target::Note {
+        col = col.push(media::picks_view(
+            &c.picks,
+            MAX_IMAGES,
+            media::Words::Alt,
+            c.posting,
+            move |m| msg(pane, FeedMsg::Picks(m)),
+            accent,
+        ));
+        if !c.picks.is_empty() {
+            col = col.push(
+                iced::widget::checkbox(c.picture)
+                    .label("Picture post: images first, with a title")
+                    .size(16)
+                    .text_size(t::META)
+                    .style(t::check(accent))
+                    .on_toggle_maybe(
+                        (!c.posting).then_some(move |on| msg(pane, FeedMsg::PictureMode(on))),
+                    ),
+            );
+        }
+        if c.picture {
+            let field = |hint: &'static str, v: &'a String, f: fn(String) -> FeedMsg| {
+                let mut i = text_input(hint, v)
+                    .padding(t::S1)
+                    .size(t::META)
+                    .style(t::input(accent));
+                if !c.posting {
+                    i = i.on_input(move |s| msg(pane, f(s)));
+                }
+                i
+            };
+            col = col
+                .push(field("Title (required)", &c.title, FeedMsg::Title))
+                .push(field(
+                    "Content warning (optional): shown instead, images load only on a click",
+                    &c.warning,
+                    FeedMsg::Warning,
+                ));
+        }
+    }
     if let Some(e) = &c.error {
         col = col.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
     col.push(
         row![
-            label(if c.posting {
+            label(if c.posting && !c.picks.is_empty() {
+                "Posting: uploading over Tor, then proof of work…"
+            } else if c.posting {
                 "Posting: proof of work…"
             } else {
                 "Ctrl+Enter posts"
@@ -2291,5 +2433,30 @@ fn reply_msg(f: &Feed, n: &NoteView) -> FeedMsg {
     match &f.view {
         View::Thread(_) => FeedMsg::ReplyTo(n.id.clone()),
         _ => FeedMsg::OpenThread(n.id.clone(), true),
+    }
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use super::*;
+
+    #[test]
+    fn what_can_be_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.png");
+        std::fs::write(&f, b"x").unwrap();
+        let mut c = Compose::default();
+        assert!(!postable(&c, Target::Note));
+        c.picks
+            .update(media::PickMsg::Path(f.to_str().unwrap().into()), MAX_IMAGES);
+        c.picks.update(media::PickMsg::Add, MAX_IMAGES);
+        // Images alone make a note; replies need words.
+        assert!(postable(&c, Target::Note));
+        assert!(!postable(&c, Target::Reply));
+        // A picture post needs its title.
+        c.picture = true;
+        assert!(!postable(&c, Target::Note));
+        c.title = "Dusk".into();
+        assert!(postable(&c, Target::Note));
     }
 }

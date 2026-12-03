@@ -23,10 +23,12 @@ use iced::widget::{
     text_input,
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Task};
+use ungov_ipc::upload::{self, MAX_LOCAL_UPLOAD_BYTES, StageError};
 use ungov_ipc::{
     Client, DmMediaInfo, GroupAvatarInfo, GroupMediaInfo, MAX_DISPLAY_DIM, MAX_READ_CHUNK_BYTES,
     MIN_DISPLAY_DIM, MediaAttachmentInfo, MediaChunk, MediaFetch, MediaFetchMode, MediaFetchTarget,
-    MediaFetched, MediaImage, MediaImageReq, MediaReadChunk, MediaScope, ProfileMediaInfo,
+    MediaFetched, MediaImage, MediaImageReq, MediaReadChunk, MediaScope, MediaUploadCommit,
+    MediaUploaded, ProfileMediaInfo, UploadPurpose, UploadRef,
 };
 
 use crate::theme as t;
@@ -939,6 +941,281 @@ pub fn lightbox<'a>(m: &'a Media, accent: Color) -> Option<Element<'a, Message>>
     ))
 }
 
+/// Images chosen for a post or message, before upload. The file's own name is shown here
+/// only: it is never sent (DECISIONS 2026-12-03).
+#[derive(Debug, Clone, Default)]
+pub struct Picks {
+    pub path: String,
+    pub items: Vec<Pick>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Pick {
+    pub path: PathBuf,
+    /// The local file name, sanitised, for this screen only.
+    pub shown: String,
+    pub size: u64,
+    /// Alt text (public images) or a name others see (group images), as typed.
+    pub words: String,
+}
+
+impl std::fmt::Debug for Pick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pick")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PickMsg {
+    Path(String),
+    Add,
+    Words(usize, String),
+    Remove(usize),
+}
+
+/// What the per-image field is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Words {
+    /// Alt text, public with the image.
+    Alt,
+    /// A name group members see; empty sends `image.<ext>`.
+    Name,
+    None,
+}
+
+pub const STRIP_NOTICE: &str = "Metadata is removed and the image is re-encoded before upload.";
+const WORDS_CHARS: usize = 500;
+
+impl Picks {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn update(&mut self, m: PickMsg, max: usize) {
+        match m {
+            PickMsg::Path(p) => {
+                self.path = p.chars().take(PATH_CHARS).collect();
+                self.error = None;
+            }
+            PickMsg::Add => match pick(self.path.trim()) {
+                Ok(_) if self.items.len() >= max => {
+                    self.error = Some(if max == 1 {
+                        "One image per message.".into()
+                    } else {
+                        format!("At most {max} images.")
+                    });
+                }
+                Ok(p) => {
+                    self.items.push(p);
+                    self.path.clear();
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e.into()),
+            },
+            PickMsg::Words(i, w) => {
+                if let Some(p) = self.items.get_mut(i) {
+                    p.words = w.chars().take(WORDS_CHARS).collect();
+                }
+            }
+            PickMsg::Remove(i) => {
+                if i < self.items.len() {
+                    self.items.remove(i);
+                }
+            }
+        }
+    }
+}
+
+/// Checks a typed path before anything is read from it.
+fn pick(path: &str) -> Result<Pick, &'static str> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("Type the full path of an image file, starting with /.");
+    }
+    let meta = std::fs::metadata(&path).map_err(|_| "No file at that path.")?;
+    if !meta.is_file() {
+        return Err("That path is not a file.");
+    }
+    if meta.len() == 0 {
+        return Err("That file is empty.");
+    }
+    if meta.len() > MAX_LOCAL_UPLOAD_BYTES {
+        return Err("Images can be at most 16 MiB.");
+    }
+    let shown = path
+        .file_name()
+        .map(|n| text::line(&n.to_string_lossy(), NAME_CHARS))
+        .unwrap_or_default();
+    Ok(Pick {
+        path,
+        shown,
+        size: meta.len(),
+        words: String::new(),
+    })
+}
+
+/// The chosen images with their fields, and a path field to add another.
+pub fn picks_view<'a, F>(
+    p: &'a Picks,
+    max: usize,
+    words: Words,
+    busy: bool,
+    wrap: F,
+    accent: Color,
+) -> Element<'a, Message>
+where
+    F: Fn(PickMsg) -> Message + Copy + 'a,
+{
+    let mut col = column![].spacing(t::S1);
+    for (i, item) in p.items.iter().enumerate() {
+        let mut r = row![
+            label(format!("{} ({})", item.shown, bytes(item.size)))
+                .size(t::META)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .width(Length::FillPortion(2)),
+        ]
+        .spacing(t::S2)
+        .align_y(Alignment::Center);
+        let hint = match words {
+            Words::Alt => Some("Describe the image (optional, public)"),
+            Words::Name => Some("Name others see (optional)"),
+            Words::None => None,
+        };
+        if let Some(hint) = hint {
+            let mut field = text_input(hint, &item.words)
+                .padding(t::S1)
+                .size(t::META)
+                .style(t::input(accent))
+                .width(Length::FillPortion(3));
+            if !busy {
+                field = field.on_input(move |s| wrap(PickMsg::Words(i, s)));
+            }
+            r = r.push(field);
+        }
+        r = r.push(
+            button(label("Remove").size(t::META))
+                .padding([2.0, t::S2])
+                .style(t::rail_item(false, accent))
+                .on_press_maybe((!busy).then(|| wrap(PickMsg::Remove(i)))),
+        );
+        col = col.push(r);
+    }
+    if p.items.len() < max {
+        let can = !busy && !p.path.trim().is_empty();
+        let mut field = text_input("Add an image: full path of the file", &p.path)
+            .padding(t::S1)
+            .size(t::META)
+            .style(t::input(accent));
+        if !busy {
+            field = field
+                .on_input(move |s| wrap(PickMsg::Path(s)))
+                .on_submit_maybe(can.then(|| wrap(PickMsg::Add)));
+        }
+        col = col.push(
+            row![
+                field,
+                button(label("Add image").size(t::META))
+                    .padding([2.0, t::S2])
+                    .style(t::rail_item(false, accent))
+                    .on_press_maybe(can.then(|| wrap(PickMsg::Add))),
+            ]
+            .spacing(t::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    if let Some(e) = &p.error {
+        col = col.push(label(e.as_str()).size(t::META).color(t::FAILED));
+    }
+    if !p.items.is_empty() {
+        col = col.push(label(STRIP_NOTICE).size(t::META).color(t::QUIET));
+    }
+    col.into()
+}
+
+fn stage_fail(e: StageError) -> Fail {
+    match e {
+        StageError::Client(c) => Fail::from(c),
+        e => Fail::Other(e.to_string()),
+    }
+}
+
+/// Stages each image on one connection (`group.send`, `dm.send`, `group.avatar_set` must run
+/// on it too) and hands the staged ids to `then`. Names are sent only as typed (`named`).
+pub fn staged_then<R: Send + 'static>(
+    socket: PathBuf,
+    identity: i64,
+    picks: Vec<Pick>,
+    named: bool,
+    then: impl FnOnce(&mut Client, Vec<String>) -> Result<R, Fail> + Send + 'static,
+) -> impl Future<Output = Result<R, Fail>> {
+    worker(move || {
+        let mut c = connect(&socket)?;
+        let mut ids = Vec::with_capacity(picks.len());
+        for p in &picks {
+            let name = Some(p.words.trim().to_owned()).filter(|w| named && !w.is_empty());
+            ids.push(upload::stage(&mut c, identity, &p.path, name).map_err(stage_fail)?);
+        }
+        then(&mut c, ids)
+    })
+}
+
+/// Uploads each image to the identity's servers (stripped and re-encoded by the daemon), then
+/// hands `then` the references to publish with.
+pub fn uploaded_then<R: Send + 'static>(
+    socket: PathBuf,
+    identity: i64,
+    picks: Vec<Pick>,
+    purpose: UploadPurpose,
+    then: impl FnOnce(&mut Client, Vec<UploadRef>) -> Result<R, Fail> + Send + 'static,
+) -> impl Future<Output = Result<R, Fail>> {
+    worker(move || {
+        let mut c = connect(&socket)?;
+        let refs = upload_on(&mut c, identity, &picks, purpose)?;
+        then(&mut c, refs)
+    })
+}
+
+/// Stages and uploads each image on `c`; the alt text typed with it goes in its reference.
+pub fn upload_on(
+    c: &mut Client,
+    identity: i64,
+    picks: &[Pick],
+    purpose: UploadPurpose,
+) -> Result<Vec<UploadRef>, Fail> {
+    let mut refs = Vec::with_capacity(picks.len());
+    for p in picks {
+        let upload_id = upload::stage(c, identity, &p.path, None).map_err(stage_fail)?;
+        let up: MediaUploaded = c
+            .call(
+                "media.upload_commit",
+                &MediaUploadCommit {
+                    identity,
+                    upload_id,
+                    purpose,
+                },
+            )
+            .map_err(|e| no_server_hint(Fail::from(e)))?;
+        refs.push(UploadRef {
+            sha256: up.sha256,
+            alt: Some(p.words.trim().to_owned()).filter(|w| !w.is_empty()),
+        });
+    }
+    Ok(refs)
+}
+
+/// Points to where the missing servers are set.
+fn no_server_hint(e: Fail) -> Fail {
+    match e {
+        Fail::Other(m) if m.contains("no Blossom servers") => Fail::Other(
+            "This identity has no image server yet. Add one in Settings, Images.".into(),
+        ),
+        e => e,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,5 +1393,45 @@ mod tests {
         assert_eq!(box_size(Some((100, 50))), (CARD_W, CARD_W / 2.0));
         assert_eq!(box_size(Some((1, 100))).1, CARD_MAX_H);
         assert_eq!(box_size(Some((100, 1))).1, CARD_MIN_H);
+    }
+
+    #[test]
+    fn picks_check_the_path_and_keep_the_name_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("IMG_20261201_143022.jpg");
+        std::fs::write(&f, b"not really a jpeg").unwrap();
+        let mut p = Picks::default();
+        for (path, why) in [
+            ("relative/x.jpg", "full path"),
+            ("/nonexistent/x.jpg", "No file"),
+            (dir.path().to_str().unwrap(), "not a file"),
+        ] {
+            p.update(PickMsg::Path(path.into()), 1);
+            p.update(PickMsg::Add, 1);
+            assert!(p.error.as_deref().unwrap().contains(why), "{path}");
+            assert!(p.is_empty());
+        }
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        p.update(PickMsg::Path(empty.to_str().unwrap().into()), 1);
+        p.update(PickMsg::Add, 1);
+        assert!(p.is_empty());
+
+        p.update(PickMsg::Path(f.to_str().unwrap().into()), 1);
+        p.update(PickMsg::Add, 1);
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items[0].shown, "IMG_20261201_143022.jpg");
+        // The name is for this screen: what is sent is only what was typed.
+        assert!(p.items[0].words.is_empty());
+        assert!(!format!("{:?}", p.items[0]).contains("IMG_"));
+        // One at most here.
+        p.update(PickMsg::Path(f.to_str().unwrap().into()), 1);
+        p.update(PickMsg::Add, 1);
+        assert_eq!(p.items.len(), 1);
+        assert!(p.error.is_some());
+        p.update(PickMsg::Words(0, "x".repeat(WORDS_CHARS + 10)), 1);
+        assert_eq!(p.items[0].words.chars().count(), WORDS_CHARS);
+        p.update(PickMsg::Remove(0), 1);
+        assert!(p.is_empty());
     }
 }

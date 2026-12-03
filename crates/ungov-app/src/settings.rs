@@ -2,13 +2,19 @@
 //! keeps them in `config.toml`; preset and retention are saved on click, bridges on Save (it
 //! restarts Tor).
 
-use iced::widget::{Column, Space, button, column, row, text as label, text_editor, text_input};
-use iced::{Alignment, Color, Element, Length};
-use ungov_ipc::{Network, Preset, RETENTION_DAYS, Settings};
+use iced::widget::{
+    Column, Space, button, checkbox, column, row, text as label, text_editor, text_input,
+};
+use iced::{Alignment, Color, Element, Length, Task};
+use serde::de::IgnoredAny;
+use ungov_ipc::{
+    BlossomAuthMode, IdentityRef, MAX_AUTO_FETCH_BYTES, MediaCacheCleared, MediaCacheStatsInfo,
+    MediaServerAdd, MediaServerInfo, MediaServerRemove, Network, Preset, RETENTION_DAYS, Settings,
+};
 use zeroize::Zeroizing;
 
 use crate::theme as t;
-use crate::{Home, Message, Typed, feed};
+use crate::{App, Fail, Home, Message, Screen, Typed, alone, call, feed, media, text};
 
 pub const WIPE_ID: &str = "wipe-pass";
 
@@ -28,7 +34,53 @@ pub struct State {
     pub show_bridges: bool,
     pub wipe: Option<Wipe>,
     pub vault: VaultPass,
+    pub media: MediaSettings,
 }
+
+/// The active identity's image servers and cache. Belongs to one identity: reloaded when the
+/// tab shows another.
+#[derive(Default)]
+pub struct MediaSettings {
+    pub identity: Option<i64>,
+    pub servers: Option<Vec<MediaServerInfo>>,
+    pub stats: Option<MediaCacheStatsInfo>,
+    pub loading: bool,
+    pub input: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    /// Asking to remove this server.
+    pub remove: Option<String>,
+    /// Asking to clear the cache.
+    pub clear: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaSet {
+    Servers(i64, Result<Vec<MediaServerInfo>, Fail>),
+    Stats(i64, Result<MediaCacheStatsInfo, Fail>),
+    Input(String),
+    Add,
+    AskRemove(Option<String>),
+    Remove(String),
+    /// An add or removal finished.
+    Changed(i64, Result<(), Fail>),
+    AskClear(bool),
+    Clear,
+    Cleared(i64, Result<MediaCacheCleared, Fail>),
+    AutoFetch(u64),
+    GroupStream(bool),
+    CacheCap(u32),
+}
+
+/// Choices for loading images without a click: off, or up to this size.
+const AUTO_FETCH: [u64; 5] = [0, 1 << 20, 2 << 20, 4 << 20, MAX_AUTO_FETCH_BYTES];
+const CACHE_MB: [u32; 4] = [64, 256, 1024, 4096];
+const SERVER_CHARS: usize = 300;
+
+pub const AUTO_FETCH_WARNING: &str = "Loading images automatically tells the server that \
+     stores an image when you look at the post it is in. Images from people you don't follow, \
+     posts with a content warning and images of unknown size still wait for a click.";
 
 impl State {
     /// Images load without a click (`media_auto_fetch_max_bytes > 0`); off until loaded.
@@ -185,6 +237,9 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
              stay.",
             t::QUIET,
         ));
+    col = col
+        .push(Space::new().height(t::S3))
+        .push(images(home, shown, free, accent));
     col = col
         .push(Space::new().height(t::S3))
         .push(heading("Vault passphrase"))
@@ -374,4 +429,422 @@ fn vault_pass(v: &VaultPass, accent: Color) -> Element<'_, Message> {
         .on_press_maybe(ready.then_some(Message::ChangeVaultPass)),
     )
     .into()
+}
+
+fn mib(n: u64) -> String {
+    format!("{} MiB", n >> 20)
+}
+
+/// Images: loading without a click, the cache, and the active identity's servers.
+fn images<'a>(home: &'a Home, shown: &Settings, free: bool, accent: Color) -> Element<'a, Message> {
+    let ms = &home.settings.media;
+    let set = |m: MediaSet| Message::MediaSet(m);
+    let mut col = Column::new().spacing(t::S2).push(heading("Images"));
+
+    let auto = row(AUTO_FETCH.iter().map(|&n| {
+        let on = n == shown.media_auto_fetch_max_bytes;
+        let words = if n == 0 {
+            "Click to load".to_owned()
+        } else {
+            format!("Up to {}", mib(n))
+        };
+        choice(
+            words,
+            on,
+            accent,
+            (free && !on).then(|| set(MediaSet::AutoFetch(n))),
+        )
+    }))
+    .spacing(t::S2)
+    .wrap();
+    col = col
+        .push(small("Load images without a click", t::TEXT))
+        .push(auto);
+    if !AUTO_FETCH.contains(&shown.media_auto_fetch_max_bytes) {
+        col = col.push(small(
+            format!(
+                "Now: up to {}",
+                media::bytes(shown.media_auto_fetch_max_bytes)
+            ),
+            t::QUIET,
+        ));
+    }
+    col = col.push(small(AUTO_FETCH_WARNING, t::QUIET));
+    if shown.media_auto_fetch_max_bytes > 0 {
+        col = col.push(
+            checkbox(shown.media_auto_fetch_group_stream)
+                .label(
+                    "Also load group images without a click. Their size is only known while \
+                     loading; loading stops at the limit.",
+                )
+                .size(16)
+                .text_size(t::META)
+                .style(t::check(accent))
+                .on_toggle_maybe(free.then_some(|on| Message::MediaSet(MediaSet::GroupStream(on)))),
+        );
+    }
+
+    let cap = row(CACHE_MB.iter().map(|&n| {
+        let on = n == shown.media_cache_max_mb;
+        choice(
+            if n >= 1024 {
+                format!("{} GiB", n / 1024)
+            } else {
+                format!("{n} MiB")
+            },
+            on,
+            accent,
+            (free && !on).then(|| set(MediaSet::CacheCap(n))),
+        )
+    }))
+    .spacing(t::S2)
+    .wrap();
+    col = col
+        .push(Space::new().height(t::S2))
+        .push(small(
+            "Keep loaded images on this device, encrypted, up to",
+            t::TEXT,
+        ))
+        .push(cap);
+    if !CACHE_MB.contains(&shown.media_cache_max_mb) {
+        col = col.push(small(
+            format!("Now: {} MiB", shown.media_cache_max_mb),
+            t::QUIET,
+        ));
+    }
+    let Some(me) = home.identities.get(home.active) else {
+        return col.into();
+    };
+    if let Some(st) = &ms.stats {
+        col = col.push(small(
+            format!(
+                "{} holds {} image{} ({}).",
+                me.label,
+                st.entries,
+                if st.entries == 1 { "" } else { "s" },
+                media::bytes(st.bytes)
+            ),
+            t::QUIET,
+        ));
+        if ms.clear {
+            col = col.push(
+                column![
+                    small(
+                        format!(
+                            "Remove {}'s {} cached image{}? Seeing them again means loading \
+                             them over Tor again.",
+                            me.label,
+                            st.entries,
+                            if st.entries == 1 { "" } else { "s" },
+                        ),
+                        t::TEXT,
+                    ),
+                    row![
+                        button(label("Remove cached images"))
+                            .padding([t::S1, t::S3])
+                            .style(t::primary(t::FAILED))
+                            .on_press_maybe((!ms.busy).then(|| set(MediaSet::Clear))),
+                        button(label("Keep"))
+                            .padding([t::S1, t::S3])
+                            .style(t::rail_item(false, accent))
+                            .on_press_maybe((!ms.busy).then(|| set(MediaSet::AskClear(false)))),
+                    ]
+                    .spacing(t::S2),
+                ]
+                .spacing(t::S2),
+            );
+        } else if st.entries > 0 {
+            col = col.push(
+                button(label("Clear cache"))
+                    .padding([t::S1, t::S3])
+                    .style(t::rail_item(false, accent))
+                    .on_press_maybe((!ms.busy).then(|| set(MediaSet::AskClear(true)))),
+            );
+        }
+    }
+
+    col = col
+        .push(Space::new().height(t::S2))
+        .push(small(format!("Image servers of {}", me.label), t::TEXT))
+        .push(small(
+            "Your images are uploaded here (onion addresses only). Others learn the list from \
+             your profile; it's published to your write relays.",
+            t::QUIET,
+        ));
+    match &ms.servers {
+        None => col = col.push(small(if ms.loading { "Loading…" } else { "" }, t::QUIET)),
+        Some(list) if list.is_empty() => {
+            col = col.push(small("None yet: add one to post images.", t::QUIET));
+        }
+        Some(list) => {
+            for sv in list {
+                let shown_url = text::line(&sv.url, SERVER_CHARS);
+                let mut r = row![
+                    label(shown_url)
+                        .font(t::MONO)
+                        .size(t::META)
+                        .wrapping(iced::widget::text::Wrapping::Glyph)
+                        .width(Length::Fill),
+                ]
+                .spacing(t::S2)
+                .align_y(Alignment::Center);
+                if sv.auth_mode == BlossomAuthMode::Identity {
+                    r = r.push(small("signs uploads as you", t::QUEUED));
+                }
+                if ms.remove.as_deref() == Some(sv.url.as_str()) {
+                    r = r
+                        .push(
+                            button(label("Remove server").size(t::META))
+                                .padding([2.0, t::S2])
+                                .style(t::primary(t::FAILED))
+                                .on_press_maybe(
+                                    (!ms.busy).then(|| set(MediaSet::Remove(sv.url.clone()))),
+                                ),
+                        )
+                        .push(
+                            button(label("Keep").size(t::META))
+                                .padding([2.0, t::S2])
+                                .style(t::rail_item(false, accent))
+                                .on_press(set(MediaSet::AskRemove(None))),
+                        );
+                } else {
+                    r = r.push(
+                        button(label("Remove").size(t::META))
+                            .padding([2.0, t::S2])
+                            .style(t::rail_item(false, accent))
+                            .on_press_maybe(
+                                (!ms.busy).then(|| set(MediaSet::AskRemove(Some(sv.url.clone())))),
+                            ),
+                    );
+                }
+                col = col.push(r);
+            }
+            if let Some(url) = &ms.remove {
+                col = col.push(small(
+                    format!(
+                        "Remove {}? Images already uploaded there stay there; new ones go to \
+                         your other servers.",
+                        text::line(url, SERVER_CHARS)
+                    ),
+                    t::TEXT,
+                ));
+            }
+        }
+    }
+    let can_add = !ms.busy && !ms.input.trim().is_empty();
+    col = col.push(
+        row![
+            text_input("http://….onion", &ms.input)
+                .on_input(|s| Message::MediaSet(MediaSet::Input(s)))
+                .on_submit_maybe(can_add.then(|| set(MediaSet::Add)))
+                .padding(t::S2)
+                .size(t::META)
+                .font(t::MONO)
+                .style(t::input(accent)),
+            button(label(if ms.busy { "Saving…" } else { "Add server" }))
+                .padding([t::S1, t::S3])
+                .style(t::primary(accent))
+                .on_press_maybe(can_add.then(|| set(MediaSet::Add))),
+        ]
+        .spacing(t::S2)
+        .align_y(Alignment::Center),
+    );
+    if let Some(e) = &ms.error {
+        col = col.push(small(e.clone(), t::FAILED));
+    } else if let Some(n) = &ms.notice {
+        col = col.push(small(n.clone(), t::SENT));
+    }
+    col.into()
+}
+
+impl App {
+    /// Load the active identity's servers and cache size when Settings shows another
+    /// identity's (or none yet).
+    pub fn load_media_settings(&mut self) -> Task<Message> {
+        let (Screen::Home(home), Some(conn)) = (&mut self.screen, &self.conn) else {
+            return Task::none();
+        };
+        let Some(identity) = home.identities.get(home.active).map(|i| i.id) else {
+            return Task::none();
+        };
+        let ms = &mut home.settings.media;
+        if ms.identity == Some(identity) && (ms.servers.is_some() || ms.loading) {
+            return Task::none();
+        }
+        *ms = MediaSettings {
+            identity: Some(identity),
+            loading: true,
+            ..MediaSettings::default()
+        };
+        Task::batch([
+            Task::perform(
+                call(conn, "media.server_list", IdentityRef { identity }),
+                move |r| Message::MediaSet(MediaSet::Servers(identity, r)),
+            ),
+            self.media_stats(identity),
+        ])
+    }
+
+    fn media_stats(&self, identity: i64) -> Task<Message> {
+        let Some(conn) = &self.conn else {
+            return Task::none();
+        };
+        Task::perform(
+            call(conn, "media.cache_stats", IdentityRef { identity }),
+            move |r| Message::MediaSet(MediaSet::Stats(identity, r)),
+        )
+    }
+
+    pub fn media_settings(&mut self, m: MediaSet) -> Task<Message> {
+        match m {
+            MediaSet::AutoFetch(n) => {
+                return self.save_settings(|s| s.media_auto_fetch_max_bytes = n);
+            }
+            MediaSet::GroupStream(on) => {
+                return self.save_settings(|s| s.media_auto_fetch_group_stream = on);
+            }
+            MediaSet::CacheCap(n) => return self.save_settings(|s| s.media_cache_max_mb = n),
+            _ => {}
+        }
+        let socket = self.socket.clone();
+        let Screen::Home(home) = &mut self.screen else {
+            return Task::none();
+        };
+        let Some(active) = home.identities.get(home.active).map(|i| i.id) else {
+            return Task::none();
+        };
+        let ms = &mut home.settings.media;
+        // Answers for an identity no longer shown are dropped.
+        let mine = |id: i64| id == active && ms.identity == Some(id);
+        match m {
+            MediaSet::Servers(id, r) => {
+                if mine(id) {
+                    ms.loading = false;
+                    match r {
+                        Ok(list) => ms.servers = Some(list),
+                        Err(Fail::Gone(e)) => return self.lost(e),
+                        Err(e) => ms.error = Some(e.to_string()),
+                    }
+                }
+            }
+            MediaSet::Stats(id, r) => {
+                if mine(id) {
+                    match r {
+                        Ok(st) => ms.stats = Some(st),
+                        Err(Fail::Gone(e)) => return self.lost(e),
+                        Err(e) => ms.error = Some(e.to_string()),
+                    }
+                }
+            }
+            MediaSet::Input(s) => {
+                ms.input = s.chars().take(SERVER_CHARS).collect();
+                ms.error = None;
+                ms.notice = None;
+            }
+            MediaSet::Add => {
+                let url = ms.input.trim().to_owned();
+                if ms.busy || url.is_empty() {
+                    return Task::none();
+                }
+                ms.busy = true;
+                ms.error = None;
+                ms.notice = None;
+                let params = MediaServerAdd {
+                    identity: active,
+                    url,
+                    auth_mode: BlossomAuthMode::Ephemeral,
+                };
+                return Task::perform(
+                    alone::<_, IgnoredAny>(socket, "media.server_add", params),
+                    move |r| Message::MediaSet(MediaSet::Changed(active, r.map(|_| ()))),
+                );
+            }
+            MediaSet::AskRemove(url) => {
+                if !ms.busy {
+                    ms.remove = url;
+                }
+            }
+            MediaSet::Remove(url) => {
+                if ms.busy || ms.remove.as_deref() != Some(url.as_str()) {
+                    return Task::none();
+                }
+                ms.busy = true;
+                ms.error = None;
+                ms.notice = None;
+                let params = MediaServerRemove {
+                    identity: active,
+                    url,
+                };
+                return Task::perform(
+                    alone::<_, IgnoredAny>(socket, "media.server_remove", params),
+                    move |r| Message::MediaSet(MediaSet::Changed(active, r.map(|_| ()))),
+                );
+            }
+            MediaSet::Changed(id, r) => {
+                if !mine(id) {
+                    return Task::none();
+                }
+                ms.busy = false;
+                match r {
+                    Ok(()) => {
+                        let added = ms.remove.take().is_none();
+                        if added {
+                            ms.input.clear();
+                        }
+                        ms.notice =
+                            Some("Saved. The new list is queued for your write relays.".into());
+                        ms.loading = true;
+                        let Some(conn) = &self.conn else {
+                            return Task::none();
+                        };
+                        return Task::perform(
+                            call(conn, "media.server_list", IdentityRef { identity: id }),
+                            move |r| Message::MediaSet(MediaSet::Servers(id, r)),
+                        );
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(e) => ms.error = Some(e.to_string()),
+                }
+            }
+            MediaSet::AskClear(on) => {
+                if !ms.busy {
+                    ms.clear = on;
+                }
+            }
+            MediaSet::Clear => {
+                if ms.busy || !ms.clear {
+                    return Task::none();
+                }
+                ms.busy = true;
+                return Task::perform(
+                    alone(
+                        socket,
+                        "media.cache_clear",
+                        IdentityRef { identity: active },
+                    ),
+                    move |r| Message::MediaSet(MediaSet::Cleared(active, r)),
+                );
+            }
+            MediaSet::Cleared(id, r) => {
+                if !mine(id) {
+                    return Task::none();
+                }
+                ms.busy = false;
+                ms.clear = false;
+                match r {
+                    Ok(_) => {
+                        // What was drawn from the cache goes too.
+                        home.media =
+                            media::Media::new(self.socket.clone(), id, home.settings.auto_fetch());
+                        home.settings.media.notice = Some("Cached images removed.".into());
+                        return self.media_stats(id);
+                    }
+                    Err(Fail::Gone(e)) => return self.lost(e),
+                    Err(e) => ms.error = Some(e.to_string()),
+                }
+            }
+            MediaSet::AutoFetch(_) | MediaSet::GroupStream(_) | MediaSet::CacheCap(_) => {}
+        }
+        Task::none()
+    }
 }

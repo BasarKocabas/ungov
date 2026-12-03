@@ -18,6 +18,10 @@ pub const DRAFT_ID: &str = "dm-draft";
 pub const PEER_CHARS: usize = 1000;
 // shortcut: one-line field capped at 4000 characters; move to a multi-line editor (and the
 // NIP-44 limit) when long messages are wanted.
+/// An image goes in a message of its own.
+pub const IMAGE_ALONE: &str =
+    "An image is sent as a message of its own: send the text first, or remove the image.";
+
 pub const DRAFT_CHARS: usize = 4000;
 
 #[derive(Default)]
@@ -74,6 +78,10 @@ pub struct Chat {
     pub draft: Draft,
     /// Sent to the daemon, not yet accepted.
     pub sending: Option<Draft>,
+    /// An image to send (on its own: NIP-17 `kind:15` carries no text), and whether the one
+    /// being sent is an image.
+    pub picks: crate::media::Picks,
+    pub sending_image: bool,
     pub error: Option<String>,
 }
 
@@ -135,6 +143,8 @@ pub fn chat(contact: String, c: Conversation) -> Chat {
         loading: false,
         draft: Draft::default(),
         sending: None,
+        picks: crate::media::Picks::default(),
+        sending_image: false,
         error: None,
     };
     refresh(&mut chat, c);
@@ -320,7 +330,13 @@ fn chat_view<'a>(
         list = list.push(mine(
             &d.0,
             "now".into(),
-            "Preparing: finding their inbox, proof of work…".into(),
+            if c.sending_image {
+                "Preparing: encrypting and uploading the image over Tor, finding their inbox, \
+                 proof of work…"
+                    .into()
+            } else {
+                "Preparing: finding their inbox, proof of work…".into()
+            },
             t::QUEUED,
         ));
     }
@@ -334,7 +350,7 @@ fn chat_view<'a>(
     .size(t::META)
     .color(t::QUIET);
 
-    let can_send = c.sending.is_none() && !c.draft.0.trim().is_empty();
+    let can_send = c.sending.is_none() && (!c.draft.0.trim().is_empty() || !c.picks.is_empty());
     let compose = row![
         text_input(&format!("Message as {}", me.label), &c.draft.0)
             .id(DRAFT_ID)
@@ -351,6 +367,14 @@ fn chat_view<'a>(
     .spacing(t::S2);
 
     let mut bottom = column![notice].spacing(t::S2).padding([t::S3, t::S4]);
+    bottom = bottom.push(crate::media::picks_view(
+        &c.picks,
+        1,
+        crate::media::Words::None,
+        c.sending.is_some(),
+        Message::DmPicks,
+        accent,
+    ));
     if let Some(e) = &c.error {
         bottom = bottom.push(label(e.clone()).size(t::META).color(t::FAILED));
     }

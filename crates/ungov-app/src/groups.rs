@@ -9,10 +9,10 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length, Task};
 use ungov_ipc::{
-    ChannelAdd, ChannelPrivate, ChannelRef, ChannelRename, Channels, Delivery, GroupCreate,
-    GroupCreated, GroupMembers, GroupMessages, GroupPage, GroupRef, GroupReview, GroupSend,
-    Groups as GroupList, HistoryRule, IdentityRef, InviteRef, Invites, Members, PastGroups,
-    VaultState,
+    ChannelAdd, ChannelPrivate, ChannelRef, ChannelRename, Channels, Delivery, GroupAvatarSet,
+    GroupCreate, GroupCreated, GroupMediaServersSet, GroupMembers, GroupMessages, GroupPage,
+    GroupRef, GroupReview, GroupSend, GroupUpdateResult, Groups as GroupList, HistoryRule,
+    IdentityRef, InviteRef, Invites, Members, PastGroups, VaultState,
 };
 
 use crate::dm::{self, Draft, Who};
@@ -98,6 +98,8 @@ pub struct Group {
     pub channel_of: Option<String>,
     /// The group's encrypted avatar, shown beside its mark once loaded.
     pub avatar: Option<Box<media::Attach>>,
+    /// Onion servers for encrypted images (`0x800b`), sanitised; none: images can't be sent.
+    pub media_servers: Vec<String>,
 }
 
 pub struct Invite {
@@ -168,6 +170,9 @@ pub struct Chat {
     pub older_loading: bool,
     pub draft: Draft,
     pub sending: Option<Draft>,
+    /// Images with the message being written, and how many the one being sent has.
+    pub picks: media::Picks,
+    pub sending_images: usize,
     pub error: Option<String>,
     /// Asking to delete a past group's history, rename or remove a channel.
     pub confirm: Option<Confirm>,
@@ -230,6 +235,11 @@ pub struct MembersPane {
     pub error: Option<String>,
     /// Asked to leave: the daemon took it; another member applies it.
     pub left: bool,
+    /// Admins: an image server to add, a new avatar, and the state of either change.
+    pub server_input: String,
+    pub avatar: media::Picks,
+    pub media_busy: bool,
+    pub media_note: Option<(String, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +264,14 @@ pub struct ChannelForm {
 
 #[derive(Debug, Clone)]
 pub enum GroupMsg {
+    Picks(media::PickMsg),
+    ServerInput(String),
+    /// Set the group's image servers to this list (admins).
+    SetServers(Vec<String>),
+    AvatarPicks(media::PickMsg),
+    /// Upload the chosen avatar (`true`) or clear the current one.
+    SetAvatar(bool),
+    MediaSaved(String, Result<GroupUpdateResult, Fail>),
     Loaded(i64, Result<(GroupList, Invites, PastGroups), Fail>),
     Channels(i64, String, Result<Channels, Fail>),
     Pick(Place),
@@ -312,7 +330,7 @@ impl Groups {
             || match &self.pane {
                 Pane::New(n) => n.busy,
                 Pane::Review(r) => r.busy || r.loading,
-                Pane::Members(m) => m.busy,
+                Pane::Members(m) => m.busy || m.media_busy,
                 Pane::Channel(f) => f.busy,
                 Pane::Chat => false,
             }
@@ -445,11 +463,19 @@ fn new_chat(place: Place) -> Chat {
         older_loading: false,
         draft: Draft::default(),
         sending: None,
+        picks: media::Picks::default(),
+        sending_images: 0,
         error: None,
         confirm: None,
         busy: false,
     }
 }
+
+/// Images in one group message (MIP-04 / `MAX_NOTE_ATTACHMENTS`).
+const MAX_GROUP_IMAGES: usize = 4;
+const SERVER_CHARS: usize = 300;
+pub const NO_GROUP_SERVER: &str =
+    "This group has no image server yet. An admin can set one in the group's details.";
 
 /// Only public-key forms, as for DMs: a hex string could be a secret key pasted by mistake.
 pub fn contact(input: &str) -> Option<String> {
@@ -694,37 +720,164 @@ impl App {
                 }
                 Task::none()
             }
+            GroupMsg::ServerInput(v) => {
+                if let Pane::Members(p) = &mut g.pane
+                    && !p.media_busy
+                {
+                    p.server_input = v.chars().take(SERVER_CHARS).collect();
+                    p.media_note = None;
+                }
+                Task::none()
+            }
+            GroupMsg::AvatarPicks(m) => {
+                if let Pane::Members(p) = &mut g.pane
+                    && !p.media_busy
+                {
+                    p.avatar.update(m, 1);
+                    p.media_note = None;
+                }
+                Task::none()
+            }
+            GroupMsg::SetServers(servers) => {
+                let Pane::Members(p) = &mut g.pane else {
+                    return Task::none();
+                };
+                if p.media_busy {
+                    return Task::none();
+                }
+                p.media_busy = true;
+                p.media_note = None;
+                let group = p.group.clone();
+                let params = GroupMediaServersSet {
+                    identity,
+                    group: group.clone(),
+                    servers,
+                };
+                Task::perform(alone(socket, "group.media_servers_set", params), move |r| {
+                    Message::Groups(GroupMsg::MediaSaved(group.clone(), r))
+                })
+            }
+            GroupMsg::SetAvatar(set) => {
+                let Pane::Members(p) = &mut g.pane else {
+                    return Task::none();
+                };
+                if p.media_busy || (set && p.avatar.is_empty()) {
+                    return Task::none();
+                }
+                p.media_busy = true;
+                p.media_note = None;
+                let group = p.group.clone();
+                let back = group.clone();
+                let done = move |r| Message::Groups(GroupMsg::MediaSaved(back.clone(), r));
+                let picks = if set {
+                    p.avatar.items.clone()
+                } else {
+                    Vec::new()
+                };
+                // Staged on the connection that sets it.
+                Task::perform(
+                    media::staged_then(socket, identity, picks, false, move |cl, ids| {
+                        Ok(cl.call(
+                            "group.avatar_set",
+                            &GroupAvatarSet {
+                                identity,
+                                group,
+                                upload_id: ids.into_iter().next(),
+                            },
+                        )?)
+                    }),
+                    done,
+                )
+            }
+            GroupMsg::MediaSaved(group, r) => {
+                let Pane::Members(p) = &mut g.pane else {
+                    return Task::none();
+                };
+                if p.group != group {
+                    return Task::none();
+                }
+                p.media_busy = false;
+                match r {
+                    Ok(done) => {
+                        p.server_input.clear();
+                        p.avatar = media::Picks::default();
+                        p.media_note = Some((
+                            if done.queued {
+                                "Saved. It applies once the group settles an earlier change.".into()
+                            } else {
+                                "Saved.".into()
+                            },
+                            true,
+                        ));
+                        return self.groups_refresh();
+                    }
+                    Err(e) => p.media_note = Some((e.to_string(), false)),
+                }
+                Task::none()
+            }
+            GroupMsg::Picks(m) => {
+                if let Some(chat) = g.chat.as_mut().filter(|c| c.sending.is_none()) {
+                    chat.picks.update(m, MAX_GROUP_IMAGES);
+                }
+                Task::none()
+            }
             GroupMsg::Send => {
                 let can = can_send(g);
+                let servers = g
+                    .chat
+                    .as_ref()
+                    .and_then(|c| g.group(c.place.target().0))
+                    .is_some_and(|x| !x.media_servers.is_empty());
                 let Some(chat) = g.chat.as_mut().filter(|_| can) else {
                     return Task::none();
                 };
-                if chat.sending.is_some() || chat.draft.0.trim().is_empty() {
+                if chat.sending.is_some()
+                    || (chat.draft.0.trim().is_empty() && chat.picks.is_empty())
+                {
+                    return Task::none();
+                }
+                if !chat.picks.is_empty() && !servers {
+                    chat.error = Some(NO_GROUP_SERVER.into());
                     return Task::none();
                 }
                 let text = std::mem::take(&mut chat.draft);
                 chat.sending = Some(text.clone());
+                chat.sending_images = chat.picks.items.len();
                 chat.error = None;
                 let place = chat.place.clone();
                 let (group, channel) = place.target();
-                let params = GroupSend {
+                let mut params = GroupSend {
                     identity,
                     group: group.to_owned(),
                     channel: channel.map(str::to_owned),
                     text: text.0.clone(),
                     attachments: Vec::new(),
                 };
-                Task::perform(call(&conn, "group.send", params), move |r| {
+                let done = move |r| {
                     Message::Groups(GroupMsg::Sent(identity, place.clone(), text.clone(), r))
-                })
+                };
+                if chat.picks.is_empty() {
+                    return Task::perform(call(&conn, "group.send", params), done);
+                }
+                // Staged on a connection of its own; `group.send` must run on the same one.
+                let picks = chat.picks.items.clone();
+                Task::perform(
+                    media::staged_then(socket, identity, picks, true, move |cl, ids| {
+                        params.attachments = ids;
+                        Ok(cl.call("group.send", &params)?)
+                    }),
+                    done,
+                )
             }
             GroupMsg::Sent(_, place, text, r) => {
                 let Some(chat) = g.chat.as_mut().filter(|c| c.place == place) else {
                     return Task::none();
                 };
                 chat.sending = None;
+                chat.sending_images = 0;
                 match r {
                     Ok(()) => {
+                        chat.picks = media::Picks::default();
                         chat.loading = true;
                         page(&conn, identity, place, None)
                     }
@@ -994,6 +1147,10 @@ impl App {
                     confirm: None,
                     error: None,
                     left: false,
+                    server_input: String::new(),
+                    avatar: media::Picks::default(),
+                    media_busy: false,
+                    media_note: None,
                 });
                 members(&conn, identity, ws)
             }
@@ -1420,6 +1577,11 @@ pub fn loaded(g: &mut Groups, list: GroupList, invites: Invites, past: PastGroup
                 .avatar
                 .as_ref()
                 .map(|a| Box::new(media::Attach::group_avatar(&i.id, a))),
+            media_servers: i
+                .media_servers
+                .iter()
+                .map(|u| text::line(u, SERVER_CHARS))
+                .collect(),
             name: group_name(&i.name),
             id: i.id,
             members: i.members,
@@ -2048,7 +2210,12 @@ fn chat_view<'a>(
         }
     }
     if let Some(d) = &c.sending {
-        list = list.push(dm::mine(&d.0, "now".into(), "Sending…".into(), t::QUEUED));
+        let state = match c.sending_images {
+            0 => "Sending…".to_owned(),
+            1 => "Encrypting and uploading 1 image over Tor…".to_owned(),
+            n => format!("Encrypting and uploading {n} images over Tor…"),
+        };
+        list = list.push(dm::mine(&d.0, "now".into(), state, t::QUEUED));
     }
 
     let mut bottom = Column::new().spacing(t::S2).padding([t::S3, t::S4]);
@@ -2056,8 +2223,16 @@ fn chat_view<'a>(
         bottom = bottom.push(label(e.clone()).size(t::META).color(t::FAILED));
     }
     if past.is_none() && can_send(g) {
-        let ok = c.sending.is_none() && !c.draft.0.trim().is_empty();
+        let ok = c.sending.is_none() && (!c.draft.0.trim().is_empty() || !c.picks.is_empty());
         let target = channel_name(g, &c.place);
+        bottom = bottom.push(media::picks_view(
+            &c.picks,
+            MAX_GROUP_IMAGES,
+            media::Words::Name,
+            c.sending.is_some(),
+            |m| Message::Groups(GroupMsg::Picks(m)),
+            accent,
+        ));
         bottom = bottom.push(
             row![
                 text_input(&format!("Message {target} as {}", me.label), &c.draft.0)
@@ -2325,6 +2500,107 @@ fn review_view<'a>(r: &'a Review, me: &'a Ident, accent: Color) -> Element<'a, M
     pane("Invitation".to_owned(), body, accent, r.busy || r.loading)
 }
 
+/// Admins: where the group's encrypted images go, and its avatar.
+fn group_media<'a>(x: &'a Group, p: &'a MembersPane, accent: Color) -> Element<'a, Message> {
+    let busy = p.media_busy;
+    let mut col = column![
+        label("Images").size(t::META),
+        meta(
+            "Members' images are encrypted, then stored on these onion servers. Servers see \
+             only encrypted data."
+        ),
+    ]
+    .spacing(t::S1);
+    if x.media_servers.is_empty() {
+        col = col.push(meta("No image server: members can't send images yet."));
+    }
+    for url in &x.media_servers {
+        let rest: Vec<String> = x
+            .media_servers
+            .iter()
+            .filter(|u| *u != url)
+            .cloned()
+            .collect();
+        col = col.push(
+            row![
+                label(url.as_str())
+                    .font(t::MONO)
+                    .size(t::META)
+                    .wrapping(iced::widget::text::Wrapping::Glyph)
+                    .width(Length::Fill),
+                button(label("Remove").size(t::META))
+                    .padding([2.0, t::S2])
+                    .style(t::rail_item(false, accent))
+                    .on_press_maybe(
+                        (!busy).then(|| Message::Groups(GroupMsg::SetServers(rest.clone())))
+                    ),
+            ]
+            .spacing(t::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    let new = p.server_input.trim().to_owned();
+    let add = (!busy && !new.is_empty()).then(|| {
+        let mut all = x.media_servers.clone();
+        all.push(new.clone());
+        Message::Groups(GroupMsg::SetServers(all))
+    });
+    col = col.push(
+        row![
+            text_input("http://….onion", &p.server_input)
+                .on_input(|s| Message::Groups(GroupMsg::ServerInput(s)))
+                .on_submit_maybe(add.clone())
+                .padding(t::S1)
+                .size(t::META)
+                .font(t::MONO)
+                .style(t::input(accent)),
+            button(label("Add server").size(t::META))
+                .padding([2.0, t::S2])
+                .style(t::rail_item(false, accent))
+                .on_press_maybe(add),
+        ]
+        .spacing(t::S2)
+        .align_y(Alignment::Center),
+    );
+    col = col.push(label("Group picture").size(t::META));
+    if x.avatar.is_some() && p.avatar.is_empty() {
+        col = col.push(
+            button(label("Remove group picture").size(t::META))
+                .padding([2.0, t::S2])
+                .style(t::rail_item(false, accent))
+                .on_press_maybe((!busy).then_some(Message::Groups(GroupMsg::SetAvatar(false)))),
+        );
+    }
+    col = col.push(media::picks_view(
+        &p.avatar,
+        1,
+        media::Words::None,
+        busy,
+        |m| Message::Groups(GroupMsg::AvatarPicks(m)),
+        accent,
+    ));
+    if !p.avatar.is_empty() {
+        col = col.push(
+            button(label(if busy {
+                "Uploading…"
+            } else {
+                "Set group picture"
+            }))
+            .padding([t::S1, t::S3])
+            .style(t::primary(accent))
+            .on_press_maybe((!busy).then_some(Message::Groups(GroupMsg::SetAvatar(true)))),
+        );
+    }
+    if let Some((note, ok)) = &p.media_note {
+        col = col.push(label(note.as_str()).size(t::META).color(if *ok {
+            t::SENT
+        } else {
+            t::FAILED
+        }));
+    }
+    col.into()
+}
+
 fn members_view<'a>(
     g: &'a Groups,
     p: &'a MembersPane,
@@ -2436,6 +2712,10 @@ fn members_view<'a>(
             ]
             .spacing(t::S1),
         );
+    }
+
+    if admin && let Some(x) = group {
+        body = body.push(group_media(x, p, accent));
     }
 
     let admins = p.list.iter().filter(|(_, a)| *a).count();
