@@ -172,3 +172,19 @@ sudo systemctl daemon-reload
 # Kept until you delete them: /var/lib/ungov-blob (data), /var/lib/tor/ungov_blob (onion key),
 # /etc/ungov-blob (config), and the ungov-blob user (sudo userdel ungov-blob).
 ```
+
+---
+
+# Hardened client mode (`ungov-cored --tor-socks`)
+
+`ungov-cored --tor-socks <path>` reaches Tor only through the system tor's SOCKS socket and runs
+in the same sandbox as `ungov-app` (bubblewrap and a seccomp filter: no network at all). Needs the
+`bubblewrap` package. What the daemon checks before it starts:
+
+- The socket is a `SocksPort unix:<path>` in a directory of its own: any other socket there
+  (for example tor's `ControlSocket`) is refused. Recommended flags: `ExtendedErrors`.
+- Never `NoIsolateSOCKSAuth` (see "Never" above).
+- No `bridges` or `transports` in `config.toml`: with the system tor they belong in torrc.
+
+`ungov-cored --tor-socks <path> --sandbox-self-test` prints each sandbox check and exits. The
+systemd user unit and a tested torrc come with phase 9 task 2.

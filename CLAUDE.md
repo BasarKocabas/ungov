@@ -22,7 +22,7 @@ trusted-moderator overrides, followed-first vote ranking, Feed standing filters 
 Oneshot fetch/discovery, `community.*` IPC/CLI and Communities tab; media per section 11.5 and
 `docs/MEDIA_DESIGN.md`: onion Blossom server, image pipeline, encrypted cache, group/DM media,
 IPC/CLI, desktop UI in `ungov-app/src/media.rs`, fuzz targets `imeta`, `onion_url`,
-`blossom_http` run by `scripts/fuzz-media.sh`). Phase 9 is in progress (pins refreshed 2026-12-05). Attachment names are never
+`blossom_http` run by `scripts/fuzz-media.sh`). Phase 9 is in progress (pins refreshed 2026-12-05; task 1 done: `ungov-sandbox` = bubblewrap + seccomp for `ungov-app` and the hardened `ungov-cored --tor-socks`; both need `/usr/bin/bwrap`, and their self-tests run with `--sandbox-self-test`). Attachment names are never
 taken from local files. For any
 `ungov-app` design or UI code, invoke the `ungov-ui` skill first; it applies the UI safety
 rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where things stand.

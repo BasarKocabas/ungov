@@ -179,7 +179,8 @@ ungov/
 │   ├── ungov-cored/       # client daemon binary + IPC server
 │   ├── ungov-ipc/         # IPC message types and a client; no network deps
 │   ├── ungov-cli/         # command-line client of the IPC API
-│   └── ungov-app/         # iced desktop UI (phase 5)
+│   ├── ungov-app/         # iced desktop UI (phase 5)
+│   └── ungov-sandbox/     # network sandbox: bubblewrap + seccomp (phase 9; no network deps)
 ├── tests/                 # cross-crate integration tests
 ├── fuzz/                  # cargo-fuzz targets
 └── benches/
@@ -387,7 +388,7 @@ Everything above this crate (WebSocket, HTTP for NIP-11, sync) takes a `dyn Tran
 | Backend | When | Notes |
 |---|---|---|
 | `ArtiTransport` | Default on the client | Embeds `arti-client`. State and cache under the app data directory. Maps each `IsolationKey` to Arti's stream isolation (an isolated client handle or an isolation token per key). **VERIFY** that onion-service circuits honour isolation, and that vanguards are enabled in the pinned version. |
-| `SocksTransport` | Fallback, and for relay-side outbound connections later | Speaks SOCKS5 to a `tor` daemon over a Unix socket. Maps each `IsolationKey` to unique SOCKS credentials so Tor isolates the streams. |
+| `SocksTransport` | Fallback; hardened mode (`ungov-cored --tor-socks <path>`, phase 9); relay-side outbound connections later | Speaks SOCKS5 to a `tor` daemon over a Unix socket. Maps each `IsolationKey` to unique SOCKS credentials so Tor isolates the streams. In hardened mode the daemon runs in the same sandbox as the UI (section 12.1) and can reach nothing but that socket; bridges then belong in tor's configuration. |
 | `LoopbackTransport` | Tests and local development only | Maps fake onion addresses to local Unix sockets or loopback ports. Compiled only with the `dev` feature (INV-11). |
 
 ### 8.3 Client requirements
@@ -801,7 +802,7 @@ Outline only; write a detailed design and get human approval before starting.
 - The UI's dependency tree contains no HTTP, TLS or SOCKS crate (checked by `ci.sh`). Never load an image from a URL or a path supplied by the network. Images, when they arrive in phase 8, are decoded from bytes handed over by the core.
 - Render all user-generated text as plain text. No markup interpretation beyond line breaks and, optionally, a small safe subset implemented locally.
 - Lists are virtualised and paged through IPC cursors. The UI never loads a whole feed.
-- At startup the UI applies an operating-system sandbox that removes network access (phase 9), and has a self-test that proves it.
+- At startup the UI applies an operating-system sandbox that removes network access (phase 9), and has a self-test that proves it. Mechanism (owner, 2026-12-05; `crates/ungov-sandbox`): the process re-runs itself through bubblewrap in new user, network, PID, IPC and UTS namespaces on a root of `/usr`, `/etc` and `/sys` plus named paths (the Wayland socket, the daemon's socket directory, `/dev/dri`, the XDG Pictures/Download/Desktop/Documents folders read-only when they resolve to a plain folder under home and hold no socket), lets no inherited descriptor through, installs a seccomp filter that refuses every socket family but `AF_UNIX` and all of io_uring, and refuses to start unless it can verify all of that. `ungov-app --sandbox-self-test` prints each check.
 
 ### 12.2 Screens
 
@@ -967,8 +968,8 @@ Write the design document for section 11.5, get human approval, then implement t
 
 Tasks:
 
-1. UI sandbox: at startup, drop the ability to create internet sockets (seccomp filter or Landlock, or launch as a systemd transient unit with a private network namespace). Include a hidden self-test command that tries to open a TCP socket and must fail. **VERIFY** the mechanism against what iced (winit) needs on Wayland (Unix sockets for the compositor and D-Bus must still work).
-2. systemd units with hardening for `ungov-cored` (user unit) and `ungov-relayd` (system unit): no new privileges, no core dumps, restricted address families, read-only system directories.
+1. UI sandbox: at startup, drop the ability to create internet sockets (seccomp filter or Landlock, or launch as a systemd transient unit with a private network namespace). Include a hidden self-test command that tries to open a TCP socket and must fail. **VERIFY** the mechanism against what iced (winit) needs on Wayland (Unix sockets for the compositor and D-Bus must still work). Done as bubblewrap plus seccomp (section 12.1; owner, 2026-12-05: a private network namespace is required, which needs a private PID namespace and `/proc` too). The app needs no D-Bus. The same sandbox serves the daemon's hardened mode (`--tor-socks`, section 8.2).
+2. systemd units with hardening for `ungov-cored` (user unit) and `ungov-relayd` (system unit): no new privileges, no core dumps, restricted address families, read-only system directories. Also a unit for the hardened mode (`--tor-socks`, owner 2026-12-05) with the system tor's `SocksPort unix:` setup, and a real-Tor script for it.
 3. Relay: adaptive minimum PoW under load; an index over live subscriptions so matching a new event does not scan every subscription.
 4. Fuzzing campaigns for every parser; a 24-hour soak test with synthetic users.
 5. Scripted leak check (section 14.3).
