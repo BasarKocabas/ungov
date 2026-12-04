@@ -6391,6 +6391,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "secp256k1"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8698,6 +8707,7 @@ dependencies = [
  "serde",
  "tempfile",
  "ungov-ipc",
+ "ungov-sandbox",
  "unicode-normalization",
  "unicode-segmentation",
  "zeroize",
@@ -8820,6 +8830,7 @@ dependencies = [
  "ungov-ipc",
  "ungov-proto",
  "ungov-relay",
+ "ungov-sandbox",
  "ungov-transport",
  "zeroize",
 ]
@@ -8880,6 +8891,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ungov-relay",
+]
+
+[[package]]
+name = "ungov-sandbox"
+version = "0.0.0"
+dependencies = [
+ "rustix 1.1.6",
+ "seccompiler",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
