@@ -10,7 +10,7 @@ use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use ungov_core::sync::EngineConfig;
 use ungov_cored::{Config, Daemon, Options};
-use ungov_transport::{ArtiTransport, Transport};
+use ungov_transport::{ArtiTransport, SocksTransport, Transport};
 
 #[derive(Parser)]
 #[command(version, about = "ungov client daemon")]
@@ -24,6 +24,14 @@ struct Args {
     /// Default: `$XDG_CONFIG_HOME/ungov/config.toml` (optional file; Settings writes it).
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Hardened mode: reach Tor only through the system tor's SOCKS socket (`SocksPort
+    /// unix:<path>`), and run with no network inside bubblewrap and a seccomp filter. The
+    /// socket needs a directory of its own. Bridges are then tor's business, not ungov's.
+    #[arg(long, value_name = "PATH")]
+    tor_socks: Option<PathBuf>,
+    /// With `--tor-socks`: enter the sandbox, print what it blocks, and exit.
+    #[arg(long, hide = true, requires = "tor_socks")]
+    sandbox_self_test: bool,
 }
 
 /// `$var`, or `$HOME/<fallback>`, as an absolute path.
@@ -54,9 +62,8 @@ fn single_instance(dir: &Path) -> Result<File, String> {
     Ok(f)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // First, before any key can be in memory.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First, before any key can be in memory (again inside the sandbox: `exec` resets it).
     ungov_cored::disable_core_dumps()?;
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -76,6 +83,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(c) => c,
         None => xdg("XDG_CONFIG_HOME", ".config")?.join("ungov/config.toml"),
     })?;
+    let sock_dir = socket
+        .parent()
+        .ok_or("socket path has no directory")?
+        .to_path_buf();
+    let config_dir = config_path
+        .parent()
+        .ok_or("config path has no directory")?
+        .to_path_buf();
+    let tor_socks = match args.tor_socks {
+        Some(t) => {
+            let t = std::path::absolute(t)?;
+            // Checks (and creates) the directories it binds before anything else touches them.
+            let paths = ungov_sandbox::DaemonPaths::new(
+                data_dir.clone(),
+                sock_dir.clone(),
+                config_dir,
+                t.clone(),
+            )?;
+            if args.sandbox_self_test && !ungov_sandbox::is_inner() {
+                let c = ungov_sandbox::probe::control();
+                println!(
+                    "{} {}: {}",
+                    if c.passed { "ok  " } else { "FAIL" },
+                    c.name,
+                    c.detail
+                );
+            }
+            ungov_sandbox::enter(&ungov_sandbox::Profile::Daemon(paths))?;
+            if args.sandbox_self_test {
+                let report = ungov_sandbox::self_test(&[t, socket]);
+                print!("{}", report.render());
+                std::process::exit(if report.passed() { 0 } else { 1 });
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    private_dir(&sock_dir)?;
+    private_dir(&data_dir)?;
+
     let cfg: Config = if config_path.exists() {
         let text = fs::read_to_string(&config_path)?;
         // toml's own message quotes the line, which may be a bridge (R-10): its number only.
@@ -87,12 +134,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Config::default()
     };
     cfg.policy()?;
+    if tor_socks.is_some() && (!cfg.bridges.is_empty() || !cfg.transports.is_empty()) {
+        return Err(
+            "with --tor-socks, bridges and transports belong in tor's own configuration; \
+                    remove them from config.toml"
+                .into(),
+        );
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(data_dir, socket, config_path, cfg, tor_socks))
+}
 
+async fn run(
+    data_dir: PathBuf,
+    socket: PathBuf,
+    config_path: PathBuf,
+    cfg: Config,
+    tor_socks: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let sock_dir = socket.parent().ok_or("socket path has no directory")?;
-    private_dir(sock_dir)?;
     // Two locks: the data dir (one writer per vault and database) and the socket dir (so the
     // stale socket below is only ever removed by its owner).
-    private_dir(&data_dir)?;
     let _data_lock = single_instance(&data_dir)?;
     let _sock_lock = single_instance(sock_dir)?;
     // Safe to replace now: no other daemon holds the lock.
@@ -102,19 +166,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
-    private_dir(&data_dir.join("tor"))?;
+    let system_tor = tor_socks.is_some();
+    let make_transport: ungov_cored::MakeTransport = match tor_socks {
+        // The system tor: Arti's configuration (bridges) does not apply.
+        Some(path) => {
+            Box::new(move |_| Ok(SocksTransport::new(path.clone()) as Arc<dyn Transport>))
+        }
+        None => {
+            private_dir(&data_dir.join("tor"))?;
+            Box::new(|arti| {
+                let t = ArtiTransport::new(arti)?;
+                t.start_bootstrap();
+                Ok(t as Arc<dyn Transport>)
+            })
+        }
+    };
     let daemon = Daemon::new(Options {
         data_dir,
         own_uid: rustix::process::getuid().as_raw(),
         kdf: ungov_core::vault::tuned,
-        make_transport: Box::new(|arti| {
-            let t = ArtiTransport::new(arti)?;
-            t.start_bootstrap();
-            Ok(t as Arc<dyn Transport>)
-        }),
+        make_transport,
         engine: EngineConfig::default(),
         config: cfg,
         config_path: Some(config_path),
+        system_tor,
     })?;
     tracing::info!("ungov-cored listening (locked)");
 

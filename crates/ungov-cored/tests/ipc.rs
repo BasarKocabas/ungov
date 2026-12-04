@@ -55,6 +55,7 @@ fn start(uid: u32) -> Env {
             ..Config::default()
         },
         config_path: Some(dir.path().join("config/config.toml")),
+        system_tor: false,
     })
     .unwrap();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();

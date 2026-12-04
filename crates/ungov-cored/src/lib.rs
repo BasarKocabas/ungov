@@ -94,6 +94,9 @@ pub struct Options {
     pub config: Config,
     /// Where `settings.set` writes and `vault.wipe` deletes. `None`: settings can't be saved.
     pub config_path: Option<PathBuf>,
+    /// Hardened mode (`--tor-socks`): the transport is the system tor, so bridges are set in
+    /// tor's configuration and `settings.set` refuses them rather than ignore them.
+    pub system_tor: bool,
 }
 
 pub struct Daemon {
@@ -1873,6 +1876,12 @@ impl Daemon {
         next.media_auto_fetch_group_stream = p.media_auto_fetch_group_stream;
         next.media_cache_max_mb = Some(p.media_cache_max_mb);
         next.policy().map_err(|m| err(code::INVALID, &m))?;
+        if self.opts.system_tor && !next.bridges.is_empty() {
+            return Err(err(
+                code::INVALID,
+                "ungov-cored uses the system tor (--tor-socks): set bridges in tor's configuration",
+            ));
+        }
         // The checks Arti makes at start: a saved config must never make unlock fail.
         self.arti(&next).check().map_err(|e| match e {
             TransportError::Config(m) => err(code::INVALID, &m),

@@ -39,6 +39,7 @@ fn daemon(transport: &Arc<LoopbackTransport>) -> (tempfile::TempDir, PathBuf, Ar
             ..Config::default()
         },
         config_path: Some(dir.path().join("config/config.toml")),
+        system_tor: false,
     })
     .unwrap();
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();

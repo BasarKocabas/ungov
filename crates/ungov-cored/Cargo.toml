@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 ungov-core.workspace = true
 ungov-ipc.workspace = true
+ungov-sandbox.workspace = true
 ungov-proto.workspace = true
 ungov-transport.workspace = true
 nostr.workspace = true
