@@ -1230,10 +1230,10 @@ pub enum UploadPurpose {
 }
 
 /// Whether `media.fetch` was explicitly clicked or triggered by UI-view auto-fetch (INV-4).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Required on the wire: a caller that leaves it out is refused rather than given a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaFetchMode {
-    #[default]
     Explicit,
     Auto,
 }
@@ -1386,7 +1386,6 @@ pub struct PicturePublish {
 pub struct MediaFetch {
     pub identity: i64,
     pub target: MediaFetchTarget,
-    #[serde(default)]
     pub mode: MediaFetchMode,
 }
 
@@ -2339,8 +2338,13 @@ mod tests {
         };
         assert!(!format!("{gm:?}").contains("secret-meeting"));
 
-        let req: MediaFetch = serde_json::from_str(
+        // `mode` is required: leaving it out must not count as a click (INV-4).
+        assert!(serde_json::from_str::<MediaFetch>(
             r#"{"identity":1,"target":{"kind":"group_attachment","group":"aa","message_id":"bb","ord":0}}"#,
+        )
+        .is_err());
+        let req: MediaFetch = serde_json::from_str(
+            r#"{"identity":1,"target":{"kind":"group_attachment","group":"aa","message_id":"bb","ord":0},"mode":"explicit"}"#,
         )
         .unwrap();
         assert_eq!(req.mode, MediaFetchMode::Explicit);

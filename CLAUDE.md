@@ -9,7 +9,7 @@ pins, VERIFY results, deviations, measurements and open owner questions. Read th
 for the current task before writing code; don't re-read the whole file each session.
 
 ## Status
-Phases 0–7 are done (relay behind the system tor as an onion service; Arti and SOCKS
+Phases 0–8 are done (relay behind the system tor as an onion service; Arti and SOCKS
 transports; client daemon `ungov-cored` with vault, SQLCipher store, sync engine, IPC and
 feature 11.1; `ungov-cli` is an IPC client; NIP-17 DMs: Oneshot sending, NIP-42 inbox sync,
 the relay's kind-1059 policy, NIP-49 import; desktop app `ungov-app` in iced, talking to the
@@ -19,10 +19,11 @@ databases, Groups connection class with NIP-77 catch-up, 2 MiB welcomes/445s, si
 PoW, relay byte limits, history rule, invitation review, past groups and the 500-member
 simulation; public communities via NIP-72/22/56 with client-side moderation views, delta-based
 trusted-moderator overrides, followed-first vote ranking, Feed standing filters and bounded
-Oneshot fetch/discovery, `community.*` IPC/CLI and Communities tab). Phase 8 (media, section
-11.5, `docs/MEDIA_DESIGN.md` approved) is under way: tasks 1–6 done (onion Blossom server,
-image pipeline, encrypted cache, group/DM media, IPC/CLI, desktop UI in `ungov-app/src/media.rs`);
-task 7 (fuzzing, close) remains. Attachment names are never taken from local files. For any
+Oneshot fetch/discovery, `community.*` IPC/CLI and Communities tab; media per section 11.5 and
+`docs/MEDIA_DESIGN.md`: onion Blossom server, image pipeline, encrypted cache, group/DM media,
+IPC/CLI, desktop UI in `ungov-app/src/media.rs`, fuzz targets `imeta`, `onion_url`,
+`blossom_http` run by `scripts/fuzz-media.sh`). Phase 9 is next. Attachment names are never
+taken from local files. For any
 `ungov-app` design or UI code, invoke the `ungov-ui` skill first; it applies the UI safety
 rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where things stand.
 

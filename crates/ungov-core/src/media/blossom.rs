@@ -43,10 +43,21 @@ pub const DEFAULT_UPLOAD_POW_BITS: u8 = 16;
 pub const MAX_CLIENT_POW_BITS: u8 = 24;
 /// Maximum JSON Blob Descriptor response body size accepted from `PUT /upload`.
 const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
-/// BUD-11 expiration window in seconds ahead of client wall clock.
-const AUTH_LIFETIME_SECS: u64 = 120;
-/// Backdate BUD-11 `created_at` slightly to avoid clock-skew rejections.
-const AUTH_BACKDATE_SECS: u64 = 10;
+/// BUD-11 `expiration`, seconds ahead of the client clock: drawn uniformly per token from this
+/// range, so a token does not carry the device's exact clock, and long enough to outlast a
+/// 24-bit mine. Servers (ours: `ungov_blob::auth`) accept up to 600 s ahead.
+const AUTH_LIFETIME_SECS: std::ops::RangeInclusive<u64> = 240..=420;
+/// BUD-11 `created_at`, seconds behind the client clock (clock skew, and the same unlinkability
+/// reason), drawn uniformly per token. Servers accept up to 600 s behind.
+const AUTH_BACKDATE_SECS: std::ops::RangeInclusive<u64> = 5..=60;
+
+/// Uniform draw from `range` (span far below `u64::MAX`, so the modulo bias is negligible).
+fn random_in(range: &std::ops::RangeInclusive<u64>) -> Result<u64, BlossomError> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|_| BlossomError::Random)?;
+    let span = range.end() - range.start() + 1;
+    Ok(range.start() + u64::from_le_bytes(b) % span)
+}
 
 static X_SHA_256: HeaderName = HeaderName::from_static("x-sha-256");
 static X_REQUIRED_POW: HeaderName = HeaderName::from_static("x-required-pow");
@@ -209,7 +220,12 @@ fn parse_content_length(headers: &hyper::HeaderMap) -> Option<u64> {
 }
 
 fn parse_required_pow(headers: &hyper::HeaderMap) -> Option<u8> {
-    let raw = headers.get(&X_REQUIRED_POW)?.to_str().ok()?.trim();
+    parse_required_pow_value(headers.get(&X_REQUIRED_POW)?.to_str().ok()?)
+}
+
+/// Parse an `X-Required-PoW` header value: ASCII digits only, fitting in `u8`.
+pub fn parse_required_pow_value(raw: &str) -> Option<u8> {
+    let raw = raw.trim();
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -239,8 +255,10 @@ pub async fn build_auth_header(
         _ => return Err(BlossomError::Invalid("unsupported BUD-11 verb")),
     };
     let now = now_secs();
-    let created = now.saturating_sub(AUTH_BACKDATE_SECS);
-    let expiration = now.saturating_add(AUTH_LIFETIME_SECS).to_string();
+    let created = now.saturating_sub(random_in(&AUTH_BACKDATE_SECS)?);
+    let expiration = now
+        .saturating_add(random_in(&AUTH_LIFETIME_SECS)?)
+        .to_string();
     let server_host = server.addr().to_string();
     let hash = sha256_hex.to_owned();
     let keys = signer.clone();
@@ -487,6 +505,51 @@ struct RawDescriptor {
     uploaded: u64,
 }
 
+/// Parse and strictly validate a BUD-02 Blob Descriptor (the `PUT /upload` response body) for
+/// a blob `sha256_hex` uploaded to `server` (INV-1, INV-5, INV-6, INV-7).
+pub fn parse_upload_descriptor(
+    buf: &[u8],
+    server: &OnionHttpBase,
+    sha256_hex: &str,
+) -> Result<BlobDescriptor, BlossomError> {
+    if buf.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(BlossomError::BadDescriptor("descriptor too large"));
+    }
+    let raw: RawDescriptor =
+        serde_json::from_slice(buf).map_err(|_| BlossomError::BadDescriptor("malformed JSON"))?;
+    if raw.sha256 != sha256_hex {
+        return Err(BlossomError::BadDescriptor("descriptor sha256 mismatch"));
+    }
+    let url: OnionBlobUrl = raw
+        .url
+        .parse()
+        .map_err(|_| BlossomError::BadDescriptor("descriptor url is not an onion blob URL"))?;
+    // Strict descriptor validation (INV-1, INV-5, INV-6, INV-7): prevent a malicious server
+    // from injecting a mismatched port, hashless URL, or server-chosen tracking path prefix.
+    if url.base() != *server {
+        return Err(BlossomError::BadDescriptor(
+            "descriptor url host or port does not match upload server",
+        ));
+    }
+    if url.path().trim_start_matches('/').contains('/') {
+        return Err(BlossomError::BadDescriptor(
+            "descriptor url must be a root /<sha256>[.<ext>] path",
+        ));
+    }
+    if url.extracted_sha256() != Some(sha256_hex) {
+        return Err(BlossomError::BadDescriptor(
+            "descriptor url path must contain matching sha256",
+        ));
+    }
+    Ok(BlobDescriptor {
+        url,
+        sha256: raw.sha256,
+        size: raw.size,
+        mime: raw.mime,
+        uploaded: raw.uploaded,
+    })
+}
+
 async fn upload_once(
     transport: &Arc<dyn Transport>,
     server: &OnionHttpBase,
@@ -546,39 +609,7 @@ async fn upload_once(
                 buf.extend_from_slice(&data);
             }
         }
-        let raw: RawDescriptor = serde_json::from_slice(&buf)
-            .map_err(|_| BlossomError::BadDescriptor("malformed JSON"))?;
-        if raw.sha256 != sha256_hex {
-            return Err(BlossomError::BadDescriptor("descriptor sha256 mismatch"));
-        }
-        let url: OnionBlobUrl = raw
-            .url
-            .parse()
-            .map_err(|_| BlossomError::BadDescriptor("descriptor url is not an onion blob URL"))?;
-        // Strict descriptor validation (INV-1, INV-5, INV-6, INV-7): prevent a malicious server
-        // from injecting a mismatched port, hashless URL, or server-chosen tracking path prefix.
-        if url.base() != *server {
-            return Err(BlossomError::BadDescriptor(
-                "descriptor url host or port does not match upload server",
-            ));
-        }
-        if url.path().trim_start_matches('/').contains('/') {
-            return Err(BlossomError::BadDescriptor(
-                "descriptor url must be a root /<sha256>[.<ext>] path",
-            ));
-        }
-        if url.extracted_sha256() != Some(sha256_hex) {
-            return Err(BlossomError::BadDescriptor(
-                "descriptor url path must contain matching sha256",
-            ));
-        }
-        Ok(Ok(BlobDescriptor {
-            url,
-            sha256: raw.sha256,
-            size: raw.size,
-            mime: raw.mime,
-            uploaded: raw.uploaded,
-        }))
+        parse_upload_descriptor(&buf, server, sha256_hex).map(Ok)
     })
     .await;
 
@@ -732,4 +763,73 @@ pub async fn delete_blob(
     };
     guard.finish().await;
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ungov_proto::OnionV3Addr;
+
+    const H: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    fn server(port: u16) -> OnionHttpBase {
+        OnionHttpBase::from_parts(OnionV3Addr::from_public_key([42; 32]), port).unwrap()
+    }
+
+    fn descriptor(url: &str, sha: &str) -> Vec<u8> {
+        format!(r#"{{"url":"{url}","sha256":"{sha}","size":5,"type":"image/png","uploaded":1}}"#)
+            .into_bytes()
+    }
+
+    #[test]
+    fn upload_descriptor_is_strictly_validated() {
+        let srv = server(80);
+        let host = srv.host_header();
+        let ok =
+            parse_upload_descriptor(&descriptor(&format!("http://{host}/{H}.png"), H), &srv, H)
+                .unwrap();
+        assert_eq!(ok.sha256, H);
+        assert_eq!(ok.url.extracted_sha256(), Some(H));
+
+        let other = H.replacen('2', "3", 1);
+        let bad = [
+            descriptor(&format!("http://{host}/{H}.png"), &other),
+            descriptor(&format!("http://{host}:8080/{H}.png"), H),
+            descriptor(&format!("http://{host}/track/{H}.png"), H),
+            descriptor(&format!("http://{host}/{other}.png"), H),
+            descriptor(&format!("https://{host}/{H}.png"), H),
+            descriptor(&format!("http://example.com/{H}.png"), H),
+            b"not json".to_vec(),
+            vec![b' '; MAX_DESCRIPTOR_BYTES + 1],
+        ];
+        for b in bad {
+            assert!(matches!(
+                parse_upload_descriptor(&b, &srv, H),
+                Err(BlossomError::BadDescriptor(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn auth_times_are_drawn_from_their_ranges() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let b = random_in(&AUTH_BACKDATE_SECS).unwrap();
+            let l = random_in(&AUTH_LIFETIME_SECS).unwrap();
+            assert!(AUTH_BACKDATE_SECS.contains(&b) && AUTH_LIFETIME_SECS.contains(&l));
+            seen.insert(b);
+        }
+        assert!(seen.len() > 10, "backdate is not random");
+        // Inside the server's windows (`ungov_blob::auth`): 600 s behind, 600 s ahead.
+        assert!(*AUTH_BACKDATE_SECS.end() < 600 && *AUTH_LIFETIME_SECS.end() < 600);
+    }
+
+    #[test]
+    fn required_pow_header_is_digits_only() {
+        assert_eq!(parse_required_pow_value(" 20 "), Some(20));
+        assert_eq!(parse_required_pow_value("255"), Some(255));
+        for v in ["", "256", "+5", "-1", "1e2", "0x10", "２０"] {
+            assert_eq!(parse_required_pow_value(v), None, "{v:?}");
+        }
+    }
 }

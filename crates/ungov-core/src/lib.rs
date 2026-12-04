@@ -2111,7 +2111,18 @@ impl Core {
         &self,
         done: media::DmMediaFetchDone,
     ) -> Result<media::CachedBlobMeta, Error> {
-        self.store()?.identity_pubkey(done.identity)?;
+        // The message may have gone while the fetch ran off-lock (as for group media): cache
+        // nothing for a row that no longer exists or now names another blob.
+        let still_there = self
+            .store()?
+            .dm_media_row(done.identity, &done.rumor_id)?
+            .is_some_and(|row| {
+                row.ciphertext_sha256 == done.ciphertext_sha256
+                    && row.plaintext_sha256 == done.plaintext_sha256
+            });
+        if !still_there {
+            return Err(Error::Invalid("no such message"));
+        }
         let now = now_ms() / 1000;
         let scope = media::CacheScope::Dm {
             dm_id_hex: done.rumor_id.to_hex(),
@@ -4147,22 +4158,25 @@ impl Core {
         let engine = session.mls.engine(identity, &keys)?;
         // MDK copies of delete-rule (or forced-forget) groups whose forget failed before: again.
         let pending = sync::engine::lock(&session.store).mls_forget_list(identity)?;
+        // The cached media of a group with no past entry (delete rule) goes first; if that
+        // fails the entry stays pending and the whole step is retried on the next pass.
         for gid in pending {
+            let past = sync::engine::lock(&session.store).group_past_has(identity, &gid)?;
+            if !past {
+                let gid_hex = vault::hex(&gid);
+                let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
+                if media_cache
+                    .delete_scope_prefix(identity, &["group", "group_avatar"], &gid_hex)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
             if engine
                 .forget_group_local(&GroupId::new(gid.clone()))
                 .is_ok()
             {
-                let mut store = sync::engine::lock(&session.store);
-                if !store.group_past_has(identity, &gid)? {
-                    let gid_hex = vault::hex(&gid);
-                    let mut media_cache = session.media.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = media_cache.delete_scope_prefix(
-                        identity,
-                        &["group", "group_avatar"],
-                        &gid_hex,
-                    );
-                }
-                store.mls_forget_done(identity, &gid)?;
+                sync::engine::lock(&session.store).mls_forget_done(identity, &gid)?;
             }
         }
         for (id, raw) in &rows {

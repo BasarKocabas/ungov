@@ -265,6 +265,7 @@ impl PublicImeta {
         let mut size: Option<u64> = None;
         let mut dim: Option<(u32, u32)> = None;
         let mut alt: Option<String> = None;
+        let mut alt_seen = false;
         let mut fallbacks: Vec<OnionBlobUrl> = Vec::new();
 
         for item in &tag[1..] {
@@ -318,13 +319,15 @@ impl PublicImeta {
                     dim = Some(parse_dim(v).ok_or(MediaError::InvalidField("dim"))?);
                 }
                 "alt" => {
-                    if alt.is_some() {
+                    if alt_seen {
                         return Err(MediaError::DuplicateField("alt"));
                     }
+                    alt_seen = true;
                     if v.len() > MAX_IMETA_ALT_BYTES {
                         return Err(MediaError::InvalidField("alt"));
                     }
-                    alt = Some(v.to_owned());
+                    // An empty `alt` is no alt text (`to_tag` never writes one).
+                    alt = (!v.is_empty()).then(|| v.to_owned());
                 }
                 "fallback" => {
                     if let Ok(fb) = v.parse::<OnionBlobUrl>()
@@ -970,6 +973,31 @@ mod tests {
     const H1: &str = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553";
     const H2: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const NONCE: &str = "00112233445566778899aabb";
+
+    #[test]
+    fn empty_alt_is_no_alt_and_round_trips() {
+        let tag = |alts: &[&str]| -> Vec<String> {
+            let mut t = vec![
+                "imeta".to_owned(),
+                format!("url http://{DDG}.onion/{H1}.png"),
+                "m image/png".to_owned(),
+                format!("x {H1}"),
+            ];
+            t.extend(alts.iter().map(|a| format!("alt {a}")));
+            t
+        };
+        let p = PublicImeta::parse(&tag(&[""])).unwrap();
+        assert_eq!(p.alt, None);
+        assert_eq!(PublicImeta::parse(p.to_tag().as_slice()).unwrap(), p);
+        assert!(matches!(
+            PublicImeta::parse(&tag(&["", "x"])),
+            Err(MediaError::DuplicateField("alt"))
+        ));
+        assert_eq!(
+            PublicImeta::parse(&tag(&["a b"])).unwrap().alt.as_deref(),
+            Some("a b")
+        );
+    }
 
     #[test]
     fn canonicalize_marmot_media_type_follows_spec() {

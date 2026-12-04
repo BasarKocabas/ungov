@@ -179,7 +179,10 @@ where
         .timer(TokioTimer)
         .max_buf_size(MAX_HEADER_BUF)
         .header_read_timeout(Duration::from_secs(cfg.limits.header_timeout_secs.max(1)))
-        .keep_alive(false);
+        .keep_alive(false)
+        // A client may shut down its write side after the request (RFC 9112 §9.6); still answer
+        // it. EOF inside a request is still an error, and `conn_timeout` bounds the connection.
+        .half_close(true);
     let _ = tokio::time::timeout(
         conn_timeout,
         builder.serve_connection(TokioIo { inner: stream }, svc),

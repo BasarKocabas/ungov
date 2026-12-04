@@ -755,3 +755,81 @@ async fn admin_bans_delete_set_and_rate_limits() {
         .await;
     assert!(err.get("error").is_some());
 }
+
+#[tokio::test]
+async fn half_closing_client_still_gets_its_response_and_truncated_request_is_dropped() {
+    use tokio::io::AsyncReadExt;
+
+    let h = Harness::new(|_| {});
+    let raw = async |req: &[u8]| {
+        let (mut client, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = h.server.clone();
+        let task = tokio::spawn(async move { http::serve(srv, server_io).await });
+        client.write_all(req).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut out),
+        )
+        .await
+        .expect("server closed the connection")
+        .unwrap();
+        task.await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    let host = format!("Host: {}\r\n", h.onion);
+    let options = raw(format!("OPTIONS /upload HTTP/1.1\r\n{host}\r\n").as_bytes()).await;
+    assert!(options.starts_with("HTTP/1.1 204"), "{options}");
+
+    // EOF in the middle of the head ends the connection with nothing or a 4xx.
+    let truncated = raw(format!("PUT /upload HTTP/1.1\r\n{host}Content-Le").as_bytes()).await;
+    assert!(
+        truncated.is_empty() || truncated.starts_with("HTTP/1.1 4"),
+        "{truncated}"
+    );
+
+    // An authorised upload whose body is cut short by EOF stores nothing and leaves no temp
+    // file; the same upload sent whole and then half-closed succeeds (so the token, PoW and
+    // headers are valid and the short one really reached the body).
+    let body = b"hello";
+    let sha = sha256_hex(body);
+    let put = |len: usize| {
+        let auth = build_auth_header(
+            &Keys::generate(),
+            Verb::Upload,
+            &h.onion,
+            Some(&sha),
+            4,
+            now_secs(),
+        );
+        let mut req = format!(
+            "PUT /upload HTTP/1.1\r\n{host}Authorization: {auth}\r\nContent-Length: 5\r\n\
+             Content-Type: image/png\r\nX-SHA-256: {sha}\r\n\r\n"
+        )
+        .into_bytes();
+        req.extend_from_slice(&body[..len]);
+        req
+    };
+    let short_body = raw(&put(2)).await;
+    assert!(!short_body.starts_with("HTTP/1.1 2"), "{short_body}");
+    assert_eq!(
+        std::fs::read_dir(h.dir.path().join("tmp")).unwrap().count(),
+        0
+    );
+    let get = format!("GET /{sha} HTTP/1.1\r\n{host}\r\n");
+    let missing = raw(get.as_bytes()).await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+    let whole = raw(&put(5)).await;
+    assert!(
+        whole.starts_with("HTTP/1.1 200") || whole.starts_with("HTTP/1.1 201"),
+        "{whole}"
+    );
+    let found = raw(get.as_bytes()).await;
+    assert!(
+        found.starts_with("HTTP/1.1 200") && found.ends_with("hello"),
+        "{found}"
+    );
+}

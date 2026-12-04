@@ -1,5 +1,5 @@
 # Fuzz targets (guide 14.1). Not a workspace member: cargo-fuzz builds them with nightly.
-# Run: cargo +nightly fuzz run client_message -- -max_total_time=600
+# Run: cargo +nightly fuzz run <target> -- -max_total_time=600 [-dict=dicts/<target>.dict]
 [package]
 name = "ungov-fuzz"
 version = "0.0.0"
@@ -12,6 +12,12 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "=0.4.13"
 ungov-relay = { path = "../crates/ungov-relay" }
+ungov-proto = { path = "../crates/ungov-proto" }
+ungov-blob = { path = "../crates/ungov-blob" }
+ungov-core = { path = "../crates/ungov-core" }
+nostr = { version = "=0.45.9", default-features = false, features = ["std", "os-rng"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time", "io-util"] }
+tempfile = "=3.27.0"
 
 [[bin]]
 name = "client_message"
@@ -20,4 +26,29 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "imeta"
+path = "fuzz_targets/imeta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "onion_url"
+path = "fuzz_targets/onion_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blossom_http"
+path = "fuzz_targets/blossom_http.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
+
+# Same as the root workspace: MDK's git `nostr` is replaced by the crates.io release.
+[patch."https://github.com/nostrdevkit/nostr"]
+nostr = "=0.45.9"

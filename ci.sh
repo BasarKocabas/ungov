@@ -26,10 +26,18 @@ done
 echo ok
 
 step "dev feature cannot ship (INV-11)"
-if out=$(cargo build --release --locked --workspace --features dev 2>&1); then
-  echo "FAIL: release build with --features dev succeeded"; exit 1
-fi
-grep -q 'INV-11' <<<"$out" || { echo "FAIL: build failed, but not on INV-11:"; echo "$out"; exit 1; }
+# Every package with a `dev` feature must refuse it in a release build with its own guard
+# (cargo stops at the first failing crate, so one workspace build would test only one guard).
+dev_pkgs=$(grep -l '^dev = ' crates/*/Cargo.toml | sed 's#crates/\([^/]*\)/Cargo.toml#\1#')
+[ -n "$dev_pkgs" ] || { echo "INV-11 check broken: no package has a dev feature"; exit 1; }
+for p in $dev_pkgs; do
+  if out=$(cargo check --release --locked -p "$p" --features dev 2>&1); then
+    echo "FAIL: $p: release build with --features dev succeeded"; exit 1
+  fi
+  if ! grep -q 'INV-11' <<<"$out" || ! grep -q "could not compile \`$p\`" <<<"$out"; then
+    echo "FAIL: $p: release build failed, but not on its own INV-11 guard:"; echo "$out"; exit 1
+  fi
+done
 echo ok
 
 printf '\nci.sh: all checks passed\n'
