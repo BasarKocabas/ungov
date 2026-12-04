@@ -15,7 +15,7 @@ ungov-relay = { path = "../crates/ungov-relay" }
 ungov-proto = { path = "../crates/ungov-proto" }
 ungov-blob = { path = "../crates/ungov-blob" }
 ungov-core = { path = "../crates/ungov-core" }
-nostr = { version = "=0.45.9", default-features = false, features = ["std", "os-rng"] }
+nostr = { version = "=0.45.10", default-features = false, features = ["std", "os-rng"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time", "io-util"] }
 tempfile = "=3.27.0"
 
@@ -51,4 +51,4 @@ bench = false
 
 # Same as the root workspace: MDK's git `nostr` is replaced by the crates.io release.
 [patch."https://github.com/nostrdevkit/nostr"]
-nostr = "=0.45.9"
+nostr = "=0.45.10"

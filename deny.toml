@@ -5,10 +5,10 @@ targets = ["x86_64-unknown-linux-gnu"]
 yanked = "deny"
 ignore = [
   # Owner decisions 2026-11-20 & 2026-12-01, see docs/DECISIONS.md "Deviations". rusqlite is held
-  # at 0.40.2 (bundled SQLite 3.53.2): arti-client 0.49 widened to <0.43, but MDK v0.20.0 still
+  # at 0.40.2 (bundled SQLite 3.53.2): arti-client 0.49 widened to <0.43, but MDK v0.21.0 still
   # requires rusqlite ^0.40.1 (<0.41). Needs write access to our own 0700 data dirs to exploit.
   # Remove at the first phase-start where MDK and Arti both allow >=0.41.
-  { id = "RUSTSEC-2026-0459", reason = "held back for MDK v0.20.0 (and <0.43 for arti-client 0.49); local-only, needs write access to our data dirs" },
+  { id = "RUSTSEC-2026-0459", reason = "held back for MDK v0.21.0 (and <0.43 for arti-client 0.49); local-only, needs write access to our data dirs" },
   # Owner decision 2026-11-20: transitive via arti-client 0.49, no reachable fix; see DECISIONS.md.
   { id = "RUSTSEC-2023-0071", reason = "rsa via Arti: Marvin needs RSA private-key decryption; an Arti client only verifies RSA signatures" },
   # RUSTSEC-2026-0387 (crypto-bigint 0.5) is ignored only in .cargo/audit.toml: it is in Cargo.lock but
@@ -68,7 +68,7 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# MDK and OpenMLS (owner, 2026-11-27; nostr patched back to crates.io 0.45.9, refreshed 2026-12-02).
+# MDK and OpenMLS (owner, 2026-11-27; nostr patched back to crates.io 0.45.10, refreshed 2026-12-05).
 allow-git = [
   "https://github.com/marmot-protocol/mdk",
   "https://github.com/openmls/openmls.git",

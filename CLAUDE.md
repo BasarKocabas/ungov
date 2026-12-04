@@ -22,7 +22,7 @@ trusted-moderator overrides, followed-first vote ranking, Feed standing filters 
 Oneshot fetch/discovery, `community.*` IPC/CLI and Communities tab; media per section 11.5 and
 `docs/MEDIA_DESIGN.md`: onion Blossom server, image pipeline, encrypted cache, group/DM media,
 IPC/CLI, desktop UI in `ungov-app/src/media.rs`, fuzz targets `imeta`, `onion_url`,
-`blossom_http` run by `scripts/fuzz-media.sh`). Phase 9 is next. Attachment names are never
+`blossom_http` run by `scripts/fuzz-media.sh`). Phase 9 is in progress (pins refreshed 2026-12-05). Attachment names are never
 taken from local files. For any
 `ungov-app` design or UI code, invoke the `ungov-ui` skill first; it applies the UI safety
 rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where things stand.
@@ -60,13 +60,13 @@ rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where t
   feature; a release build with it must fail (INV-11).
 
 ## Library API notes (pinned versions; R-4: check docs, not memory — context7 helps)
-- nostr 0.45.9 (crates.io, patched onto MDK's git `nostrdevkit/nostr` pin via `[patch]` so the
+- nostr 0.45.10 (crates.io, patched onto MDK's git `nostrdevkit/nostr` pin via `[patch]` so the
   workspace keeps one `nostr`): no root re-exports. Import by module: `nostr::event::{Event, EventId, Kind, Tag,
   EventBuilder, FinalizeEvent}`, `nostr::filter::{Filter, SingleLetterTag}`,
   `nostr::key::{Keys, PublicKey, SecretKey}`, `nostr::types::Timestamp`,
   `nostr::nips::nip19::ToBech32`. Sign with `.finalize(&keys)`. `as_json`/`from_json` are
   inherent methods. Empty tag-value set in a `Filter` matches nothing.
-- MDK (git `marmot-protocol/mdk` @ `7b5f8426`, tag `v0.20.0` / `marmotkit-v0.20.0`): only `cgka-traits`,
+- MDK (git `marmot-protocol/mdk` @ `abf100f1`, tag `v0.21.0` / `marmotkit-v0.21.0`): only `cgka-traits`,
   `cgka-engine`, `storage-sqlite`, `transport-nostr-peeler`; its networking crates are banned in `deny.toml` (`transport-nostr-peeler`
   is protocol code, not banned). Never open `SqliteSharedStorage` (unencrypted, cross-identity). `EngineBuilder` →
   `Engine` (`create_group`, `join_welcome(msg, unsealed)`, `send`, `ingest`, `confirm_published`, `drain_events`); we
@@ -74,7 +74,7 @@ rules and then `frontend-design`. Check `CHANGELOG.md` and `git log` for where t
   `SqliteAccountStorage::open_encrypted(path, &SqlCipherKey)` takes a raw key. Example:
   `crates/ungov-core/tests/mls_smoke.rs`; per-identity engines, key packages, welcome sealing/unsealing (`seal_welcome`, `unseal_welcome`, `welcomes_fit`) and key package selection: `ungov-core/src/groups.rs`; create/invite/accept, publish-before-apply (`group_publish_check`) and the MDK driver loop (`group_process`: ingest, convergence passes incl. `deferred_peel_cutoff_delay_ms`, auto-publish, events): `ungov-core/src/lib.rs`. `.cargo/config.toml` sets `OPENSSL_NO_VENDOR=1` (MDK turns on
   vendored OpenSSL; we link the system one).
-- rusqlite **0.40.2, held back** for MDK `v0.20.0` (`storage-sqlite` / `cgka-engine` need `^0.40.1`, `<0.41`; Arti 0.49 widened to `<0.43`; one `sqlite3` link per
+- rusqlite **0.40.2, held back** for MDK `v0.21.0` (`storage-sqlite` / `cgka-engine` need `^0.40.1`, `<0.41`; Arti 0.49 widened to `<0.43`; one `sqlite3` link per
   workspace). RUSTSEC-2026-0459 is ignored in deny.toml + .cargo/audit.toml until then: at each
   `/phase-start` check whether MDK and Arti both allow >=0.41, and if so bump and drop both ignores.
   `u64` is not `FromSql` (use i64).

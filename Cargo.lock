@@ -921,8 +921,8 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cgka-engine"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "async-trait",
  "cgka-traits",
@@ -948,8 +948,8 @@ dependencies = [
 
 [[package]]
 name = "cgka-traits"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "async-trait",
  "getrandom 0.2.17",
@@ -2468,8 +2468,8 @@ dependencies = [
 
 [[package]]
 name = "fs-private"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "libc",
 ]
@@ -4331,8 +4331,8 @@ dependencies = [
 
 [[package]]
 name = "marmot-forensics"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "fs-private",
  "hex",
@@ -4356,8 +4356,8 @@ dependencies = [
 
 [[package]]
 name = "media-store"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "fs-private",
  "fs4",
@@ -4562,9 +4562,9 @@ checksum = "f6b8866ec53810a9a4b3d434a29801e78c707430a9ae11c2db4b8b62bb9675a0"
 
 [[package]]
 name = "nostr"
-version = "0.45.9"
+version = "0.45.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2080f2b2e2546c1824cc3d370ce3b986549a4d2fa13a75199af3d316d1591a1c"
+checksum = "61e233a6b2d9fefae074aaf44b9affa77945047a58f0c56c003030015d2f5bf5"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -7002,8 +7002,8 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage-sqlite"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "cgka-traits",
  "fs-private",
@@ -8606,8 +8606,8 @@ dependencies = [
 
 [[package]]
 name = "transport-nostr-peeler"
-version = "0.20.0"
-source = "git+https://github.com/marmot-protocol/mdk?rev=7b5f842689ba62a9554a6bde7652249f94a94666#7b5f842689ba62a9554a6bde7652249f94a94666"
+version = "0.21.0"
+source = "git+https://github.com/marmot-protocol/mdk?rev=abf100f10bcea1a1766210cfd85b2af559478682#abf100f10bcea1a1766210cfd85b2af559478682"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
