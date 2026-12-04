@@ -67,7 +67,7 @@ start() {
   done
 }
 cached() { a media cache stats 1 | jq -r .entries; }
-cleanup() { for x in a b c; do down $x; done; }
+cleanup() { for x in a b c; do down $x; done; [[ -n ${PICS:-} ]] && rm -rf -- "$PICS"; }
 trap cleanup EXIT
 
 h "preflight"
@@ -116,6 +116,9 @@ png("club.png", 200, 200, lambda x, y: (200, 150 + (x * y) % 60, 60))
 png("stranger.png", 640, 640, lambda x, y: ((x ^ y) % 256, 80, 160))
 PY
 ls "$T/img" | tr '\n' ' '; echo
+# The sandboxed app reads only the XDG picture/download/desktop/documents folders (phase 9).
+PICS="$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")/ungov-ui-test"
+mkdir -p "$PICS" && cp "$T"/img/*.png "$PICS"/
 
 h "seed (over Tor, a few minutes)"
 for x in a b c; do
@@ -184,7 +187,7 @@ echo "  A's cache before the app: $BEFORE images (A's own uploads only)"
 h "seeded: $FAILS failed"
 
 h "look at these (app window opens as Work; passphrase if asked: $PW)"
-cat <<'EOF'
+cat <<EOF
   First, without clicking any image: open Home, Discover, Communities (Harbour photos),
   Groups (Photo club), Messages (Bob). Every image is a recessed card at the image's shape with
   its alt text, "PNG, n KB, from xxxxxx…xxxx.onion" and "Load image". Nothing loads by itself.
@@ -203,7 +206,8 @@ cat <<'EOF'
     image servers of Work with Remove (asks first) and Add server.
     Turn on "Up to 4 MiB", go back to Home: Bob's images load on their own after a moment on
     screen; the content-warning one and Carol's do not.
-  Composers: Home "Add an image: full path" (try a path under target/tmp/ui-media/img), alt
+  Composers: Home "Add an image: full path" (try a path under $PICS: the app runs sandboxed
+    and reads only your Pictures, Downloads, Desktop and Documents folders), alt
     field, "Picture post" with title and content warning, the strip notice. Groups: name field
     ("Name others see"), Members → Images (servers, group picture). Messages: one image, no
     text. Identities → Profile: Picture and Banner.
@@ -217,6 +221,8 @@ if [[ ${SEED_ONLY:-} == 1 ]]; then
 else
   "$BIN/ungov-app" "$T/a/core.sock" >"$T/app.log" 2>&1
   echo "  app closed"
+  grep -E "^ungov-app: " "$T/app.log" | sed 's/^/  app: /'
+  rm -rf -- "$PICS"
 fi
 echo "  A's cache after: $(cached) images (was $BEFORE; only what was loaded on purpose or by the setting)"
 grep -E "WARN|ERROR" "$T/a/daemon.log" | grep -v tor_guardmgr | tail -10 | sed 's/^/  a: /'

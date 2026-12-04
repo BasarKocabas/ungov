@@ -13,6 +13,7 @@ dev = []
 
 [dependencies]
 ungov-ipc.workspace = true
+ungov-sandbox.workspace = true
 secrecy.workspace = true
 zeroize.workspace = true
 serde.workspace = true

@@ -2368,11 +2368,28 @@ fn centred<'a>(content: Column<'a, Message>) -> Element<'a, Message> {
         .into()
 }
 
+/// The network sandbox (guide 12.1, phase 9 task 1): `ungov_sandbox::enter` replaces this
+/// process with bubblewrap on the first run and checks the sandbox on the second. Creates the
+/// daemon's socket directory if needed, so it can be bound before the daemon starts.
+fn sandbox(socket: &std::path::Path) -> Result<ungov_sandbox::UiPaths, String> {
+    if !ungov_sandbox::is_inner()
+        && let Some(dir) = socket.parent()
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("socket directory: {e}"))?;
+    }
+    let paths = ungov_sandbox::UiPaths::from_env(socket).map_err(|e| e.to_string())?;
+    ungov_sandbox::enter(&ungov_sandbox::Profile::Ui(paths.clone())).map_err(|e| e.to_string())?;
+    Ok(paths)
+}
+
 fn main() -> ExitCode {
-    #[cfg(feature = "dev")]
-    frames::start();
     let mut args = std::env::args_os().skip(1);
-    let first = args.next();
+    let mut first = args.next();
     if first.as_deref() == Some("--font-self-test".as_ref()) {
         return match fonts::self_test() {
             Ok(()) => ExitCode::SUCCESS,
@@ -2382,6 +2399,11 @@ fn main() -> ExitCode {
             }
         };
     }
+    // Hidden `--sandbox-self-test [SOCKET]`: enter the sandbox, then prove it (probe.rs).
+    let self_test = first.as_deref() == Some("--sandbox-self-test".as_ref());
+    if self_test {
+        first = args.next();
+    }
     // `ungov-app [SOCKET]`; default as for the CLI.
     let socket = match first.map(PathBuf::from).or_else(ungov_ipc::default_socket) {
         Some(s) => s,
@@ -2390,6 +2412,43 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let socket = match std::path::absolute(&socket) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ungov-app: socket path: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if self_test && !ungov_sandbox::is_inner() {
+        let c = ungov_sandbox::probe::control();
+        println!(
+            "{} {}: {}",
+            if c.passed { "ok  " } else { "FAIL" },
+            c.name,
+            c.detail
+        );
+        if !c.passed {
+            return ExitCode::FAILURE;
+        }
+    }
+    let paths = match sandbox(&socket) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ungov-app: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if self_test {
+        let report = ungov_sandbox::self_test(&[paths.wayland, socket]);
+        print!("{}", report.render());
+        return if report.passed() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    #[cfg(feature = "dev")]
+    frames::start();
 
     if let Err(e) = fonts::install() {
         eprintln!("ungov-app: {e}");
