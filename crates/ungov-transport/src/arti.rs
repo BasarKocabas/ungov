@@ -149,12 +149,24 @@ impl ArtiTransport {
             .thread_name("arti")
             .enable_all()
             .build()?;
-        let _in_rt = rt.enter();
-        let tor = TorClient::builder()
+        let in_rt = rt.enter();
+        let tor = match TorClient::builder()
             .config(config)
             .bootstrap_behavior(BootstrapBehavior::Manual)
             .create_unbootstrapped()
-            .map_err(|e| TransportError::Config(format!("cannot start Tor: {}", e.kind())))?;
+        {
+            Ok(tor) => tor,
+            Err(e) => {
+                // As in `Drop`: dropping a runtime blocks, which panics inside the daemon's own
+                // runtime (unlock runs there).
+                drop(in_rt);
+                rt.shutdown_background();
+                return Err(TransportError::Config(format!(
+                    "cannot start Tor: {}",
+                    e.kind()
+                )));
+            }
+        };
 
         let status = watch::Sender::new(TransportStatus::Bootstrapping { percent: 0 });
         let mut events = tor.bootstrap_events();
@@ -337,6 +349,21 @@ mod tests {
                 Err(TransportError::Config(_))
             ));
         }
+    }
+
+    /// Arti refusing to start (here: a state directory others can write) is an error, not a
+    /// panic in the caller's runtime: the daemon unlocks inside its own (phase 9 unit check).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_start_inside_a_runtime_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(&dir);
+        std::fs::create_dir(&c.state_dir).unwrap();
+        std::fs::set_permissions(&c.state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let Err(TransportError::Config(msg)) = ArtiTransport::new(&c) else {
+            panic!("Arti started with a world-writable state directory");
+        };
+        assert!(msg.starts_with("cannot start Tor"), "{msg}");
     }
 
     #[tokio::test]
