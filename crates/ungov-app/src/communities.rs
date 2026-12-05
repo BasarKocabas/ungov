@@ -2037,12 +2037,18 @@ fn compose_box<'a>(
                 PUBLIC_NOTICE
             })
             .size(t::META)
-            .color(t::QUIET),
-            Space::new().width(Length::Fill),
-            button(label(words.submit).size(t::META))
-                .padding([t::S1, t::S3])
-                .style(t::primary(accent))
-                .on_press_maybe(submit),
+            .color(t::QUIET)
+            // The notice wraps in the space left over; the button keeps its own width and its
+            // words on one line.
+            .width(Length::Fill),
+            button(
+                label(words.submit)
+                    .size(t::META)
+                    .wrapping(iced::widget::text::Wrapping::None)
+            )
+            .padding([t::S1, t::S3])
+            .style(t::primary(accent))
+            .on_press_maybe(submit),
         ]
         .spacing(t::S2)
         .align_y(Alignment::Center),
