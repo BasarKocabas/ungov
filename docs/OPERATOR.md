@@ -177,14 +177,69 @@ sudo systemctl daemon-reload
 
 # Hardened client mode (`ungov-cored --tor-socks`)
 
-`ungov-cored --tor-socks <path>` reaches Tor only through the system tor's SOCKS socket and runs
+`ungov-cored --tor-socks <path>` reaches Tor only through a tor daemon's SOCKS socket and runs
 in the same sandbox as `ungov-app` (bubblewrap and a seccomp filter: no network at all). Needs the
 `bubblewrap` package. What the daemon checks before it starts:
 
 - The socket is a `SocksPort unix:<path>` in a directory of its own: any other socket there
-  (for example tor's `ControlSocket`) is refused. Recommended flags: `ExtendedErrors`.
+  (for example tor's `ControlSocket`) is refused. Recommended flags: `OnionTrafficOnly`
+  (refuses clearnet and DNS requests) and `ExtendedErrors`.
 - Never `NoIsolateSOCKSAuth` (see "Never" above).
 - No `bridges` or `transports` in `config.toml`: with the system tor they belong in torrc.
 
-`ungov-cored --tor-socks <path> --sandbox-self-test` prints each sandbox check and exits. The
-systemd user unit and a tested torrc come with phase 9 task 2.
+`ungov-cored --tor-socks <path> --sandbox-self-test` prints each sandbox check and exits.
+
+### Set up on Fedora 44
+
+`deploy/check-hardened-local.sh` (as your normal user; it calls sudo) builds and installs
+`ungov-cored` and `ungov-cli` to `/usr/local/bin`, and installs:
+
+| File | Installed as | What it does |
+|---|---|---|
+| `deploy/sysusers.d/ungov.conf` | `/usr/lib/sysusers.d/ungov.conf` | Group `ungov`. Its members get the 64 MiB memlock limit and the SOCKS socket. The script adds you to it. |
+| `deploy/limits.d/ungov.conf` | `/etc/security/limits.d/10-ungov.conf` | Locked memory 64 MiB (soft and hard) for group `ungov`. An early name, so a later file that grants more (such as `25-pw-rlimits.conf` for `@pipewire`) still wins. |
+| `deploy/tmpfiles.d/ungov-tor.conf` | `/usr/lib/tmpfiles.d/ungov-tor.conf` | `/run/ungov-tor` (`toranon:ungov`, mode `2750`) and the instance's data directory. |
+| `deploy/tor/ungov-client.torrc` | `/etc/tor/ungov-client.torrc` | A client-only tor instance, `tor@ungov-client`, with its own data directory `/var/lib/tor/ungov-client` and one port: `SocksPort unix:/run/ungov-tor/socks.sock GroupWritable OnionTrafficOnly ExtendedErrors`. |
+| `deploy/systemd/tor@ungov-client.service.d/ungov-socks.conf` | `/etc/systemd/system/tor@ungov-client.service.d/` | Lets the instance write `/run/ungov-tor` (Fedora's unit makes `/run` read-only). |
+| `deploy/selinux/ungov_tor.{te,fc}` | module `ungov_tor` | `/run/ungov-tor` gets type `ungov_tor_sock_t`, where tor may make its socket. |
+| `deploy/systemd/user/*.service` | `/usr/local/lib/systemd/user/` | The client units (below). |
+
+The client gets a tor of its own, never the one that serves onion services (the relay or the
+blob server on the same machine): one process would give your identity the same guards and
+uptime as those services, and a guard-discovery attack on a service would find your guards too.
+The system tor is left as it is. Then **log in again** so that group `ungov` applies, and start
+the daemon:
+
+```sh
+systemctl --user enable --now ungov-cored-hardened
+```
+
+## Client units
+
+Two systemd user units; they conflict, so only one runs at a time. Both set `LimitCORE=0`,
+`LimitMEMLOCK=64M` (capped by your hard limit: join group `ungov`), `NoNewPrivileges`, a
+system-call filter and the address families they need. Logs: `journalctl --user -u <unit>`.
+
+- `ungov-cored.service`: embedded Arti. Kernel-side limits only (exposure 5.9 in
+  `systemd-analyze --user security`): a user unit's file-system options all run in a user
+  namespace where `/` belongs to "nobody", and Arti then refuses its state directory.
+- `ungov-cored-hardened.service`: `--tor-socks /run/ungov-tor/socks.sock`, inside bubblewrap
+  (exposure 4.2). Adds `PrivateUsers`, `PrivateNetwork`, a read-only home except
+  `~/.local/share/ungov`, and private `/tmp` and `/dev`.
+
+`status.get` (and `ungov-cli status`) reports `memlock_low` while the daemon's locked-memory
+limit is below 64 MiB, and Settings in the app says so. SQLCipher locks the memory of every open
+database. Past the limit, memory is still wiped when freed, but it may reach swap.
+
+### Remove
+
+```sh
+systemctl --user disable --now ungov-cored-hardened ungov-cored
+sudo systemctl disable --now tor@ungov-client
+sudo rm -r /etc/tor/ungov-client.torrc /etc/systemd/system/tor@ungov-client.service.d \
+        /etc/security/limits.d/10-ungov.conf /usr/lib/tmpfiles.d/ungov-tor.conf \
+        /usr/lib/sysusers.d/ungov.conf /usr/local/lib/systemd/user/ungov-cored*.service
+sudo semodule -r ungov_tor
+sudo systemctl daemon-reload && sudo rm -r /run/ungov-tor /var/lib/tor/ungov-client
+# Kept: group ungov (sudo groupdel ungov) and your data in ~/.local/share/ungov.
+```
