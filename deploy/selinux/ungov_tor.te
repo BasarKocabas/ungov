@@ -1,0 +1,16 @@
+# Lets the client-only tor instance tor@ungov-client (tor_t, like every tor) create its SOCKS
+# socket for ungov-cored --tor-socks in /run/ungov-tor, and nothing else. Build with
+# selinux-policy-devel (docs/OPERATOR.md).
+# The directory gets a type of its own rather than tor's tor_var_run_t, so tor's other files
+# (control socket, cookie) stay out of the hardened daemon's reach.
+policy_module(ungov_tor, 1.0)
+
+require {
+	type tor_t;
+}
+
+type ungov_tor_sock_t;
+files_pid_file(ungov_tor_sock_t)
+
+allow tor_t ungov_tor_sock_t:dir rw_dir_perms;
+allow tor_t ungov_tor_sock_t:sock_file manage_sock_file_perms;

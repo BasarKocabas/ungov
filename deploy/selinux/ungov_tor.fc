@@ -1,0 +1,1 @@
+/run/ungov-tor(/.*)?		gen_context(system_u:object_r:ungov_tor_sock_t,s0)

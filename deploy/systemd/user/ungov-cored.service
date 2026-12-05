@@ -1,0 +1,44 @@
+# ungov client daemon, embedded Arti (guide 8.2). Install as
+# /usr/local/lib/systemd/user/ungov-cored.service or ~/.config/systemd/user/ (docs/OPERATOR.md),
+# then: systemctl --user enable --now ungov-cored
+# For the hardened mode through the system tor, use ungov-cored-hardened.service instead.
+[Unit]
+Description=ungov client daemon
+Documentation=file:///usr/local/share/doc/ungov/OPERATOR.md
+Conflicts=ungov-cored-hardened.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ungov-cored
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+# SQLCipher locks the memory of every open database (cipher_memory_security); several groups
+# pass the default 8 MiB. Raising it needs the hard limit from /etc/security/limits.d/10-ungov.conf
+# (group ungov); the daemon reports a lower limit in status.get.
+LimitMEMLOCK=64M
+ConfigurationDirectory=ungov
+ConfigurationDirectoryMode=0700
+RuntimeDirectory=ungov
+RuntimeDirectoryMode=0700
+
+# Kernel-side limits only. A user manager makes every file-system option (ProtectSystem,
+# ProtectHome, PrivateTmp, PrivateDevices, ProtectKernel*, ReadWritePaths) inside a user namespace
+# of its own, where root's directories belong to "nobody", and Arti then refuses its state
+# directory (owner, 2026-12-06: keep Arti's check). System directories are read-only to the user
+# anyway; the hardened unit, without Arti, has the full file-system sandbox.
+# Arti needs IPv4 and IPv6 to reach Tor; nothing else leaves the machine.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target

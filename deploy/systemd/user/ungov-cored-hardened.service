@@ -1,0 +1,56 @@
+# ungov client daemon, hardened mode (guide 8.2, 12.1): Tor only through the SOCKS socket of the
+# client-only tor instance tor@ungov-client, the daemon itself inside bubblewrap and a seccomp
+# filter with no network. Needs the bubblewrap package, deploy/tor/ungov-client.torrc and
+# membership in group ungov (docs/OPERATOR.md, deploy/check-hardened-local.sh). Install as /usr/local/lib/systemd/user/ungov-cored-hardened.service
+# or ~/.config/systemd/user/, then: systemctl --user enable --now ungov-cored-hardened
+[Unit]
+Description=ungov client daemon (hardened, tor@ungov-client)
+Documentation=file:///usr/local/share/doc/ungov/OPERATOR.md
+Conflicts=ungov-cored.service
+
+[Service]
+Type=simple
+ExecStartPre=+/usr/bin/mkdir -p -m 0700 %h/.local/share/ungov
+ExecStart=/usr/local/bin/ungov-cored --tor-socks /run/ungov-tor/socks.sock
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+LimitMEMLOCK=64M
+ConfigurationDirectory=ungov
+ConfigurationDirectoryMode=0700
+RuntimeDirectory=ungov
+RuntimeDirectoryMode=0700
+
+# No network here either: the SOCKS socket is a file, reached through the file system.
+# bubblewrap brings up the loopback device of its own namespace over netlink. A user manager
+# can only make the network namespace inside a user namespace of its own (without
+# PrivateUsers, PrivateNetwork is skipped with a warning); bubblewrap nests its own in it.
+PrivateUsers=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# bubblewrap's namespaces (user, mount, network, PID, IPC, UTS, cgroup).
+RestrictNamespaces=user mnt net pid ipc uts cgroup
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/ungov
+PrivateTmp=yes
+PrivateDevices=yes
+# No ProtectKernelTunables or ProtectKernelLogs: they cover parts of /proc, and the kernel then
+# refuses bubblewrap a fresh /proc for its PID namespace. Inside, /proc/sys is read-only to a
+# user namespace and /proc/kmsg is root's.
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# No ProtectHostname: bubblewrap names its own UTS namespace. It also mounts and pivots into its
+# new root (@mount; sethostname is in @privileged). ungov's own seccomp filter is added inside.
+SystemCallFilter=@system-service @mount sethostname
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target
