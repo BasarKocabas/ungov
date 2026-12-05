@@ -1,1 +1,3 @@
 /run/ungov-tor(/.*)?		gen_context(system_u:object_r:ungov_tor_sock_t,s0)
+# The instance's data: tor's usual type, as /var/lib/tor has.
+/var/lib/ungov-tor(/.*)?	gen_context(system_u:object_r:tor_var_lib_t,s0)

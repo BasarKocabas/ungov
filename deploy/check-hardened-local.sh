@@ -45,7 +45,9 @@ sudo semodule -i "$tmp/ungov_tor.pp"
 rm -r "$tmp"
 sudo systemd-sysusers /usr/lib/sysusers.d/ungov.conf
 sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/ungov-tor.conf
-sudo restorecon -R /run/ungov-tor /var/lib/tor/ungov-client
+sudo restorecon -R /run/ungov-tor /var/lib/ungov-tor
+# An earlier draft ran the instance as toranon with its data under /var/lib/tor.
+sudo rm -rf /var/lib/tor/ungov-client
 sudo restorecon /usr/local/bin/ungov-cored /usr/local/bin/ungov-cli
 id -nG "$me" | grep -qw ungov || sudo usermod -aG ungov "$me"
 sudo systemctl daemon-reload

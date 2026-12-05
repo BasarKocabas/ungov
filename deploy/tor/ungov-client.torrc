@@ -1,15 +1,19 @@
 # Client-only tor instance for ungov-cored --tor-socks (hardened client mode). Install as
 # /etc/tor/ungov-client.torrc and run as tor@ungov-client.service (Fedora's tor@.service reads
-# /etc/tor/<instance>.torrc after /usr/share/tor/defaults-torrc: User toranon, syslog). See
-# docs/OPERATOR.md.
+# /etc/tor/<instance>.torrc after /usr/share/tor/defaults-torrc, whose User and DataDirectory are
+# replaced here). See docs/OPERATOR.md.
 #
 # An instance of its own, never the tor that serves ungov's relay or blob onion services: one
 # process would give the client identity the same guards and uptime as those services, and a
 # guard-discovery attack on a service would find the client's guards too. Never add a
 # HiddenServiceDir here.
-DataDirectory /var/lib/tor/ungov-client
+# Its own user (primary group ungov, sysusers.d/ungov.conf) and data, closed to group ungov.
+User ungov-tor
+DataDirectory /var/lib/ungov-tor
+DataDirectoryGroupReadable 0
 
-# The only port. GroupWritable: the socket is 0660, for group ungov (the directory is setgid).
+# The only port. GroupWritable: the socket is 0660 in /run/ungov-tor (ungov-tor:ungov 0750), for
+# group ungov. tor allows that only in a directory of the group it runs as.
 # OnionTrafficOnly: onion addresses only, no clearnet CONNECT and no DNS (INV-1), also for a
 # hijacked daemon or another member of group ungov. Isolation stays tor's default
 # (IsolateSOCKSAuth): ungov gives each identity and purpose its own SOCKS credentials. Never add

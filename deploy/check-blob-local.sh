@@ -61,6 +61,8 @@ fi
 
 step "start"
 sudo systemctl restart ungov-blobd
+# Type=simple: the unit is active before the server has bound its sockets.
+for _ in $(seq 50); do sudo test -S /run/ungov-blob/blob.sock && break; sleep 0.2; done
 
 step "report"
 systemctl is-active ungov-blobd tor || true

@@ -196,12 +196,12 @@ in the same sandbox as `ungov-app` (bubblewrap and a seccomp filter: no network 
 
 | File | Installed as | What it does |
 |---|---|---|
-| `deploy/sysusers.d/ungov.conf` | `/usr/lib/sysusers.d/ungov.conf` | Group `ungov`. Its members get the 64 MiB memlock limit and the SOCKS socket. The script adds you to it. |
+| `deploy/sysusers.d/ungov.conf` | `/usr/lib/sysusers.d/ungov.conf` | Group `ungov` (its members get the 64 MiB memlock limit and the SOCKS socket; the script adds you to it) and user `ungov-tor`, which the tor instance runs as. |
 | `deploy/limits.d/ungov.conf` | `/etc/security/limits.d/10-ungov.conf` | Locked memory 64 MiB (soft and hard) for group `ungov`. An early name, so a later file that grants more (such as `25-pw-rlimits.conf` for `@pipewire`) still wins. |
-| `deploy/tmpfiles.d/ungov-tor.conf` | `/usr/lib/tmpfiles.d/ungov-tor.conf` | `/run/ungov-tor` (`toranon:ungov`, mode `2750`) and the instance's data directory. |
-| `deploy/tor/ungov-client.torrc` | `/etc/tor/ungov-client.torrc` | A client-only tor instance, `tor@ungov-client`, with its own data directory `/var/lib/tor/ungov-client` and one port: `SocksPort unix:/run/ungov-tor/socks.sock GroupWritable OnionTrafficOnly ExtendedErrors`. |
+| `deploy/tmpfiles.d/ungov-tor.conf` | `/usr/lib/tmpfiles.d/ungov-tor.conf` | `/run/ungov-tor` (`ungov-tor:ungov`, mode `0750`) and `/var/lib/ungov-tor` (`0700`). |
+| `deploy/tor/ungov-client.torrc` | `/etc/tor/ungov-client.torrc` | A client-only tor instance, `tor@ungov-client`, running as its own user `ungov-tor` (primary group `ungov`) with its own data directory `/var/lib/ungov-tor` and one port: `SocksPort unix:/run/ungov-tor/socks.sock GroupWritable OnionTrafficOnly ExtendedErrors`. |
 | `deploy/systemd/tor@ungov-client.service.d/ungov-socks.conf` | `/etc/systemd/system/tor@ungov-client.service.d/` | Lets the instance write `/run/ungov-tor` (Fedora's unit makes `/run` read-only). |
-| `deploy/selinux/ungov_tor.{te,fc}` | module `ungov_tor` | `/run/ungov-tor` gets type `ungov_tor_sock_t`, where tor may make its socket. |
+| `deploy/selinux/ungov_tor.{te,fc}` | module `ungov_tor` | `/run/ungov-tor` gets type `ungov_tor_sock_t`, where tor may make its socket; `/var/lib/ungov-tor` gets tor's `tor_var_lib_t`. |
 | `deploy/systemd/user/*.service` | `/usr/local/lib/systemd/user/` | The client units (below). |
 
 The client gets a tor of its own, never the one that serves onion services (the relay or the
@@ -240,6 +240,7 @@ sudo rm -r /etc/tor/ungov-client.torrc /etc/systemd/system/tor@ungov-client.serv
         /etc/security/limits.d/10-ungov.conf /usr/lib/tmpfiles.d/ungov-tor.conf \
         /usr/lib/sysusers.d/ungov.conf /usr/local/lib/systemd/user/ungov-cored*.service
 sudo semodule -r ungov_tor
-sudo systemctl daemon-reload && sudo rm -r /run/ungov-tor /var/lib/tor/ungov-client
-# Kept: group ungov (sudo groupdel ungov) and your data in ~/.local/share/ungov.
+sudo systemctl daemon-reload && sudo rm -r /run/ungov-tor /var/lib/ungov-tor
+# Kept: user ungov-tor and group ungov (sudo userdel ungov-tor; sudo groupdel ungov), and your
+# data in ~/.local/share/ungov.
 ```
