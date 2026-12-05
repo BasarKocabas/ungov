@@ -5,6 +5,7 @@
 //! locked daemon has no Tor client and no relay connection (guide 10.2).
 
 mod media;
+pub mod memlock;
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
@@ -172,7 +173,11 @@ fn status(s: &State) -> Status {
             TransportStatus::Offline { reason } => Network::Offline { reason },
         },
     };
-    Status { vault, network }
+    Status {
+        vault,
+        network,
+        memlock_low: memlock::low(),
+    }
 }
 
 /// All requests go through this one lock, so they run one at a time; that also keeps two

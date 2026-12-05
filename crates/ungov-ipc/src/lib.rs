@@ -439,6 +439,11 @@ pub enum Network {
 pub struct Status {
     pub vault: VaultState,
     pub network: Network,
+    /// The daemon's locked-memory limit in bytes, only while it is below 64 MiB: past it,
+    /// unlocked database memory may reach swap (`ungov-cored`'s `memlock`). Absent from older
+    /// daemons, and from replies while the limit is enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memlock_low: Option<u64>,
 }
 
 /// `identity.list`, `identity.create`.
@@ -1894,7 +1899,8 @@ mod tests {
         let samples = [
             json!(Status {
                 vault: VaultState::Unlocked,
-                network: Network::Off
+                network: Network::Off,
+                memlock_low: None,
             }),
             json!(Network::Bootstrapping { percent: 5 }),
             json!(Network::Ready),
@@ -2023,6 +2029,7 @@ mod tests {
             let status = Status {
                 vault: VaultState::Locked,
                 network: Network::Off,
+                memlock_low: None,
             };
             let lines = [
                 response_line(Some(1), Ok(status)),
@@ -2041,9 +2048,11 @@ mod tests {
         assert_eq!(c.next_notification().unwrap(), Notification::Data);
         assert_eq!(
             c.next_notification().unwrap(),
+            // A daemon from before `memlock_low` sends no such field.
             Notification::Status(Status {
                 vault: VaultState::Unlocked,
-                network: Network::Ready
+                network: Network::Ready,
+                memlock_low: None,
             })
         );
         c.set_read_timeout(Some(std::time::Duration::from_millis(100)))

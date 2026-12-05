@@ -157,10 +157,12 @@ async fn locked_daemon_has_no_transport_and_no_database() {
     let status = |v: Value| serde_json::from_value::<Status>(v).unwrap();
 
     let s = status(ok(&env.sock, "status.get", json!({})).await);
-    assert_eq!(
-        serde_json::to_value(&s).unwrap(),
-        json!({"vault": "none", "network": {"state": "off"}})
-    );
+    // `memlock_low` follows this machine's limit: the daemon runs in the test's process.
+    let mut want = json!({"vault": "none", "network": {"state": "off"}});
+    if let Some(low) = ungov_cored::memlock::low() {
+        want["memlock_low"] = json!(low);
+    }
+    assert_eq!(serde_json::to_value(&s).unwrap(), want);
     assert_eq!(
         code_of(&env.sock, "identity.list", json!({})).await,
         code::LOCKED

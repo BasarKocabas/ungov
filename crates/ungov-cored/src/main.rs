@@ -70,6 +70,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    // Before the sandbox, whose `exec` inherits it; a failure only means the old limit stays.
+    if let Err(e) = ungov_cored::memlock::raise() {
+        tracing::warn!("could not raise the locked-memory limit: {e}");
+    }
+    // Once: the sandbox's inner run would repeat it.
+    if let Some(soft) = ungov_cored::memlock::low().filter(|_| !ungov_sandbox::is_inner()) {
+        tracing::warn!(
+            "locked-memory limit is {} KiB, below 64 MiB: with several groups, database memory \
+             may reach swap. Join group ungov (deploy/limits.d) or set LimitMEMLOCK=64M",
+            soft / 1024
+        );
+    }
 
     let data_dir = std::path::absolute(match args.data_dir {
         Some(d) => d,

@@ -1981,6 +1981,7 @@ impl App {
 
     fn home<'a>(&'a self, home: &'a Home) -> Element<'a, Message> {
         let accent = home.accent();
+        let memlock = self.status.as_ref().and_then(|s| s.memlock_low);
         if home.setup {
             let network = self.status.as_ref().map(|s| &s.network);
             return row![
@@ -2005,8 +2006,8 @@ impl App {
                 self.top_bar(home),
                 rule::horizontal(1).style(line_rule),
                 match media::lightbox(&home.media, accent) {
-                    Some(lb) => stack![body(home), lb].into(),
-                    None => body(home),
+                    Some(lb) => stack![body(home, memlock), lb].into(),
+                    None => body(home, memlock),
                 }
             ]
             .width(Length::Fill),
@@ -2205,7 +2206,7 @@ fn ident_entry(ident: &Ident, ring: Option<Color>) -> Element<'_, Message> {
     .into()
 }
 
-fn body(home: &Home) -> Element<'_, Message> {
+fn body(home: &Home, memlock_low: Option<u64>) -> Element<'_, Message> {
     let content: Element<'_, Message> = match (home.tab, ()) {
         (Tab::Home, _) => return feed::view(home, feed::Pane::Home, home.accent()),
         (Tab::Discover, _) => return feed::view(home, feed::Pane::Discover, home.accent()),
@@ -2236,7 +2237,7 @@ fn body(home: &Home) -> Element<'_, Message> {
             ),
         },
         (Tab::Identities, _) => ident::view(home, home.accent()),
-        (Tab::Settings, _) => settings::view(home, home.accent()),
+        (Tab::Settings, _) => settings::view(home, home.accent(), memlock_low),
     };
     scrollable(
         container(container(content).max_width(t::COLUMN))
@@ -3092,6 +3093,7 @@ mod tests {
         let locked = Status {
             vault: VaultState::Locked,
             network: Network::Off,
+            memlock_low: None,
         };
         let _ = app.update(Message::Notified(
             app.link,
@@ -3113,6 +3115,7 @@ mod tests {
         let locked = Status {
             vault: VaultState::Locked,
             network: Network::Off,
+            memlock_low: None,
         };
         let _ = app.update(Message::Notified(old, w, Ok(Notification::Status(locked))));
         assert!(matches!(app.screen, Screen::NoDaemon(_)));

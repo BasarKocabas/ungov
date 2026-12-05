@@ -207,7 +207,8 @@ fn choice<'a>(
         .into()
 }
 
-pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
+/// `memlock_low`: the daemon's locked-memory limit from `status.get`, when below 64 MiB.
+pub fn view<'a>(home: &'a Home, accent: Color, memlock_low: Option<u64>) -> Element<'a, Message> {
     let st = &home.settings;
     let Some(saved) = &st.saved else {
         let words = st.error.clone().unwrap_or_else(|| "Loading…".into());
@@ -261,6 +262,12 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
     col = col
         .push(Space::new().height(t::S3))
         .push(images(home, shown, free, accent));
+    if let Some(words) = memlock_notice(memlock_low) {
+        col = col
+            .push(Space::new().height(t::S3))
+            .push(heading("Locked memory"))
+            .push(small(words, t::QUIET));
+    }
     col = col
         .push(Space::new().height(t::S3))
         .push(heading("Vault passphrase"))
@@ -269,6 +276,22 @@ pub fn view<'a>(home: &'a Home, accent: Color) -> Element<'a, Message> {
         .push(heading("Wipe all data"))
         .push(wipe(st));
     col.into()
+}
+
+/// Shown only while the daemon reports a limit below 64 MiB. Fixed text around one number from
+/// the daemon (no outside text).
+fn memlock_notice(low: Option<u64>) -> Option<String> {
+    let bytes = low?;
+    let size = if bytes >= 1 << 20 {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{} KiB", bytes >> 10)
+    };
+    Some(format!(
+        "ungov-cored can keep only {size} of the unlocked vault out of swap. Several groups \
+         need more, and the rest may be swapped out. To allow 64 MiB, add this user to the \
+         ungov group and log in again (OPERATOR.md, \"Client units\")."
+    ))
 }
 
 /// The bridge editor with its Save; also shown in First run when Tor can't connect.
@@ -867,5 +890,20 @@ impl App {
             MediaSet::AutoFetch(_) | MediaSet::GroupStream(_) | MediaSet::CacheCap(_) => {}
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memlock_notice;
+
+    #[test]
+    fn memlock_notice_only_for_a_low_limit() {
+        assert_eq!(memlock_notice(None), None);
+        let n = memlock_notice(Some(8 << 20)).unwrap();
+        assert!(n.contains("only 8 MiB"), "{n}");
+        assert!(n.contains("ungov group"), "{n}");
+        let n = memlock_notice(Some(512 << 10)).unwrap();
+        assert!(n.contains("only 512 KiB"), "{n}");
     }
 }
