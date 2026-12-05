@@ -39,6 +39,8 @@ waitfor() {
   echo "  got '$2' after $(( SECONDS - s ))s"
 }
 hexid() { [[ $1 =~ ^[0-9a-f]{64}$ ]] || { bad "not an id: '$1'"; exit 1; }; printf '%s' "$1"; }
+# Group ids: MDK v0.21.0 makes them 16 bytes (32 hex), earlier releases 32 bytes.
+gid() { [[ $1 =~ ^[0-9a-f]{32,128}$ ]] || { bad "not a group id: '$1'"; exit 1; }; printf '%s' "$1"; }
 # retry 'what' command...: key packages may not be on the relay yet; a few tries
 retry() {
   local d=$1 out n; shift
@@ -162,7 +164,9 @@ COMM=$(b community create 1 harbour "Harbour photos" --description "Photos of bo
 a community join 1 "$COMM" >/dev/null || bad "A joins the community"
 CP=$(hexid "$(b community post 1 "$COMM" "Morning fog." --attach "$T/img/harbour.png" | jq -r .id)")
 
-G=$(hexid "$(retry "create Photo club" a group create 1 "Photo club" --history keep "$B" | jq -r .group)")
+G=$(gid "$(retry "create Photo club" a group create 1 "Photo club" --history keep "$B" | jq -r .group)")
+# `exit` inside $(...) only leaves the subshell: stop here rather than seed with a bad id.
+[[ $G =~ ^[0-9a-f]+$ ]] || { echo "$G"; bad "create Photo club"; exit 1; }
 waitfor "b group invites 1 | jq -r '.invites[].inviter.npub'" "$AN" 300 >/dev/null
 INV=$(b group invites 1 | jq -r '[.invites[]|select(.reviewed==false)][0].id')
 [[ $(b group accept 1 "$INV" | jq -r .group) == "$G" ]] && ok "Bob joined Photo club" || bad "Bob joined"
