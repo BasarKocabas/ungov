@@ -497,12 +497,14 @@ All configurable in `relay.toml` and advertised through NIP-11 where the spec ha
 | `max_content_bytes` | kind 0: 8192; kinds 1 and 1111: 16384; kind 7: 1024 |
 | `max_event_tags` | 2000 |
 | `max_subscriptions` per connection | 20 |
+| `max_live_values` per connection (IDs, authors, kinds and tag values in all its subscriptions, counted after kind 1059 scoping) | 10000 |
 | `max_filters` per `REQ` | 10 |
 | `default_limit` / `max_limit` | 100 / 500 |
 | `created_at_future_secs` | 900 |
 | `max_negentropy_records` per NIP-77 session | 100000 |
 | `max_negentropy_sessions` per connection / `max_negentropy_items_total` per relay | 2 / 2000000 |
 | `min_pow` | 16 bits; kind 1059: 20 bits; kind 445: 0 (P-10). Above 64 KiB of content, one bit less per fourfold size (`ungov_proto::pow::required_bits`; owner, 2026-11-30) |
+| Adaptive `min_pow` (`pow.adaptive`) | On. Every 60 s window: more than 600 events of adapting kinds passing the signature check add a bit; 3 windows in a row under 150 take one away; at most 24 bits (the client's re-mine cap). Kinds with a minimum of 0 and kind 1059 never adapt (owner, 2026-12-06). A refusal only for the load is not remembered as rejected. NIP-11 `min_pow_difficulty` shows the current default |
 | Events per connection | 30 per minute, burst 10 |
 | `REQ` per connection | 60 per minute |
 | Events per author key | 120 per hour |
@@ -520,6 +522,7 @@ These are starting values. Tune them from measurements in phase 9.
 
 - **Backpressure.** Each connection has a bounded outbound queue. If it fills, close the slowest subscription with `CLOSED rate-limited:`; if it fills again, close the connection. Never buffer without bound.
 - **Single writer.** One writer task owns the SQLite write connection and group-commits batches. Readers use a pool of read-only connections.
+- **Live index.** Live subscriptions are filed relay-wide under each filter's most selective constraint (`ids`, `authors`, the tag letter with the fewest values, `kinds`, or a broad list), so a new event is matched only against filters that could match it; candidates are confirmed with the full filter. Each connection has an inbox of 1024 matched events and the same byte budget as its outbound queue (4 MiB); one that overflows is closed as too slow. A subscription is checked against its current filters again when an event is delivered.
 - **Caches.** An in-memory set of recently seen event IDs and one of recently rejected events (keyed by a hash of the whole event), both bounded.
 - **Expiry and retention.** A background task deletes expired events (NIP-40) and events past retention.
 - **Logging.** By default, log only aggregate counters. There are no IP addresses to log; do not log per-connection activity or public keys at `info`.
@@ -970,7 +973,7 @@ Tasks:
 
 1. UI sandbox: at startup, drop the ability to create internet sockets (seccomp filter or Landlock, or launch as a systemd transient unit with a private network namespace). Include a hidden self-test command that tries to open a TCP socket and must fail. **VERIFY** the mechanism against what iced (winit) needs on Wayland (Unix sockets for the compositor and D-Bus must still work). Done as bubblewrap plus seccomp (section 12.1; owner, 2026-12-05: a private network namespace is required, which needs a private PID namespace and `/proc` too). The app needs no D-Bus. The same sandbox serves the daemon's hardened mode (`--tor-socks`, section 8.2).
 2. systemd units with hardening for `ungov-cored` (user unit) and `ungov-relayd` (system unit): no new privileges, no core dumps, restricted address families, read-only system directories. Also a unit for the hardened mode (`--tor-socks`, owner 2026-12-05) with the system tor's `SocksPort unix:` setup, and a real-Tor script for it. Memlock: SQLCipher's locked memory passes the default 8 MiB with a few groups, so ship a `limits.d` file and `LimitMEMLOCK` of 64 MiB, and report a lower limit in `status.get` (owner, 2026-12-05). Done as `deploy/systemd/` (relay and blob server, exposure 0.5) and `deploy/systemd/user/` (`ungov-cored.service` with kernel-side limits only, since Arti refuses a user unit's file-system namespacing, owner 2026-12-06; `ungov-cored-hardened.service`), group `ungov` for memlock and the SOCKS socket in `/run/ungov-tor` of a client-only tor instance `tor@ungov-client` (never the tor that serves onion services; owner 2026-12-06), `scripts/units-check.sh` and `scripts/tor-hardened.sh`.
-3. Relay: adaptive minimum PoW under load; an index over live subscriptions so matching a new event does not scan every subscription.
+3. Relay: adaptive minimum PoW under load; an index over live subscriptions so matching a new event does not scan every subscription. Done as `pow.adaptive` (section 9.6; kinds with a minimum of 0 and kind 1059 never adapt, ceiling 24 bits; owner, 2026-12-06) and `ungov-relay/src/live.rs` (section 9.7), with new `relayctl stats` counters for task 4.
 4. Fuzzing campaigns for every parser; a 24-hour soak test with synthetic users.
 5. Scripted leak check (section 14.3).
 6. Relay scaling guide: several `ungov-relayd` backends behind one onion address with Onionbalance; relay-to-relay mirroring over NIP-77 through `SocksTransport`.
@@ -1134,6 +1137,7 @@ max_message_bytes = 2098176
 max_event_bytes = 65536
 max_event_tags = 2000
 max_subscriptions = 20
+max_live_values = 10000
 max_filters = 10
 default_limit = 100
 max_limit = 500
@@ -1157,6 +1161,13 @@ default_min_bits = 16
 [pow.kind]
 445 = 0
 1059 = 20
+[pow.adaptive]
+enabled = true
+window_secs = 60
+raise_above = 600            # events passing the signature check per window
+lower_below = 150
+cooldown_windows = 3
+max_bits = 24
 
 [rate]
 events_per_minute_per_connection = 30
