@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod config;
 pub mod conn;
+pub mod live;
 pub mod message;
 pub mod relay;
 pub mod store;

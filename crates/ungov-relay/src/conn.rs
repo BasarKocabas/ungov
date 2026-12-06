@@ -10,11 +10,11 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use nostr::event::{Event, Kind};
-use nostr::filter::{Filter, MatchEventOptions, SingleLetterTag};
+use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::PublicKey;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use ungov_proto::OnionUrl;
 
 use crate::config::Config;
+use crate::live::ConnId;
 use crate::message::{self, ClientMessage, ParseError};
 use crate::relay::{ConnLimits, READ_BATCH_BYTES, Relay};
 
@@ -235,6 +236,8 @@ fn event_msg(sub: &str, event: &Event) -> Message {
 
 struct Session {
     relay: Arc<Relay>,
+    /// This connection's number in the relay's live index.
+    conn: ConnId,
     out: mpsc::Sender<Message>,
     /// Bytes in `out` not yet written; the writer takes off what it sends.
     queued: Arc<AtomicUsize>,
@@ -256,6 +259,13 @@ struct Session {
     challenge: String,
     /// Keys this connection authenticated as (NIP-42 allows several).
     authed: HashSet<PublicKey>,
+}
+
+impl Drop for Session {
+    /// However the session ends, its subscriptions leave the live index.
+    fn drop(&mut self) {
+        self.relay.live.close(self.conn);
+    }
 }
 
 async fn session<S>(relay: Arc<Relay>, ws: WebSocketStream<S>)
@@ -292,9 +302,10 @@ where
     let cfg = relay.config();
     let idle = Duration::from_secs(cfg.limits.idle_timeout_secs);
     let mut deadline = Instant::now() + idle;
-    let mut live = relay.subscribe();
+    let mut inbox = relay.live.open();
     let mut s = Session {
         relay: relay.clone(),
+        conn: inbox.conn,
         out,
         queued,
         queue_budget: OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes),
@@ -331,15 +342,18 @@ where
                     break;
                 }
             }
-            ev = live.recv() => match ev {
-                Ok(ev) => if !s.deliver(&ev) { break },
-                // The client could not keep up with live events: it is the slow consumer.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+            live = inbox.rx.recv() => {
+                let Some(live) = live else { break };
+                // The client could not keep up with live events (its inbox overflowed and lost
+                // one): it is the slow consumer.
+                if inbox.lagged.load(Ordering::Relaxed) {
                     let _ = s.queue(notice("rate-limited: too slow, closing"), false);
                     break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+                if !s.deliver(&live.event, &live.subs) {
+                    break;
+                }
+            }
             _ = sleep_until(deadline) => break,
         }
     }
@@ -370,7 +384,7 @@ impl Session {
             }
             Ok(ClientMessage::Req { sub, filters }) => self.req(&cfg, sub, filters).await,
             Ok(ClientMessage::Close(sub)) => {
-                self.subs.remove(&sub);
+                self.drop_sub(&sub);
                 true
             }
             Ok(ClientMessage::NegOpen { sub, filter, msg }) => {
@@ -542,12 +556,12 @@ impl Session {
             Err(reason) => return self.send(closed(&sub, &reason)).await,
         };
         // Register first so nothing accepted during the query is missed (it may arrive twice).
-        self.subs.insert(sub.clone(), filters.clone());
+        self.add_sub(&sub, filters.clone());
         let refs = match self.relay.query_refs(filters).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, "query failed");
-                self.subs.remove(&sub);
+                self.drop_sub(&sub);
                 return self.send(closed(&sub, "error: query failed")).await;
             }
         };
@@ -574,7 +588,7 @@ impl Session {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(error = %e, "query failed");
-                    self.subs.remove(&sub);
+                    self.drop_sub(&sub);
                     return self.send(closed(&sub, "error: query failed")).await;
                 }
             };
@@ -664,24 +678,31 @@ impl Session {
         }
     }
 
-    /// Push a newly accepted event to matching subscriptions without waiting.
-    fn deliver(&mut self, event: &Event) -> bool {
-        let matching: Vec<String> = self
-            .subs
-            .iter()
-            .filter(|(_, fs)| {
-                fs.iter()
-                    .any(|f| f.match_event(event, MatchEventOptions::new()))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for sub in matching {
-            if !self.queue(event_msg(&sub, event), true) {
+    /// Open (or replace) a subscription, here and in the relay's live index.
+    fn add_sub(&mut self, sub: &str, filters: Vec<Filter>) {
+        self.relay.live.register(self.conn, sub, filters.clone());
+        self.subs.insert(sub.to_owned(), filters);
+    }
+
+    fn drop_sub(&mut self, sub: &str) {
+        self.relay.live.unregister(self.conn, sub);
+        self.subs.remove(sub);
+    }
+
+    /// Push a newly accepted event to the subscriptions the live index matched, without
+    /// waiting. One closed since the index matched it is skipped.
+    fn deliver(&mut self, event: &Event, matched: &[Arc<str>]) -> bool {
+        for sub in matched {
+            let sub: &str = sub;
+            if !self.subs.contains_key(sub) {
+                continue;
+            }
+            if !self.queue(event_msg(sub, event), true) {
                 // Queue full: drop this subscription; a second overflow drops the connection.
-                self.subs.remove(&sub);
+                self.drop_sub(sub);
                 self.overflows += 1;
                 if self.overflows >= 2
-                    || !self.queue(closed(&sub, "rate-limited: client too slow"), false)
+                    || !self.queue(closed(sub, "rate-limited: client too slow"), false)
                 {
                     return false;
                 }

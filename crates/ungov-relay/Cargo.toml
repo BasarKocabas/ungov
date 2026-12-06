@@ -34,3 +34,7 @@ criterion = { workspace = true, features = ["cargo_bench_support"] }
 [[bench]]
 name = "store"
 harness = false
+
+[[bench]]
+name = "live"
+harness = false

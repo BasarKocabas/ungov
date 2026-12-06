@@ -12,11 +12,12 @@ use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
 use rusqlite::Connection;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use ungov_proto::policy::NEVER_BARE_KINDS;
 use ungov_proto::pow;
 
 use crate::config::Config;
+use crate::live::LiveIndex;
 use crate::store::{self, DbError, Inserted};
 
 const SEEN_CAP: usize = 100_000;
@@ -239,7 +240,8 @@ pub struct Relay {
     db_path: PathBuf,
     writer: mpsc::Sender<Job>,
     readers: Mutex<Vec<Connection>>,
-    live: broadcast::Sender<Arc<Event>>,
+    /// Live subscriptions of every connection, indexed (guide 9.4: push after `EOSE`).
+    pub live: LiveIndex,
     seen: Mutex<BoundedSet<EventId>>,
     /// Hashes of whole rejected events, not IDs: keying on the claimed ID would let
     /// anyone block a real event by first sending a forgery with the same ID.
@@ -271,7 +273,7 @@ impl Relay {
             db_path,
             writer: tx,
             readers: Mutex::new(Vec::new()),
-            live: broadcast::channel(1024).0,
+            live: LiveIndex::new(),
             seen: Mutex::new(BoundedSet::new(SEEN_CAP)),
             rejected: Mutex::new(BoundedSet::new(REJECTED_CAP)),
             reject_hasher: RandomState::new(),
@@ -289,10 +291,6 @@ impl Relay {
 
     pub fn set_config(&self, cfg: Config) {
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
-        self.live.subscribe()
     }
 
     /// Run `f` on a read-only connection from the pool, on a blocking thread.
@@ -535,7 +533,7 @@ impl Relay {
         // 13. Store (or only relay, for ephemeral kinds).
         let event = Arc::new(event);
         if event.kind.is_ephemeral() {
-            let _ = self.live.send(event);
+            self.live.publish(event);
             return EventReply::ok(id, "");
         }
         let inserted = self.insert((*event).clone()).await;
@@ -549,7 +547,7 @@ impl Relay {
             Ok(Inserted::Stored) => {
                 self.note_stored(&event);
                 self.stats.events_stored.fetch_add(1, Ordering::Relaxed);
-                let _ = self.live.send(event);
+                self.live.publish(event);
                 EventReply::ok(id, "")
             }
             Ok(Inserted::Duplicate) => EventReply::ok(id, "duplicate: already have this event"),
