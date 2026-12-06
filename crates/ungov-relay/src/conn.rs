@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use nostr::event::{Event, Kind};
-use nostr::filter::{Filter, SingleLetterTag};
+use nostr::filter::{Filter, MatchEventOptions, SingleLetterTag};
 use nostr::key::PublicKey;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use ungov_proto::OnionUrl;
 
 use crate::config::Config;
-use crate::live::ConnId;
+use crate::live::{self, ConnId, Filters};
 use crate::message::{self, ClientMessage, ParseError};
 use crate::relay::{ConnLimits, READ_BATCH_BYTES, Relay};
 
@@ -251,7 +251,7 @@ struct Session {
     closed: Arc<AtomicBool>,
     /// `limits.send_wait_secs`.
     send_wait: Duration,
-    subs: HashMap<String, Vec<Filter>>,
+    subs: HashMap<String, Filters>,
     /// Open NIP-77 sessions (at most `max_negentropy_sessions`).
     negs: HashMap<String, NegSession>,
     limits: ConnLimits,
@@ -304,13 +304,15 @@ where
     let cfg = relay.config();
     let idle = Duration::from_secs(cfg.limits.idle_timeout_secs);
     let mut deadline = Instant::now() + idle;
-    let mut inbox = relay.live.open();
+    // Live events waiting in the inbox have the same byte budget as those in `out`.
+    let queue_budget = OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes);
+    let mut inbox = relay.live.open(queue_budget);
     let mut s = Session {
         relay: relay.clone(),
         conn: inbox.conn,
         out,
         queued,
-        queue_budget: OUT_QUEUE_BYTES.max(2 * cfg.limits.max_message_bytes),
+        queue_budget,
         drained,
         closed,
         // At least a second: 0 would drop the closing frames and fail every send over budget.
@@ -344,7 +346,7 @@ where
                     break;
                 }
             }
-            live = inbox.rx.recv() => {
+            live = inbox.recv() => {
                 let Some(live) = live else { break };
                 // The client could not keep up with live events (its inbox overflowed and lost
                 // one): it is the slow consumer.
@@ -557,6 +559,24 @@ impl Session {
             Ok(f) => f,
             Err(reason) => return self.send(closed(&sub, &reason)).await,
         };
+        // Counted as stored (scoped), the same way as the subscriptions already open.
+        let values: usize = self
+            .subs
+            .iter()
+            .filter(|(id, _)| **id != sub)
+            .flat_map(|(_, fs)| fs.iter())
+            .chain(&filters)
+            .map(live::values)
+            .sum();
+        if values > cfg.limits.max_live_values {
+            let reason = format!(
+                "invalid: at most {} values in a connection's subscriptions",
+                cfg.limits.max_live_values
+            );
+            // A replaced subscription is closed too, as CLOSED says.
+            self.drop_sub(&sub);
+            return self.send(closed(&sub, &reason)).await;
+        }
         // Register first so nothing accepted during the query is missed (it may arrive twice).
         self.add_sub(&sub, filters.clone());
         let refs = match self.relay.query_refs(filters).await {
@@ -682,6 +702,7 @@ impl Session {
 
     /// Open (or replace) a subscription, here and in the relay's live index.
     fn add_sub(&mut self, sub: &str, filters: Vec<Filter>) {
+        let filters: Filters = filters.into();
         self.relay.live.register(self.conn, sub, filters.clone());
         self.subs.insert(sub.to_owned(), filters);
     }
@@ -692,11 +713,16 @@ impl Session {
     }
 
     /// Push a newly accepted event to the subscriptions the live index matched, without
-    /// waiting. One closed since the index matched it is skipped.
+    /// waiting. Each is checked again against its filters now: it may have been closed or
+    /// replaced (same id, other filters) since the index matched it.
     fn deliver(&mut self, event: &Event, matched: &[Arc<str>]) -> bool {
         for sub in matched {
             let sub: &str = sub;
-            if !self.subs.contains_key(sub) {
+            let still = self.subs.get(sub).is_some_and(|fs| {
+                fs.iter()
+                    .any(|f| f.match_event(event, MatchEventOptions::new()))
+            });
+            if !still {
                 continue;
             }
             if !self.queue(event_msg(sub, event), true) {

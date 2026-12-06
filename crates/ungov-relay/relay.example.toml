@@ -17,6 +17,7 @@ max_message_bytes = 2098176
 max_event_bytes = 65536
 max_event_tags = 2000
 max_subscriptions = 20
+max_live_values = 10000      # IDs, authors, kinds and tag values in all of a connection's subscriptions
 max_filters = 10
 default_limit = 100
 max_limit = 500
@@ -43,7 +44,7 @@ default_min_bits = 16
 445 = 0
 1059 = 20
 # Under load the minimum of every kind above 0 except 1059 rises a bit per busy window (more
-# than raise_above events reached the signature check in window_secs), up to max_bits, and
+# than raise_above events passed the signature check in window_secs), up to max_bits, and
 # falls a bit after cooldown_windows quiet windows (fewer than lower_below) in a row.
 [pow.adaptive]
 enabled = true

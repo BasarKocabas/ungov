@@ -54,6 +54,9 @@ pub struct Limits {
     pub max_event_bytes: usize,
     pub max_event_tags: usize,
     pub max_subscriptions: usize,
+    /// Values (IDs, authors, kinds, tag values) in one connection's open subscriptions, all
+    /// filters together: bounds the memory and live-index entries a connection can make.
+    pub max_live_values: usize,
     pub max_filters: usize,
     pub max_subid_length: usize,
     pub default_limit: usize,
@@ -90,9 +93,8 @@ pub struct Pow {
 }
 
 /// Raising the minimum PoW under load (guide 9.6; phase 9 task 3). Load is counted as the
-/// events of adapting kinds that reach the signature check (past PoW and the rate limits) in
-/// one window, so junk below the minimum costs the attacker nothing and does not keep the
-/// minimum up. Kinds with a minimum of 0 (445) and kind 1059 never adapt (owner, 2026-12-06).
+/// events of adapting kinds that pass the signature check (so past PoW and the rate limits)
+/// in one window: junk below the minimum or with a forged ID does not keep the minimum up. Kinds with a minimum of 0 (445) and kind 1059 never adapt (owner, 2026-12-06).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AdaptivePow {
@@ -195,6 +197,7 @@ impl Default for Limits {
             max_event_bytes: 65_536,
             max_event_tags: 2000,
             max_subscriptions: 20,
+            max_live_values: 10_000,
             max_filters: 10,
             // NIP-01: subscription IDs are at most 64 characters.
             max_subid_length: 64,

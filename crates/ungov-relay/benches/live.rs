@@ -73,10 +73,10 @@ fn bench(c: &mut Criterion) {
     let mut inboxes = Vec::with_capacity(CONNS);
     let mut scan: Vec<Vec<Vec<Filter>>> = Vec::with_capacity(CONNS);
     for _ in 0..CONNS {
-        let inbox = idx.open();
+        let inbox = idx.open(usize::MAX);
         let subs = subscriptions(&mut rng, &authors);
         for (i, fs) in subs.iter().enumerate() {
-            idx.register(inbox.conn, &i.to_string(), fs.clone());
+            idx.register(inbox.conn, &i.to_string(), fs.clone().into());
         }
         scan.push(subs);
         inboxes.push(inbox);

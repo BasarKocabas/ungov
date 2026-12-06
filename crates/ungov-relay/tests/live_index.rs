@@ -181,14 +181,14 @@ proptest! {
         let events: Vec<Event> = specs.iter().enumerate().map(|(i, s)| build(s, i)).collect();
         let idx = LiveIndex::new();
         // Connections are reopened under a new number after a close, as a new session would be.
-        let mut inboxes: Vec<_> = (0..4).map(|_| idx.open()).collect();
+        let mut inboxes: Vec<_> = (0..4).map(|_| idx.open(usize::MAX)).collect();
         let mut model: HashMap<(ConnId, String), Vec<Filter>> = HashMap::new();
         for op in &ops {
             match op {
                 Op::Sub { conn, sub, filters } => {
                     let c = inboxes[*conn].conn;
                     let fs: Vec<Filter> = filters.iter().map(|f| to_filter(f, &events)).collect();
-                    idx.register(c, &sub.to_string(), fs.clone());
+                    idx.register(c, &sub.to_string(), fs.clone().into());
                     model.insert((c, sub.to_string()), fs);
                 }
                 Op::Unsub { conn, sub } => {
@@ -200,7 +200,7 @@ proptest! {
                     let c = inboxes[*conn].conn;
                     idx.close(c);
                     model.retain(|(mc, _), _| *mc != c);
-                    inboxes[*conn] = idx.open();
+                    inboxes[*conn] = idx.open(usize::MAX);
                 }
             }
             prop_assert_eq!(idx.len(), model.len());

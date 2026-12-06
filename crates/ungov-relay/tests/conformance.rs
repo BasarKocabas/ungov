@@ -609,6 +609,26 @@ impl Harness {
     }
 }
 
+/// A connection's subscriptions hold at most `max_live_values` values in all; replacing a
+/// subscription counts its new filters, not its old ones.
+#[tokio::test]
+async fn live_values_per_connection_are_bounded() {
+    let h = Harness::new(|c| c.limits.max_live_values = 100);
+    let mut c = h.client().await;
+    // One kind and n - 1 tag values: n values.
+    let vals =
+        |n: usize| json!({"kinds": [1], "#t": (1..n).map(|i| i.to_string()).collect::<Vec<_>>()});
+    assert!(c.req("a", vec![vals(60)]).await.is_ok());
+    let refused = c.req("b", vec![vals(41)]).await.unwrap_err();
+    assert!(refused.starts_with("invalid:"), "{refused}");
+    assert!(c.req("b", vec![vals(40)]).await.is_ok());
+    // Replacing "a" with 60 values again fits; with 61 it does not.
+    assert!(c.req("a", vec![vals(60)]).await.is_ok());
+    assert!(c.req("a", vec![vals(61)]).await.is_err());
+    // That closed "a": its 60 values are free again.
+    assert!(c.req("c", vec![vals(60)]).await.is_ok());
+}
+
 /// Phase 9 task 3: the minimum rises a bit after a busy window and falls after a quiet one;
 /// kinds 1059 and 445 never rise; an event refused only for the load passes, as the same
 /// bytes, once the load is gone; switching adaptation off drops the extra at once.
@@ -632,6 +652,16 @@ async fn adaptive_pow_rises_under_load_and_falls_back() {
         k.sign_event(ungov_proto::pow::mine(unsigned, bits))
             .unwrap()
     };
+    assert_eq!(h.nip11_min_pow().await, 4);
+
+    // Claimed IDs full of zeros, without work or signature, are not load (review B1).
+    for i in 0..5 {
+        let mut forged = serde_json::to_value(note(&k, 1, &format!("forged {i}"), vec![])).unwrap();
+        forged["id"] = json!("0".repeat(64));
+        let ok = c.publish_raw(forged).await;
+        assert_eq!(ok[2], false, "{ok}");
+    }
+    h.relay.pow_tick();
     assert_eq!(h.nip11_min_pow().await, 4);
 
     // A quiet window changes nothing; a busy one (3 events > 2) adds a bit.

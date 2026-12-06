@@ -8,7 +8,7 @@
 //! scan of every filter would match.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use nostr::event::{Event, EventId, Kind};
@@ -23,19 +23,43 @@ pub const INBOX: usize = 1024;
 /// A connection's number in the index.
 pub type ConnId = u64;
 
-/// A live event and the connection's subscriptions it matched.
+/// A subscription's filters, shared by the session and the index.
+pub type Filters = Arc<[Filter]>;
+
+/// A live event, its size as received, and the connection's subscriptions it matched.
 #[derive(Debug)]
 pub struct Live {
     pub event: Arc<Event>,
+    pub bytes: usize,
     pub subs: Vec<Arc<str>>,
 }
 
-/// What a connection holds of the index: its number, its inbox, and a flag set when the inbox
-/// was full and an event was dropped (the connection must then close as too slow).
+/// What a connection holds of the index: its number, its inbox, the bytes of events waiting
+/// in it, and a flag set when an event was dropped because the inbox was full by count or by
+/// bytes (the connection must then close as too slow).
 pub struct Inbox {
     pub conn: ConnId,
     pub rx: mpsc::Receiver<Live>,
+    pub bytes: Arc<AtomicUsize>,
     pub lagged: Arc<AtomicBool>,
+}
+
+impl Inbox {
+    /// Take the next live event, giving its bytes back to the budget.
+    pub async fn recv(&mut self) -> Option<Live> {
+        let live = self.rx.recv().await?;
+        self.bytes.fetch_sub(live.bytes, Ordering::Relaxed);
+        Some(live)
+    }
+}
+
+/// Values a filter holds: IDs, authors, kinds and tag values (each costs memory and, filed
+/// in the index, an entry). Bounded per connection by `limits.max_live_values`.
+pub fn values(f: &Filter) -> usize {
+    f.ids.as_ref().map_or(0, |s| s.len())
+        + f.authors.as_ref().map_or(0, |s| s.len())
+        + f.kinds.as_ref().map_or(0, |s| s.len())
+        + f.generic_tags.values().map(|v| v.len()).sum::<usize>()
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -57,8 +81,11 @@ struct Slot {
 
 struct Conn {
     tx: mpsc::Sender<Live>,
+    bytes: Arc<AtomicUsize>,
+    /// Most bytes of events the inbox may hold.
+    budget: usize,
     lagged: Arc<AtomicBool>,
-    subs: HashMap<Arc<str>, Vec<Filter>>,
+    subs: HashMap<Arc<str>, Filters>,
 }
 
 #[derive(Default)]
@@ -177,20 +204,29 @@ impl LiveIndex {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Add a connection with an inbox of [`INBOX`] events.
-    pub fn open(&self) -> Inbox {
+    /// Add a connection with an inbox of at most [`INBOX`] events and `budget` bytes of them
+    /// (one event is always let in, however large).
+    pub fn open(&self, budget: usize) -> Inbox {
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(INBOX);
+        let bytes = Arc::new(AtomicUsize::new(0));
         let lagged = Arc::new(AtomicBool::new(false));
         self.write().conns.insert(
             conn,
             Conn {
                 tx,
+                bytes: bytes.clone(),
+                budget,
                 lagged: lagged.clone(),
                 subs: HashMap::new(),
             },
         );
-        Inbox { conn, rx, lagged }
+        Inbox {
+            conn,
+            rx,
+            bytes,
+            lagged,
+        }
     }
 
     /// Remove a connection and all its subscriptions.
@@ -206,7 +242,7 @@ impl LiveIndex {
     }
 
     /// Set a subscription's filters, replacing any it had.
-    pub fn register(&self, conn: ConnId, sub: &str, filters: Vec<Filter>) {
+    pub fn register(&self, conn: ConnId, sub: &str, filters: Filters) {
         let mut g = self.write();
         g.remove(conn, sub);
         if !g.conns.contains_key(&conn) {
@@ -267,9 +303,10 @@ impl LiveIndex {
         out
     }
 
-    /// Hand `event` to every connection with a matching subscription, without waiting. A
-    /// connection whose inbox is full is flagged as lagging and loses the event.
-    pub fn publish(&self, event: Arc<Event>) {
+    /// Hand `event` (`bytes` as received) to every connection with a matching subscription,
+    /// without waiting. A connection whose inbox is full, by count or by bytes, is flagged as
+    /// lagging and loses the event.
+    pub fn publish(&self, event: Arc<Event>, bytes: usize) {
         let matched = self.matches(&event);
         if matched.is_empty() {
             return;
@@ -279,11 +316,18 @@ impl LiveIndex {
             let Some(c) = g.conns.get(&conn) else {
                 continue;
             };
+            let held = c.bytes.fetch_add(bytes, Ordering::Relaxed);
             let live = Live {
                 event: event.clone(),
+                bytes,
                 subs,
             };
-            if let Err(mpsc::error::TrySendError::Full(_)) = c.tx.try_send(live) {
+            if held > 0 && held + bytes > c.budget {
+                c.bytes.fetch_sub(bytes, Ordering::Relaxed);
+                c.lagged.store(true, Ordering::Relaxed);
+            } else if c.tx.try_send(live).is_err() {
+                // Full by count (or the session is gone, which changes nothing).
+                c.bytes.fetch_sub(bytes, Ordering::Relaxed);
                 c.lagged.store(true, Ordering::Relaxed);
             }
         }
@@ -319,16 +363,20 @@ mod tests {
     #[test]
     fn registers_matches_and_cleans_up() {
         let idx = LiveIndex::new();
-        let a = idx.open();
-        let b = idx.open();
+        let a = idx.open(1 << 20);
+        let b = idx.open(1 << 20);
         let k = Keys::generate();
-        idx.register(a.conn, "s1", vec![Filter::new().kind(Kind::from(1))]);
-        idx.register(b.conn, "s2", vec![Filter::new().author(k.public_key())]);
+        idx.register(a.conn, "s1", vec![Filter::new().kind(Kind::from(1))].into());
+        idx.register(
+            b.conn,
+            "s2",
+            vec![Filter::new().author(k.public_key())].into(),
+        );
         assert_eq!(idx.len(), 2);
         let e = ev(&k, 1, vec![]);
         let m = idx.matches(&e);
         assert_eq!(m.len(), 2);
-        idx.register(a.conn, "s1", vec![Filter::new().kind(Kind::from(7))]);
+        idx.register(a.conn, "s1", vec![Filter::new().kind(Kind::from(7))].into());
         assert_eq!(idx.len(), 2);
         assert_eq!(idx.matches(&e).len(), 1);
         idx.unregister(b.conn, "s2");
@@ -341,15 +389,33 @@ mod tests {
     #[test]
     fn a_full_inbox_flags_the_connection() {
         let idx = LiveIndex::new();
-        let a = idx.open();
-        idx.register(a.conn, "s", vec![Filter::new()]);
+        let a = idx.open(usize::MAX);
+        idx.register(a.conn, "s", vec![Filter::new()].into());
         let k = Keys::generate();
         let e = Arc::new(ev(&k, 1, vec![]));
         for _ in 0..INBOX {
-            idx.publish(e.clone());
+            idx.publish(e.clone(), 1);
         }
         assert!(!a.lagged.load(Ordering::Relaxed));
-        idx.publish(e);
+        idx.publish(e, 1);
         assert!(a.lagged.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn an_inbox_over_its_bytes_flags_the_connection() {
+        let idx = LiveIndex::new();
+        let mut a = idx.open(100);
+        idx.register(a.conn, "s", vec![Filter::new()].into());
+        let e = Arc::new(ev(&Keys::generate(), 1, vec![]));
+        // One event always fits, however large.
+        idx.publish(e.clone(), 500);
+        assert!(!a.lagged.load(Ordering::Relaxed));
+        // Taken: its bytes are given back.
+        assert_eq!(a.recv().await.unwrap().bytes, 500);
+        assert_eq!(a.bytes.load(Ordering::Relaxed), 0);
+        idx.publish(e.clone(), 60);
+        idx.publish(e, 60);
+        assert!(a.lagged.load(Ordering::Relaxed));
+        assert_eq!(a.bytes.load(Ordering::Relaxed), 60);
     }
 }

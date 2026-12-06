@@ -589,16 +589,17 @@ impl Relay {
         {
             return EventReply::reject(id, "rate-limited: too many bytes on this connection");
         }
-        // Load for the adaptive minimum: what reaches the expensive checks.
-        if cfg.pow_adapts(kind) {
-            self.pow_load.window.fetch_add(1, Ordering::Relaxed);
-        }
         // 11, 12. ID and signature.
         if !event.verify_id() {
             return remember(EventReply::reject(id, "invalid: bad event id"));
         }
         if !event.verify_signature() {
             return remember(EventReply::reject(id, "invalid: bad signature"));
+        }
+        // Load for the adaptive minimum: signed events only, so a claimed ID full of zeros
+        // without work or signature counts for nothing.
+        if cfg.pow_adapts(kind) {
+            self.pow_load.window.fetch_add(1, Ordering::Relaxed);
         }
         // The relay-wide byte budget, charged only for verified events so forgeries cannot
         // drain it, and given back unless the event is stored (a replayed deleted event must
@@ -620,7 +621,7 @@ impl Relay {
         // 13. Store (or only relay, for ephemeral kinds).
         let event = Arc::new(event);
         if event.kind.is_ephemeral() {
-            self.live.publish(event);
+            self.live.publish(event, text.len());
             return EventReply::ok(id, "");
         }
         let inserted = self.insert((*event).clone()).await;
@@ -634,7 +635,7 @@ impl Relay {
             Ok(Inserted::Stored) => {
                 self.note_stored(&event);
                 self.stats.events_stored.fetch_add(1, Ordering::Relaxed);
-                self.live.publish(event);
+                self.live.publish(event, text.len());
                 EventReply::ok(id, "")
             }
             Ok(Inserted::Duplicate) => EventReply::ok(id, "duplicate: already have this event"),
