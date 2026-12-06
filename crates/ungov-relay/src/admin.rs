@@ -71,6 +71,11 @@ async fn handle(relay: &Arc<Relay>, req: &Value) -> Result<Value, String> {
                 "events_accepted": s.events_stored.load(Ordering::Relaxed),
                 "events_rejected": s.events_rejected.load(Ordering::Relaxed),
                 "reqs": s.reqs.load(Ordering::Relaxed),
+                "negentropy_items": s.negentropy_items.load(Ordering::Relaxed),
+                "live_subscriptions": relay.live.len(),
+                "writer_queue": relay.writer_queue(),
+                "pow_extra_bits": relay.pow_load.extra.load(Ordering::Relaxed),
+                "pow_window_events": relay.pow_load.last_window.load(Ordering::Relaxed),
             }))
         }
         "ban-key" => {

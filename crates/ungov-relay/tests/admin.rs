@@ -73,6 +73,13 @@ async fn ban_delete_set_export_import() {
         json!({"ok": true})
     );
     assert_eq!(relay.config().limits.max_limit, 3);
+    // The adaptive PoW settings are changed the same way (a nested table).
+    assert_eq!(
+        ctl.call(json!({"cmd": "set", "key": "pow.adaptive.max_bits", "value": 20}))
+            .await,
+        json!({"ok": true})
+    );
+    assert_eq!(relay.config().pow.adaptive.max_bits, 20);
     assert!(
         ctl.call(json!({"cmd": "set", "key": "nope", "value": 1}))
             .await["error"]
@@ -81,6 +88,15 @@ async fn ban_delete_set_export_import() {
 
     let stats = ctl.call(json!({"cmd": "stats"})).await;
     assert_eq!(stats["events_stored_total"], 2);
+    for key in [
+        "negentropy_items",
+        "live_subscriptions",
+        "writer_queue",
+        "pow_extra_bits",
+        "pow_window_events",
+    ] {
+        assert!(stats[key].is_u64(), "{key}: {stats}");
+    }
 
     ctl.w.write_all(b"{\"cmd\":\"export\"}\n").await.unwrap();
     let mut dump = Vec::new();

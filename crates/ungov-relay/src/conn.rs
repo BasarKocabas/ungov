@@ -107,7 +107,8 @@ where
         return Ok(());
     }
     if header("accept").is_some_and(|v| v.contains("application/nostr+json")) {
-        let doc = nip11(&cfg).to_string();
+        let extra = relay.pow_load.extra.load(Ordering::Relaxed);
+        let doc = nip11(&cfg, extra).to_string();
         return respond(&mut stream, "200 OK", "application/nostr+json", &doc).await;
     }
     respond(
@@ -157,7 +158,8 @@ async fn respond<S: AsyncWrite + Unpin>(
 }
 
 /// The NIP-11 document. No URLs: clients must not be led to fetch anything (INV-4).
-pub fn nip11(cfg: &Config) -> serde_json::Value {
+/// The NIP-11 document; `min_pow_difficulty` is the default minimum with `extra` bits of load.
+pub fn nip11(cfg: &Config, extra: u8) -> serde_json::Value {
     json!({
         "name": cfg.info.name,
         "description": cfg.info.description,
@@ -169,7 +171,7 @@ pub fn nip11(cfg: &Config) -> serde_json::Value {
             "max_limit": cfg.limits.max_limit,
             "max_subid_length": cfg.limits.max_subid_length,
             "max_event_tags": cfg.limits.max_event_tags,
-            "min_pow_difficulty": cfg.pow.default_min_bits,
+            "min_pow_difficulty": cfg.default_min_pow_under_load(extra),
             "auth_required": false,
             "payment_required": false,
             "restricted_writes": true,

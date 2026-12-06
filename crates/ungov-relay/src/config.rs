@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use ungov_proto::policy::ALLOWED_KINDS;
 use ungov_proto::{MAX_BIG_EVENT, OnionV3Addr};
 
+/// Kind 1059 (NIP-59 gift wrap).
+const GIFT_WRAP: u16 = 1059;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -83,6 +86,38 @@ pub struct KindLimits {
 pub struct Pow {
     pub default_min_bits: u8,
     pub kind: BTreeMap<u16, u8>,
+    pub adaptive: AdaptivePow,
+}
+
+/// Raising the minimum PoW under load (guide 9.6; phase 9 task 3). Load is counted as the
+/// events of adapting kinds that reach the signature check (past PoW and the rate limits) in
+/// one window, so junk below the minimum costs the attacker nothing and does not keep the
+/// minimum up. Kinds with a minimum of 0 (445) and kind 1059 never adapt (owner, 2026-12-06).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptivePow {
+    pub enabled: bool,
+    pub window_secs: u64,
+    /// More events than this in one window raise the minimum by one bit.
+    pub raise_above: u64,
+    /// Fewer than this for `cooldown_windows` windows in a row lower it by one bit.
+    pub lower_below: u64,
+    pub cooldown_windows: u32,
+    /// The raised minimum never passes this (owner, 2026-12-06: the client re-mines up to 24).
+    pub max_bits: u8,
+}
+
+impl Default for AdaptivePow {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window_secs: 60,
+            raise_above: 600,
+            lower_below: 150,
+            cooldown_windows: 3,
+            max_bits: 24,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +228,7 @@ impl Default for Pow {
             // Kind 445 cannot carry a nonce tag (Marmot `transports/nostr.md`), so it cannot
             // be mined; rate limits bound it instead (owner, 2026-11-28).
             kind: BTreeMap::from([(445, 0), (1059, 20)]),
+            adaptive: AdaptivePow::default(),
         }
     }
 }
@@ -267,6 +303,47 @@ impl Config {
             .unwrap_or(self.pow.default_min_bits)
     }
 
+    /// Whether `kind`'s minimum rises under load: adaptation is on, the kind has a minimum,
+    /// and it is not a gift wrap (wraps are not re-mined by clients, owner 2026-12-06).
+    pub fn pow_adapts(&self, kind: u16) -> bool {
+        self.pow.adaptive.enabled && kind != GIFT_WRAP && self.min_pow(kind) > 0
+    }
+
+    /// `kind`'s minimum with `extra` bits of load added, at most `pow.adaptive.max_bits` (and
+    /// never below the configured minimum).
+    pub fn min_pow_under_load(&self, kind: u16, extra: u8) -> u8 {
+        let base = self.min_pow(kind);
+        if !self.pow_adapts(kind) {
+            return base;
+        }
+        base.max(base.saturating_add(extra).min(self.pow.adaptive.max_bits))
+    }
+
+    /// The default minimum with `extra` bits of load, as NIP-11 advertises it.
+    pub fn default_min_pow_under_load(&self, extra: u8) -> u8 {
+        let base = self.pow.default_min_bits;
+        if !self.pow.adaptive.enabled || base == 0 {
+            return base;
+        }
+        base.max(base.saturating_add(extra).min(self.pow.adaptive.max_bits))
+    }
+
+    /// The most extra bits that still raise some adapting kind: past it, more load changes
+    /// nothing, and a higher count would only delay the way back down.
+    pub fn pow_headroom(&self) -> u8 {
+        let lowest = std::iter::once(self.pow.default_min_bits)
+            .chain(
+                self.pow
+                    .kind
+                    .iter()
+                    .filter(|(k, _)| **k != GIFT_WRAP)
+                    .map(|(_, b)| *b),
+            )
+            .filter(|b| *b > 0)
+            .min();
+        lowest.map_or(0, |b| self.pow.adaptive.max_bits.saturating_sub(b))
+    }
+
     /// `(kind, max_age_secs)` for [`crate::store::purge`].
     pub fn retention_secs(&self) -> (u64, Vec<(u16, u64)>) {
         const DAY: u64 = 86_400;
@@ -294,6 +371,7 @@ mod tests {
         assert_eq!(cfg.min_pow(1059), 20);
         assert_eq!(cfg.min_pow(445), 0);
         assert_eq!(cfg.min_pow(1), 16);
+        assert_eq!(cfg.pow.adaptive, AdaptivePow::default());
         assert_eq!(cfg.retention.kind[&445], 90);
         assert!(cfg.policy.reject_unscoped_filters);
         // Apart from the fields the example sets differently, it is the default.

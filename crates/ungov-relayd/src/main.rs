@@ -76,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(dev_listen(addr, relay.clone()));
     }
 
+    // The adaptive PoW minimum (`pow.adaptive`).
+    tokio::spawn(relay.clone().adapt_pow());
+
     let maintenance = relay.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PURGE_EVERY);

@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nostr::event::{Event, EventId, Kind};
 use nostr::filter::Filter;
@@ -171,6 +171,44 @@ pub struct Stats {
     pub negentropy_items: AtomicUsize,
 }
 
+/// Load behind the adaptive PoW minimum (`pow.adaptive`).
+#[derive(Debug, Default)]
+pub struct PowLoad {
+    /// Bits added to every adapting kind's minimum now.
+    pub extra: AtomicU8,
+    /// Events of adapting kinds that reached the signature check in this window.
+    window: AtomicU64,
+    /// The same, for the last full window.
+    pub last_window: AtomicU64,
+    /// Quiet windows in a row.
+    quiet: AtomicU32,
+}
+
+/// One window's step of the adaptive minimum: `(extra, quiet)` after a window that counted
+/// `count` events. A busy window adds a bit (up to [`Config::pow_headroom`]); `cooldown_windows`
+/// quiet ones in a row take one away. Off, it is 0.
+pub fn pow_step(extra: u8, quiet: u32, count: u64, cfg: &Config) -> (u8, u32) {
+    let a = &cfg.pow.adaptive;
+    if !a.enabled {
+        return (0, 0);
+    }
+    let top = cfg.pow_headroom();
+    if count > a.raise_above {
+        return (extra.saturating_add(1).min(top), 0);
+    }
+    // The operator may have lowered the ceiling since.
+    let extra = extra.min(top);
+    if count >= a.lower_below {
+        return (extra, 0);
+    }
+    let quiet = quiet.saturating_add(1);
+    if extra > 0 && quiet >= a.cooldown_windows.max(1) {
+        (extra - 1, 0)
+    } else {
+        (extra, quiet)
+    }
+}
+
 enum Job {
     Insert(Event, oneshot::Sender<Result<Inserted, String>>),
     Exec(Box<dyn FnOnce(&mut Connection) + Send>),
@@ -254,6 +292,7 @@ pub struct Relay {
     /// `REQ` queries running at once ([`QUERIES`]).
     queries: tokio::sync::Semaphore,
     pub stats: Stats,
+    pub pow_load: PowLoad,
 }
 
 impl Relay {
@@ -282,11 +321,46 @@ impl Relay {
             large: Mutex::new(Bucket::full_of(large_hour)),
             queries: tokio::sync::Semaphore::new(QUERIES),
             stats: Stats::default(),
+            pow_load: PowLoad::default(),
         }))
     }
 
     pub fn config(&self) -> Arc<Config> {
         self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Close the adaptive PoW window: count it and move the minimum (`pow.adaptive`).
+    /// [`Relay::adapt_pow`] calls it every `window_secs`.
+    pub fn pow_tick(&self) {
+        let cfg = self.config();
+        let load = &self.pow_load;
+        let count = load.window.swap(0, Ordering::Relaxed);
+        load.last_window.store(count, Ordering::Relaxed);
+        let before = load.extra.load(Ordering::Relaxed);
+        let (extra, quiet) = pow_step(before, load.quiet.load(Ordering::Relaxed), count, &cfg);
+        load.extra.store(extra, Ordering::Relaxed);
+        load.quiet.store(quiet, Ordering::Relaxed);
+        if extra != before {
+            tracing::info!(
+                pow_extra_bits = extra,
+                window_events = count,
+                "adaptive PoW minimum changed"
+            );
+        }
+    }
+
+    /// Run [`Relay::pow_tick`] every `pow.adaptive.window_secs` (read again each time), forever.
+    pub async fn adapt_pow(self: Arc<Self>) {
+        loop {
+            let secs = self.config().pow.adaptive.window_secs.max(1);
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            self.pow_tick();
+        }
+    }
+
+    /// Jobs waiting for the writer thread.
+    pub fn writer_queue(&self) -> usize {
+        self.writer.max_capacity() - self.writer.capacity()
     }
 
     pub fn set_config(&self, cfg: Config) {
@@ -466,16 +540,25 @@ impl Relay {
             reply
         };
         // 9. Proof of work, from the ID and from any committed target; the kind's minimum
-        // relaxes for large content (`pow::required_bits`, owner 2026-11-30).
-        let min = pow::required_bits(cfg.min_pow(kind), event.content.len());
+        // rises under load (`pow.adaptive`) and relaxes for large content
+        // (`pow::required_bits`, owner 2026-11-30).
+        let extra = self.pow_load.extra.load(Ordering::Relaxed);
+        let size = event.content.len();
+        let min = pow::required_bits(cfg.min_pow_under_load(kind, extra), size);
         if !pow::meets(&event, min) {
-            return remember(EventReply::reject(
+            let reply = EventReply::reject(
                 id,
                 format!(
                     "pow: difficulty {} is less than {min}",
                     pow::difficulty(&id)
                 ),
-            ));
+            );
+            // Refused only for the load: the same bytes may pass once it falls, so they are
+            // not remembered.
+            if pow::meets(&event, pow::required_bits(cfg.min_pow(kind), size)) {
+                return reply;
+            }
+            return remember(reply);
         }
         // Operator bans (guide 9.8).
         if self
@@ -505,6 +588,10 @@ impl Relay {
                 .take_n(text.len() as f64, per_conn / 60.0, per_conn)
         {
             return EventReply::reject(id, "rate-limited: too many bytes on this connection");
+        }
+        // Load for the adaptive minimum: what reaches the expensive checks.
+        if cfg.pow_adapts(kind) {
+            self.pow_load.window.fetch_add(1, Ordering::Relaxed);
         }
         // 11, 12. ID and signature.
         if !event.verify_id() {
@@ -643,6 +730,49 @@ mod tests {
         assert!(!b.take(0.0, 3));
         b.last -= std::time::Duration::from_secs(2);
         assert!(b.take(1.0, 3));
+    }
+
+    #[test]
+    fn pow_step_rises_when_busy_and_falls_after_quiet_windows() {
+        let mut cfg = Config::default();
+        let a = cfg.pow.adaptive.clone();
+        // Busy: one bit per window, up to 24 - 16.
+        let mut st = (0, 0);
+        for _ in 0..20 {
+            st = pow_step(st.0, st.1, a.raise_above + 1, &cfg);
+        }
+        assert_eq!(st, (8, 0));
+        // Between the thresholds: holds, and the quiet count resets.
+        assert_eq!(pow_step(8, 2, a.lower_below, &cfg), (8, 0));
+        // Quiet: one bit down per `cooldown_windows`.
+        let mut st = (8, 0);
+        for _ in 0..a.cooldown_windows {
+            st = pow_step(st.0, st.1, 0, &cfg);
+        }
+        assert_eq!(st, (7, 0));
+        // At zero it stays at zero.
+        assert_eq!(pow_step(0, 5, 0, &cfg).0, 0);
+        // A lowered ceiling takes effect at the next step.
+        cfg.pow.adaptive.max_bits = 18;
+        assert_eq!(pow_step(8, 0, a.lower_below, &cfg), (2, 0));
+        // Off: nothing added.
+        cfg.pow.adaptive.enabled = false;
+        assert_eq!(pow_step(8, 0, a.raise_above + 1, &cfg), (0, 0));
+    }
+
+    #[test]
+    fn adapting_kinds_and_ceiling() {
+        let cfg = Config::default();
+        assert_eq!(cfg.min_pow_under_load(1, 3), 19);
+        assert_eq!(cfg.min_pow_under_load(1, 30), 24);
+        // Gift wraps and the unminable kind 445 never rise.
+        assert_eq!(cfg.min_pow_under_load(1059, 4), 20);
+        assert_eq!(cfg.min_pow_under_load(445, 4), 0);
+        assert_eq!(cfg.default_min_pow_under_load(2), 18);
+        let mut hi = Config::default();
+        hi.pow.kind.insert(0, 26);
+        // Never below the configured minimum, even past the ceiling.
+        assert_eq!(hi.min_pow_under_load(0, 4), 26);
     }
 
     #[test]

@@ -42,6 +42,16 @@ default_min_bits = 16
 [pow.kind]
 445 = 0
 1059 = 20
+# Under load the minimum of every kind above 0 except 1059 rises a bit per busy window (more
+# than raise_above events reached the signature check in window_secs), up to max_bits, and
+# falls a bit after cooldown_windows quiet windows (fewer than lower_below) in a row.
+[pow.adaptive]
+enabled = true
+window_secs = 60
+raise_above = 600
+lower_below = 150
+cooldown_windows = 3
+max_bits = 24
 
 [rate]
 events_per_minute_per_connection = 30

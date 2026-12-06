@@ -595,6 +595,86 @@ async fn limit_min_pow_including_committed_target() {
     assert!(c.publish(&big(11)).await.0);
 }
 
+impl Harness {
+    /// The NIP-11 document's `limitation.min_pow_difficulty`.
+    async fn nip11_min_pow(&self) -> Value {
+        let mut s = self.raw();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nAccept: application/nostr+json\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).await.unwrap();
+        let body: Value = serde_json::from_str(buf.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        body["limitation"]["min_pow_difficulty"].clone()
+    }
+}
+
+/// Phase 9 task 3: the minimum rises a bit after a busy window and falls after a quiet one;
+/// kinds 1059 and 445 never rise; an event refused only for the load passes, as the same
+/// bytes, once the load is gone; switching adaptation off drops the extra at once.
+#[tokio::test]
+async fn adaptive_pow_rises_under_load_and_falls_back() {
+    let h = Harness::new(|c| {
+        c.pow.default_min_bits = 4;
+        c.pow.kind.insert(445, 0);
+        c.pow.kind.insert(1059, 4);
+        c.pow.adaptive.raise_above = 2;
+        c.pow.adaptive.lower_below = 1;
+        c.pow.adaptive.cooldown_windows = 1;
+        c.pow.adaptive.max_bits = 8;
+    });
+    let mut c = h.client().await;
+    let k = Keys::generate();
+    // Mined to `bits`, committed in the nonce tag: worth exactly `bits` to the relay.
+    let mined = |kind: u16, bits: u8, content: &str| {
+        let unsigned =
+            EventBuilder::new(Kind::from_u16(kind), content).finalize_unsigned(k.public_key());
+        k.sign_event(ungov_proto::pow::mine(unsigned, bits))
+            .unwrap()
+    };
+    assert_eq!(h.nip11_min_pow().await, 4);
+
+    // A quiet window changes nothing; a busy one (3 events > 2) adds a bit.
+    h.relay.pow_tick();
+    for i in 0..3 {
+        assert!(c.publish(&mined(1, 4, &i.to_string())).await.0);
+    }
+    h.relay.pow_tick();
+    assert_eq!(h.nip11_min_pow().await, 5);
+
+    let probe = mined(1, 4, "probe");
+    let (ok, msg) = c.publish(&probe).await;
+    // The ID may happen to have more zeros; the committed target of 4 is what counts.
+    assert!(
+        !ok && msg.starts_with("pow:") && msg.ends_with("is less than 5"),
+        "{msg}"
+    );
+    assert!(c.publish(&mined(1, 5, "probe 5")).await.0);
+    // Not raised: gift wraps and the unminable kind 445.
+    assert!(c.publish(&mined(1059, 4, "wrap")).await.0);
+    assert!(c.publish(&note(&k, 445, "group", vec![])).await.0);
+
+    // That window counted one kind 1 (not below 1): the bit stays. A quiet window
+    // (cooldown 1) takes it away, and the refused bytes now pass.
+    h.relay.pow_tick();
+    assert_eq!(h.nip11_min_pow().await, 5);
+    h.relay.pow_tick();
+    assert_eq!(h.nip11_min_pow().await, 4);
+    assert_eq!(c.publish(&probe).await, (true, String::new()));
+
+    // Raised again, then adaptation is switched off: the base applies at once.
+    for i in 0..3 {
+        assert!(c.publish(&mined(1, 4, &format!("again {i}"))).await.0);
+    }
+    h.relay.pow_tick();
+    assert_eq!(h.nip11_min_pow().await, 5);
+    let mut cfg = (*h.relay.config()).clone();
+    cfg.pow.adaptive.enabled = false;
+    h.relay.set_config(cfg);
+    assert_eq!(h.nip11_min_pow().await, 4);
+    assert!(c.publish(&mined(1, 4, "off")).await.0);
+}
+
 #[tokio::test]
 async fn a_two_mib_group_event_is_accepted_and_served() {
     // Default limits (Marmot's 2 MiB for kinds 445 and 1059).
