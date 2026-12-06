@@ -157,3 +157,54 @@ async fn an_overlong_request_line_closes_the_admin_connection() {
     server.await.unwrap().unwrap();
     drop(writer);
 }
+
+#[tokio::test]
+async fn a_line_that_is_not_utf8_closes_the_admin_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = dir.path().join("relay.db");
+    let relay = Relay::open(cfg).unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(admin::serve(relay, b));
+    let (r, mut w) = tokio::io::split(a);
+    let mut r = BufReader::new(r).lines();
+    w.write_all(b"{\"cmd\":\"stats\"}\xff\n{\"cmd\":\"stats\"}\n")
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&r.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["error"], "not valid UTF-8");
+    // The request after it is never answered.
+    assert!(r.next_line().await.unwrap().is_none());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_admin_line_cap_follows_a_raised_event_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = dir.path().join("relay.db");
+    assert_eq!(admin::line_cap(&cfg), admin::MAX_ADMIN_LINE);
+    cfg.limits.kind.entry(1059).or_default().max_event_bytes = Some(8 << 20);
+    let cap = admin::line_cap(&cfg);
+    assert!(cap >= (8 << 20) + 1024, "{cap}");
+    let relay = Relay::open(cfg).unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(admin::serve(relay, b));
+    let (r, mut w) = tokio::io::split(a);
+    let mut r = BufReader::new(r).lines();
+    // A line of exactly the cap (newline not counted) past the default cap is answered.
+    let head = json!({"cmd": "stats", "pad": ""}).to_string();
+    let pad = "x".repeat(cap - head.len());
+    let line = format!("{}\n", json!({"cmd": "stats", "pad": pad}));
+    assert_eq!(line.len(), cap + 1);
+    let writer = tokio::spawn(async move {
+        w.write_all(line.as_bytes()).await.unwrap();
+        w
+    });
+    let reply: Value = serde_json::from_str(&r.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(reply.get("connections").is_some(), "{reply}");
+    // Closing the write side ends the session.
+    writer.await.unwrap().shutdown().await.unwrap();
+    assert!(r.next_line().await.unwrap().is_none());
+    server.await.unwrap().unwrap();
+}

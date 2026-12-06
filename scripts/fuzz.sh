@@ -24,10 +24,14 @@ timeout 3600 cargo +nightly fuzz build >"$LOG/build.log" 2>&1 || {
 run() {
 	local t=$1
 	mkdir -p "corpus/$t" "seeds/$t"
+	# Every target has a dictionary except `image` (binary formats: its seeds do that job).
 	local dict=()
 	[ -f "dicts/$t.dict" ] && dict=(-dict="dicts/$t.dict")
+	# One input may take 30 s; `ipc` 60 s (Argon2 on unlock, scrypt on identity import/export).
+	local per=30
+	[ "$t" = ipc ] && per=60
 	timeout $((SECS + 600)) cargo +nightly fuzz run "$t" "corpus/$t" "seeds/$t" -- \
-		-max_total_time="$SECS" -timeout=60 -rss_limit_mb=4096 "${dict[@]}" \
+		-max_total_time="$SECS" -timeout="$per" -rss_limit_mb=4096 "${dict[@]}" \
 		-print_final_stats=1 >"$LOG/$t.log" 2>&1
 }
 

@@ -974,7 +974,7 @@ Tasks:
 1. UI sandbox: at startup, drop the ability to create internet sockets (seccomp filter or Landlock, or launch as a systemd transient unit with a private network namespace). Include a hidden self-test command that tries to open a TCP socket and must fail. **VERIFY** the mechanism against what iced (winit) needs on Wayland (Unix sockets for the compositor and D-Bus must still work). Done as bubblewrap plus seccomp (section 12.1; owner, 2026-12-05: a private network namespace is required, which needs a private PID namespace and `/proc` too). The app needs no D-Bus. The same sandbox serves the daemon's hardened mode (`--tor-socks`, section 8.2).
 2. systemd units with hardening for `ungov-cored` (user unit) and `ungov-relayd` (system unit): no new privileges, no core dumps, restricted address families, read-only system directories. Also a unit for the hardened mode (`--tor-socks`, owner 2026-12-05) with the system tor's `SocksPort unix:` setup, and a real-Tor script for it. Memlock: SQLCipher's locked memory passes the default 8 MiB with a few groups, so ship a `limits.d` file and `LimitMEMLOCK` of 64 MiB, and report a lower limit in `status.get` (owner, 2026-12-05). Done as `deploy/systemd/` (relay and blob server, exposure 0.5) and `deploy/systemd/user/` (`ungov-cored.service` with kernel-side limits only, since Arti refuses a user unit's file-system namespacing, owner 2026-12-06; `ungov-cored-hardened.service`), group `ungov` for memlock and the SOCKS socket in `/run/ungov-tor` of a client-only tor instance `tor@ungov-client` (never the tor that serves onion services; owner 2026-12-06), `scripts/units-check.sh` and `scripts/tor-hardened.sh`.
 3. Relay: adaptive minimum PoW under load; an index over live subscriptions so matching a new event does not scan every subscription. Done as `pow.adaptive` (section 9.6; kinds with a minimum of 0 and kind 1059 never adapt, ceiling 24 bits; owner, 2026-12-06) and `ungov-relay/src/live.rs` (section 9.7), with new `relayctl stats` counters for task 4.
-4. Fuzzing campaigns for every parser; a 24-hour soak test with synthetic users.
+4. Fuzzing campaigns for every parser; a 24-hour soak test with synthetic users. Done as 14 cargo-fuzz targets run by `scripts/fuzz.sh` (section 14.1; parsers inside network code moved into functions of their own first) and `scripts/soak.sh` with the dev-only crate `ungov-soak` (section 14.5). The soak runs over public Tor (owner, 2026-12-06): a release relay published as a temporary onion service by a tor run as the user, 1500 synthetic users through it who act like people within about 3 GB of tor traffic a day, a control group on the relay's Unix socket that carries the volume, and four real daemons (two on Arti, two hardened).
 5. Scripted leak check (section 14.3).
 6. Relay scaling guide: several `ungov-relayd` backends behind one onion address with Onionbalance; relay-to-relay mirroring over NIP-77 through `SocksTransport`.
 7. Packaging: RPM for Fedora; documented reproducible build; signed releases; no automatic update mechanism (INV-9).
@@ -998,11 +998,28 @@ Acceptance: every item has a test, a recorded measurement, or a signed-off docum
 | Unit | Pure logic in every crate, including spec test vectors. | Always |
 | Property | Parsers, filter matching, replaceable-event rules, ingest idempotence. | Always |
 | Integration | In-process relays plus daemons over `LoopbackTransport`. | Always |
-| Fuzz | Relay message parser, event parser, IPC parser, URL parser. | On demand and in phase 9 |
+| Fuzz | Every parser of untrusted input, 14 targets (`scripts/fuzz.sh` lists them): the relay's connection, client messages and admin socket; the client's relay frames, negentropy and `pow:` refusals; ingest of every handled kind; images; DMs and NIP-44; group messages, channels and welcomes; IPC requests and replies; configs and SOCKS replies; `imeta`, onion URLs, Blossom HTTP. | On demand and in phase 9 (`scripts/fuzz.sh [secs] [targets…]`) |
 | Tor end-to-end | Real onion round trips. Marked ignored by default. | Per phase, as a script in `scripts/` that the agent runs against the local relay |
 | Performance | Criterion benchmarks and load scripts. | Per phase, results recorded |
 
 Tests never touch the real network unless explicitly marked.
+
+### 14.5 Soak test
+
+`scripts/soak.sh [hours]` (default 24, no root; needs `tor`, `bwrap` and a network
+connection). It runs a release relay in a fresh directory behind a temporary onion service
+of a tor it starts as the user, and for the given time: synthetic users through that tor on
+50 isolated circuits, a control group on the relay's Unix socket, four `ungov-cored` daemons
+(two on Arti, two hardened) that post a note, a DM, a group message and a channel message
+every 5 minutes and are locked, unlocked and restarted, and a sampler that records
+`relayctl stats` and `/proc` figures every minute. The load repeats a cycle of baseline,
+peak (above `pow.adaptive.raise_above`), hostile users (junk, forged IDs, readers that never
+read, broad and maximal subscriptions) and a quiet phase. `ungov-soak report` then checks:
+no process exited; relay memory and file descriptors do not grow from cycle to cycle; live
+delivery p99 under 2 s for the control group and under 30 s through Tor outside the hostile
+phase; no honest user cut off as a slow reader; every daemon item delivered; no `ERROR` in
+the relay log; the adaptive minimum back to its base after every quiet phase; at most 1% of
+the events the adaptive minimum refused lost after the client's re-mining.
 
 "Manual" means scripted wherever a script can observe the result: real-Tor runs, restarts,
 lock/unlock and timings are driven from `ungov-cli` by a script the agent writes and runs

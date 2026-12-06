@@ -4,7 +4,9 @@
 # A release ungov-relayd in a fresh directory, published as a temporary onion service by a tor
 # run as this user (no root), and for HOURS (default 24):
 #   - USERS synthetic users (default 1500) through that tor on CIRCUITS isolated circuits
-#     (default 50), and CONTROL users (default 100) on the relay's Unix socket;
+#     (default 50), acting like people (most read, a few post) within about 3 GB of tor
+#     traffic a day; and CONTROL users (default 450) on the relay's Unix socket at three times
+#     the full rate, the volume that drives the relay's adaptive PoW (owner, 2026-12-06);
 #   - four real ungov-cored daemons: a and b with embedded Arti, c and d hardened
 #     (--tor-socks, sandboxed) through the same tor;
 #   - a sampler (relayctl stats and /proc, each minute).
@@ -17,9 +19,9 @@ cd "$(dirname "$0")/.." || exit 1
 
 HOURS=${1:-24}
 USERS=${USERS:-1500}
-CONTROL=${CONTROL:-100}
+CONTROL=${CONTROL:-450}
 CIRCUITS=${CIRCUITS:-50}
-MINE_THREADS=${MINE_THREADS:-4}
+MINE_THREADS=${MINE_THREADS:-$(($(nproc) / 2 > 4 ? $(nproc) / 2 : 4))}
 SECS=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
 CYCLE=${CYCLE:-$((SECS < 21600 ? SECS : 21600))}
 WARMUP=$((CYCLE / 3 < 7200 ? CYCLE / 3 : 7200))
@@ -71,7 +73,10 @@ HiddenServiceDir $T/tor/hs
 HiddenServicePort 80 unix:$T/relay/relay.sock
 Log notice file $T/tor/tor.log
 EOF
-tor -f "$T/tor/torrc" --RunAsDaemon 0 >/dev/null 2>&1 &
+# An empty defaults file: the distribution's (Fedora: `User`, `%include /etc/torrc.d`) could add
+# a TCP listener; this tor has Unix sockets only.
+: >"$T/tor/defaults-torrc"
+tor --defaults-torrc "$T/tor/defaults-torrc" -f "$T/tor/torrc" --RunAsDaemon 0 >/dev/null 2>&1 &
 TOR_PID=$!
 PIDS+=("$TOR_PID")
 s=$SECONDS

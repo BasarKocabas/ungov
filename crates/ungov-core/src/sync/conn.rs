@@ -76,8 +76,8 @@ pub struct RelayConn {
     challenge: Option<String>,
 }
 
-/// One relay message: its type and the remaining array elements, unparsed.
-#[derive(Debug)]
+/// One relay message: its type and the remaining array elements, unparsed. No `Debug`: it
+/// holds whole relay frames (events, gift wraps), which must never reach a log (R-10).
 pub struct Incoming {
     pub kind: String,
     pub rest: Vec<Box<RawValue>>,

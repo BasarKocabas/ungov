@@ -56,7 +56,17 @@ fn main() -> std::process::ExitCode {
         match cmd {
             Cmd::Probe(t) => client::probe(&t).await.map(|()| true),
             Cmd::Load(a) => load::run(a).await.map(|()| true),
-            Cmd::Drive(a) => drive::run(a).await.map(|()| true),
+            Cmd::Drive(a) => {
+                // On SIGTERM or Ctrl-C, dropping the run drops the daemons' `Child`ren
+                // (`kill_on_drop`): none outlives the driver.
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut term = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    r = drive::run(a) => r.map(|()| true),
+                    _ = term.recv() => Ok(true),
+                    _ = tokio::signal::ctrl_c() => Ok(true),
+                }
+            }
             Cmd::Sample(a) => sample::run(a).await.map(|()| true),
             Cmd::Report(a) => report::run(&a),
         }

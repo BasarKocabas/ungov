@@ -14,9 +14,24 @@ use crate::config::Config;
 use crate::relay::Relay;
 use crate::store::{self, Inserted};
 
-/// Longest request line: an `import` of the largest event (2 MiB content, which JSON may
-/// escape to twice that) with room to spare. Longer lines close the connection (INV-5).
+/// Longest request line (without its newline) under the default limits: an `import` of the
+/// largest event (2 MiB content, which JSON may escape to twice that) with room to spare.
+/// Longer lines close the connection (INV-5).
 pub const MAX_ADMIN_LINE: usize = 6 * 1024 * 1024;
+
+/// Longest request line under `cfg`: [`MAX_ADMIN_LINE`], or more if an operator raised an event
+/// limit past it, so that `relayctl import` can always bring back what `export` wrote.
+pub fn line_cap(cfg: &Config) -> usize {
+    let largest = cfg
+        .limits
+        .kind
+        .values()
+        .filter_map(|k| k.max_event_bytes)
+        .chain([cfg.limits.max_message_bytes, cfg.limits.max_event_bytes])
+        .max()
+        .unwrap_or(0);
+    MAX_ADMIN_LINE.max(largest.saturating_add(64 * 1024))
+}
 
 /// Serve admin requests until the peer closes the stream.
 pub async fn serve<S>(relay: Arc<Relay>, stream: S) -> std::io::Result<()>
@@ -28,20 +43,26 @@ where
     let mut buf = Vec::new();
     loop {
         buf.clear();
+        let cap = line_cap(&relay.config());
+        // The cap counts the line's content. Reading one byte past it is enough: those bytes
+        // end in the newline (content exactly at the cap) or the line is too long.
         let n = (&mut reader)
-            .take(MAX_ADMIN_LINE as u64 + 1)
+            .take(cap as u64 + 1)
             .read_until(b'\n', &mut buf)
             .await?;
         if n == 0 {
             break;
         }
-        if buf.len() > MAX_ADMIN_LINE {
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if buf.len() > cap {
             write_line(&mut w, &json!({"error": "request line too long"})).await?;
             break;
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
             write_line(&mut w, &json!({"error": "not valid UTF-8"})).await?;
-            continue;
+            break;
         };
         if line.trim().is_empty() {
             continue;

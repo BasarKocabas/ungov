@@ -39,16 +39,26 @@ pub struct Args {
     /// Users through tor (needs `--tor-socks`).
     #[arg(long, default_value_t = 1500)]
     pub users: usize,
-    /// Users on the relay's Unix socket (needs `--relay-socket`).
-    #[arg(long, default_value_t = 100)]
+    /// Users on the relay's Unix socket (needs `--relay-socket`). With the tor users they stay
+    /// under the relay's `max_connections` (2000).
+    #[arg(long, default_value_t = 450)]
     pub control: usize,
+    /// Activity of control users against a full-rate user. They carry the volume that drives
+    /// the relay's adaptive PoW: at 3, about 300 events a minute in the baseline and 750 at
+    /// the peak, while one key stays under `events_per_hour_per_key` (120) at the peak.
+    #[arg(long, default_value_t = 3.0)]
+    pub control_activity: f64,
+    /// Mean activity of tor users against a full-rate user: most only read, a few post
+    /// (owner, 2026-12-06: realistic tor users within the byte budget).
+    #[arg(long, default_value_t = 0.05)]
+    pub tor_activity: f64,
     /// Isolated tor circuits the tor users share.
     #[arg(long, default_value_t = 50)]
     pub circuits: u32,
     /// Threads mining PoW.
     #[arg(long, default_value_t = 4)]
     pub mine_threads: usize,
-    /// Bytes through tor per day before tor users slow down.
+    /// Bytes through tor per day: tor users' activity is scaled down to stay within it.
     #[arg(long, default_value_t = 3.0)]
     pub max_gb_per_day: f64,
     /// Run time.
@@ -217,6 +227,8 @@ struct User {
     follows: Vec<PublicKey>,
     groups: Vec<usize>,
     hostile: Option<Hostile>,
+    /// Activity against a full-rate user.
+    weight: f64,
 }
 
 /// A bounded pool of mining threads; a full queue drops the job (a client that cannot keep
@@ -278,10 +290,10 @@ impl World {
     fn activity(&self, tor: bool) -> f64 {
         let mut a = self.phase().activity();
         if tor {
+            // The budget so far (plus 50 MB of slack for the start) against what was used.
             let allowed = self.tor_bytes_per_sec * self.start.elapsed().as_secs_f64() + 50e6;
-            if self.m.route[1].bytes.load(Ordering::Relaxed) as f64 > allowed {
-                a *= 0.3;
-            }
+            let used = self.m.route[1].bytes.load(Ordering::Relaxed) as f64;
+            a *= (allowed / used.max(1.0)).clamp(0.05, 1.0);
         }
         a
     }
@@ -359,15 +371,16 @@ pub async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = Rng::new(7);
     let keys: Vec<Keys> = (0..n).map(|_| Keys::generate()).collect();
     let pubkeys: Vec<PublicKey> = keys.iter().map(|k| k.public_key()).collect();
-    // 35 mixed groups of 20–100 members and 5 of control users only.
+    // Groups stay on one route (their traffic would otherwise cross the tor byte budget):
+    // 25 of tor users, 10 of control users and 5 of control users with 1–2 MiB messages.
     let mut groups = Vec::new();
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); n];
     for g in 0..40 {
         let big = g >= 35;
-        let pool: Vec<usize> = if big {
-            (a.users..n).collect()
+        let pool: Vec<usize> = if g < 25 {
+            (0..a.users).collect()
         } else {
-            (0..n).collect()
+            (a.users..n).collect()
         };
         if pool.is_empty() {
             continue;
@@ -415,18 +428,44 @@ pub async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Route::Direct(a.target.relay_socket.clone().expect("checked above"))
         };
+        // Follows stay mostly on the user's own route; the few across it measure
+        // tor-to-control and control-to-tor delivery.
+        let tor = i < a.users;
+        let pick = |rng: &mut Rng, own: bool| {
+            // `own == tor`: the tor users' range; otherwise the control users'.
+            let (lo, hi) = if own == tor {
+                (0, a.users)
+            } else {
+                (a.users, n)
+            };
+            (hi > lo).then(|| pubkeys[lo + rng.below(hi - lo)])
+        };
+        let across = if tor { 2 } else { 5 };
         let follows = (0..100)
-            .map(|_| pubkeys[rng.below(n)])
+            .filter_map(|j| pick(&mut rng, j >= across))
             .filter(|p| *p != k.public_key())
             .collect();
-        let hostile =
-            (i % hostile_every == hostile_every / 2).then(|| match (i / hostile_every) % 5 {
-                0 => Hostile::Junk,
-                1 => Hostile::Forged,
-                2 => Hostile::SlowReader,
-                3 => Hostile::BroadSubs,
+        // Tor users: 70% mostly read, 25% post now and then, 5% are active; mean `tor_activity`.
+        let weight = if tor {
+            let w = match rng.below(100) {
+                0..70 => 0.01,
+                70..95 => 0.06,
+                _ => 0.6,
+            };
+            w * a.tor_activity / 0.052
+        } else {
+            a.control_activity
+        };
+        // Through tor only the cheap attacks: a reader of everything costs the byte budget.
+        let hostile = (i % hostile_every == hostile_every / 2).then(|| {
+            match ((i / hostile_every) % 5, tor) {
+                (0, _) => Hostile::Junk,
+                (1, _) => Hostile::Forged,
+                (2, false) => Hostile::SlowReader,
+                (3, false) => Hostile::BroadSubs,
                 _ => Hostile::MaxValues,
-            });
+            }
+        });
         let user = User {
             i,
             keys: k,
@@ -434,6 +473,7 @@ pub async fn run(a: Args) -> Result<(), Box<dyn std::error::Error>> {
             follows,
             groups: std::mem::take(&mut members[i]),
             hostile,
+            weight,
         };
         tasks.push(tokio::spawn(user_loop(world.clone(), user)));
         tokio::time::sleep(Duration::from_secs_f64(1.0 / a.ramp.max(0.1))).await;
@@ -592,7 +632,7 @@ async fn user_loop(w: Arc<World>, u: User) {
         w.m.route[r].connects.fetch_add(1, Ordering::Relaxed);
         w.m.route[r].up.fetch_add(1, Ordering::Relaxed);
         let end = match hostile {
-            Some(h) => hostile_session(&w, ws, h, &mut rng).await,
+            Some(h) => hostile_session(&w, ws, h, &mut rng, r).await,
             None => {
                 let mut s = Session::new(&w, &u, ws, &mut rng);
                 s.run(&mut seen, first).await
@@ -769,7 +809,9 @@ impl<'a> Session<'a> {
     }
 
     fn next_wait(&mut self) -> Duration {
-        let total: f64 = self.rates().iter().sum::<f64>() * self.w.activity(self.u.route.is_tor());
+        let total: f64 = self.rates().iter().sum::<f64>()
+            * self.u.weight
+            * self.w.activity(self.u.route.is_tor());
         self.rng.wait(total)
     }
 
@@ -1114,7 +1156,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// A hostile user's session, until the hostile phase ends or the relay drops it.
-async fn hostile_session(w: &World, ws: client::Ws, h: Hostile, rng: &mut Rng) -> End {
+async fn hostile_session(w: &World, ws: client::Ws, h: Hostile, rng: &mut Rng, r: usize) -> End {
     let (mut tx, mut rx) = ws.split();
     let until = w.phase_end().min(w.end);
     let sent = &w.m.hostile_sent;
@@ -1169,6 +1211,7 @@ async fn hostile_session(w: &World, ws: client::Ws, h: Hostile, rng: &mut Rng) -
             m = rx.next() => {
                 match m {
                     Some(Ok(Message::Text(t))) => {
+                        w.m.route[r].bytes.fetch_add(t.len() as u64, Ordering::Relaxed);
                         if t.as_str().contains("too slow") {
                             w.m.hostile_cutoffs.fetch_add(1, Ordering::Relaxed);
                         }
