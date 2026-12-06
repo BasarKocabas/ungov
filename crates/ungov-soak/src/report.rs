@@ -259,7 +259,8 @@ pub fn run(a: &Args) -> Result<bool, Box<dyn std::error::Error>> {
     let mut held = Vec::new();
     let mut k = 1.0;
     while k * cycle <= secs {
-        if let Some(p) = bits.iter().rev().find(|p| p.0 < k * cycle)
+        // The quiet phase ends at the cycle boundary; allow the sampler's one-minute step.
+        if let Some(p) = bits.iter().rev().find(|p| p.0 <= k * cycle + 90.0)
             && p.1 > 0.0
         {
             held.push(format!("{:.1} h: +{}", k * cycle / 3600.0, p.1));
