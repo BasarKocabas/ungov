@@ -1,0 +1,26 @@
+[package]
+name = "ungov-soak"
+description = "Soak test of a relay and real daemons with synthetic users (phase 9 task 4). Test tool: never packaged."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# INV-11: a test tool that floods a relay with synthetic and hostile traffic. Never in release.
+dev = ["dep:ungov-core", "dep:ungov-ipc", "dep:ungov-proto", "dep:ungov-transport", "dep:clap", "dep:futures-util", "dep:nostr", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite"]
+
+[dependencies]
+ungov-core = { workspace = true, optional = true }
+ungov-ipc = { workspace = true, optional = true }
+ungov-proto = { workspace = true, optional = true }
+ungov-transport = { workspace = true, optional = true }
+clap = { optional = true, workspace = true, features = ["derive"] }
+futures-util = { optional = true, workspace = true, features = ["sink", "std"] }
+nostr = { workspace = true, optional = true }
+serde_json = { optional = true, workspace = true, features = ["raw_value"] }
+tokio = { optional = true, workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal"] }
+tokio-tungstenite = { optional = true, workspace = true, features = ["handshake"] }

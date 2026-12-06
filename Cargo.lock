@@ -8904,6 +8904,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ungov-soak"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "nostr",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "ungov-core",
+ "ungov-ipc",
+ "ungov-proto",
+ "ungov-transport",
+]
+
+[[package]]
 name = "ungov-transport"
 version = "0.0.0"
 dependencies = [
