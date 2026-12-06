@@ -4760,15 +4760,7 @@ impl Core {
         pass: &SecretString,
         label: Option<&str>,
     ) -> Result<Identity, Error> {
-        use nostr::nips::nip19::FromBech32;
-        let encrypted = EncryptedSecretKey::from_bech32(ncryptsec.trim())
-            .map_err(|_| Error::Invalid("not an ncryptsec key"))?;
-        // scrypt memory doubles per step; a hostile string must not make us allocate GiBs.
-        if encrypted.log_n() > EncryptedSecretKey::MAX_LOG_N {
-            return Err(Error::Invalid(
-                "key is encrypted with a scrypt cost above 2^18",
-            ));
-        }
+        let encrypted = parse_ncryptsec(ncryptsec)?;
         drop(self.store()?); // locked: fail before the slow part
         let secret = encrypted
             .decrypt(pass.expose_secret())
@@ -4789,6 +4781,21 @@ impl Core {
         self.refresh_sync()?;
         Ok(id)
     }
+}
+
+/// Parse a NIP-49 export (`ncryptsec1…`) before any work is done on it: a scrypt cost above
+/// [`EncryptedSecretKey::MAX_LOG_N`] is refused here, since scrypt memory doubles per step
+/// and a hostile string must not make us allocate GiBs.
+pub fn parse_ncryptsec(s: &str) -> Result<EncryptedSecretKey, Error> {
+    use nostr::nips::nip19::FromBech32;
+    let encrypted = EncryptedSecretKey::from_bech32(s.trim())
+        .map_err(|_| Error::Invalid("not an ncryptsec key"))?;
+    if encrypted.log_n() > EncryptedSecretKey::MAX_LOG_N {
+        return Err(Error::Invalid(
+            "key is encrypted with a scrypt cost above 2^18",
+        ));
+    }
+    Ok(encrypted)
 }
 
 /// One group as an identity's copy holds it ([`Core::group_summary`]). `name` is chosen by

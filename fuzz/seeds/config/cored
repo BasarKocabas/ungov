@@ -1,0 +1,4 @@
+preset = "fast"
+pow_bits = 20
+retention_days = 30
+bridges = ["obfs4 192.0.2.1:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=x iat-mode=0"]

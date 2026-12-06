@@ -82,7 +82,9 @@ fn user_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// One `KEY="$HOME/…"` or `KEY="/abs"` line of `user-dirs.dirs` (xdg-user-dirs' format).
-fn parse_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
+/// Public only for the fuzz targets in `fuzz/`.
+#[doc(hidden)]
+pub fn parse_user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
     let line = text
         .lines()
         .map(str::trim)

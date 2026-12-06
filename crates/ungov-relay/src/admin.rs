@@ -7,12 +7,16 @@ use std::sync::atomic::Ordering;
 use nostr::event::{Event, EventId};
 use nostr::key::PublicKey;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::relay::Relay;
 use crate::store::{self, Inserted};
+
+/// Longest request line: an `import` of the largest event (2 MiB content, which JSON may
+/// escape to twice that) with room to spare. Longer lines close the connection (INV-5).
+pub const MAX_ADMIN_LINE: usize = 6 * 1024 * 1024;
 
 /// Serve admin requests until the peer closes the stream.
 pub async fn serve<S>(relay: Arc<Relay>, stream: S) -> std::io::Result<()>
@@ -20,12 +24,29 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (r, mut w) = tokio::io::split(stream);
-    let mut lines = BufReader::new(r).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut reader = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take(MAX_ADMIN_LINE as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_ADMIN_LINE {
+            write_line(&mut w, &json!({"error": "request line too long"})).await?;
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            write_line(&mut w, &json!({"error": "not valid UTF-8"})).await?;
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(&line) {
+        let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
                 write_line(&mut w, &json!({"error": format!("bad request: {e}")})).await?;

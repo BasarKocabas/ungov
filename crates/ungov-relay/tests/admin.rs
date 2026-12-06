@@ -127,3 +127,33 @@ async fn ban_delete_set_export_import() {
         2
     );
 }
+
+#[tokio::test]
+async fn an_overlong_request_line_closes_the_admin_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = dir.path().join("relay.db");
+    let relay = Relay::open(cfg).unwrap();
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(admin::serve(relay, b));
+    let (r, mut w) = tokio::io::split(a);
+    let mut r = BufReader::new(r).lines();
+    // A request just under the cap is read and answered.
+    let pad = "x".repeat(admin::MAX_ADMIN_LINE - 40);
+    let ok = format!("{}\n", json!({"cmd": "stats", "pad": pad}));
+    assert!(ok.len() <= admin::MAX_ADMIN_LINE);
+    w.write_all(ok.as_bytes()).await.unwrap();
+    let reply: Value = serde_json::from_str(&r.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(reply.get("connections").is_some(), "{reply}");
+    // One byte with no newline past the cap ends the connection with an error.
+    let long = vec![b'a'; admin::MAX_ADMIN_LINE + 1];
+    let writer = tokio::spawn(async move {
+        let _ = w.write_all(&long).await;
+        w
+    });
+    let reply: Value = serde_json::from_str(&r.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["error"], "request line too long");
+    assert!(r.next_line().await.unwrap().is_none());
+    server.await.unwrap().unwrap();
+    drop(writer);
+}

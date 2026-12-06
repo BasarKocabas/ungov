@@ -571,7 +571,12 @@ pub fn media_policy(engine: &MlsEngine, gid: &GroupId) -> Result<Option<GroupMed
     else {
         return Ok(None);
     };
-    let policy = decode_encrypted_media_policy_v2(&bytes).map_err(Error::Mls)?;
+    decode_media_policy(&bytes).map(Some)
+}
+
+/// Decode `0x800b` component bytes into a [`GroupMediaPolicy`] (part of [`media_policy`]).
+pub fn decode_media_policy(bytes: &[u8]) -> Result<GroupMediaPolicy, Error> {
+    let policy = decode_encrypted_media_policy_v2(bytes).map_err(Error::Mls)?;
     let blossom_v1_allowed = policy
         .allowed_locator_kinds
         .iter()
@@ -592,10 +597,10 @@ pub fn media_policy(engine: &MlsEngine, gid: &GroupId) -> Result<Option<GroupMed
             }
         }
     }
-    Ok(Some(GroupMediaPolicy {
+    Ok(GroupMediaPolicy {
         blossom_v1_allowed,
         endpoints,
-    }))
+    })
 }
 
 /// Encode `marmot.group.blossom.image.v1` (`0x8002`) — pass `GroupBlossomImageV1::default()` to clear.
@@ -616,7 +621,12 @@ pub fn avatar(engine: &MlsEngine, gid: &GroupId) -> Result<Option<GroupBlossomIm
     else {
         return Ok(None);
     };
-    let img = decode_group_blossom_image_v1(&bytes).map_err(Error::Mls)?;
+    decode_avatar(&bytes)
+}
+
+/// Decode `0x8002` component bytes (part of [`avatar`]); `None` if cleared.
+pub fn decode_avatar(bytes: &[u8]) -> Result<Option<GroupBlossomImageV1>, Error> {
+    let img = decode_group_blossom_image_v1(bytes).map_err(Error::Mls)?;
     Ok(img.is_present().then_some(img))
 }
 
@@ -840,7 +850,9 @@ fn placeholder(seal: &Event, to: &PublicKey) -> Result<Event, Error> {
 }
 
 /// The seal and recipient inside a placeholder; `None` if it is not one of ours.
-fn unplaceholder(raw: &str) -> Option<(Event, PublicKey)> {
+/// Public only for the fuzz targets in `fuzz/`.
+#[doc(hidden)]
+pub fn unplaceholder(raw: &str) -> Option<(Event, PublicKey)> {
     let p = Event::from_json(raw).ok()?;
     let to = p.tags.public_keys().next()?;
     let protected = p.tags.iter().any(|t| t.as_slice() == ["-"]);

@@ -620,7 +620,9 @@ fn view(
     })
 }
 
-fn parse_cursor(cursor: Option<&str>) -> Result<(i64, i64), Error> {
+/// Public only for the fuzz targets in `fuzz/`.
+#[doc(hidden)]
+pub fn parse_cursor(cursor: Option<&str>) -> Result<(i64, i64), Error> {
     let Some(c) = cursor else {
         return Ok((i64::MAX, i64::MAX));
     };

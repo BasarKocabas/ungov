@@ -77,14 +77,99 @@ pub struct RelayConn {
 }
 
 /// One relay message: its type and the remaining array elements, unparsed.
-struct Incoming {
-    kind: String,
-    rest: Vec<Box<RawValue>>,
+#[derive(Debug)]
+pub struct Incoming {
+    pub kind: String,
+    pub rest: Vec<Box<RawValue>>,
 }
 
 impl Incoming {
-    fn str(&self, i: usize) -> Option<String> {
+    /// Split one relay text frame (guide 9.1): a JSON array whose first element is the
+    /// message type. Everything after it stays unparsed until a caller asks for it.
+    pub fn parse(text: &str) -> Result<Self, ConnError> {
+        let mut parts: Vec<Box<RawValue>> = serde_json::from_str(text)
+            .map_err(|_| ConnError::Protocol("message is not a JSON array".into()))?;
+        if parts.is_empty() {
+            return Err(ConnError::Protocol("empty message".into()));
+        }
+        let kind: String = serde_json::from_str(parts.remove(0).get())
+            .map_err(|_| ConnError::Protocol("message type is not a string".into()))?;
+        Ok(Self { kind, rest: parts })
+    }
+
+    /// Element `i` after the type, if it is a JSON string.
+    pub fn str(&self, i: usize) -> Option<String> {
         serde_json::from_str(self.rest.get(i)?.get()).ok()
+    }
+
+    /// For an `OK` about the event with hex ID `id`: `Ok(())` if accepted, else the reason.
+    /// `None` for any other message.
+    pub fn ok_for(&self, id: &str) -> Option<Result<(), String>> {
+        if self.kind != "OK" || self.str(0).as_deref() != Some(id) {
+            return None;
+        }
+        let accepted: bool = self
+            .rest
+            .get(1)
+            .and_then(|v| serde_json::from_str(v.get()).ok())
+            .unwrap_or(false);
+        Some(if accepted {
+            Ok(())
+        } else {
+            Err(self.str(2).unwrap_or_default())
+        })
+    }
+}
+
+/// The client side of one NIP-77 reconciliation, apart from the connection.
+pub struct NegClient {
+    neg: Negentropy<'static, NegentropyStorageVector>,
+    have: Vec<Id>,
+    need: Vec<Id>,
+}
+
+impl NegClient {
+    /// Start over our `items`; returns the state and the first message for `NEG-OPEN`.
+    pub fn new(items: Items) -> Result<(Self, Vec<u8>), ConnError> {
+        let proto = |e: negentropy::Error| ConnError::Protocol(e.to_string());
+        let mut storage = NegentropyStorageVector::with_capacity(items.len());
+        for (at, id) in items {
+            storage.insert(at, Id::from_byte_array(id)).map_err(proto)?;
+        }
+        storage.seal().map_err(proto)?;
+        let mut neg = Negentropy::owned(storage, NEG_FRAME).map_err(proto)?;
+        let first = neg.initiate().map_err(proto)?;
+        let me = Self {
+            neg,
+            have: Vec::new(),
+            need: Vec::new(),
+        };
+        Ok((me, first))
+    }
+
+    /// One `NEG-MSG` from the relay, as its hex payload. Returns our next message, or `None`
+    /// when the reconciliation is complete. At most [`MAX_NEG_IDS`] IDs are collected.
+    pub fn step(&mut self, msg: &str) -> Result<Option<Vec<u8>>, ConnError> {
+        let msg = unhex(msg).ok_or_else(|| ConnError::Protocol("NEG-MSG is not hex".into()))?;
+        let next = self
+            .neg
+            .reconcile_with_ids(&msg, &mut self.have, &mut self.need)
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        // A hostile relay must not make us hold millions of IDs.
+        if self.have.len() + self.need.len() > MAX_NEG_IDS {
+            return Err(ConnError::Protocol("too many IDs in reconciliation".into()));
+        }
+        Ok(next)
+    }
+
+    /// `(have, need)`: IDs only we hold, IDs only the relay holds.
+    pub fn finish(self) -> (Vec<EventId>, Vec<EventId>) {
+        let ids = |v: Vec<Id>| {
+            v.into_iter()
+                .map(|i| EventId::from_byte_array(i.to_bytes()))
+                .collect()
+        };
+        (ids(self.have), ids(self.need))
     }
 }
 
@@ -151,14 +236,7 @@ impl RelayConn {
                 Message::Close(_) => return Err(ConnError::Closed),
                 _ => continue,
             };
-            let mut parts: Vec<Box<RawValue>> = serde_json::from_str(text.as_str())
-                .map_err(|_| ConnError::Protocol("message is not a JSON array".into()))?;
-            if parts.is_empty() {
-                return Err(ConnError::Protocol("empty message".into()));
-            }
-            let kind: String = serde_json::from_str(parts.remove(0).get())
-                .map_err(|_| ConnError::Protocol("message type is not a string".into()))?;
-            let m = Incoming { kind, rest: parts };
+            let m = Incoming::parse(text.as_str())?;
             if m.kind == "AUTH" {
                 // Remembered, never answered here (section 7 rule 2); callers skip it.
                 self.challenge = m.str(0).or(self.challenge.take());
@@ -196,17 +274,8 @@ impl RelayConn {
         let id = id.to_hex();
         loop {
             let m = self.recv_by(deadline).await?;
-            if m.kind == "OK" && m.str(0).as_deref() == Some(id.as_str()) {
-                let accepted: bool = m
-                    .rest
-                    .get(1)
-                    .and_then(|v| serde_json::from_str(v.get()).ok())
-                    .unwrap_or(false);
-                return Ok(if accepted {
-                    Ok(())
-                } else {
-                    Err(m.str(2).unwrap_or_default())
-                });
+            if let Some(r) = m.ok_for(&id) {
+                return Ok(r);
             }
         }
     }
@@ -311,25 +380,11 @@ impl RelayConn {
     /// (`NEG-ERR`: too many records, busy): a caller that must not fall back to time cursors
     /// (Groups) handles them apart. At most [`MAX_NEG_IDS`] IDs come back.
     pub async fn negentropy(&mut self, filter: &Filter, items: Items) -> Result<Neg, ConnError> {
-        let mut storage = NegentropyStorageVector::with_capacity(items.len());
-        for (at, id) in items {
-            storage
-                .insert(at, Id::from_byte_array(id))
-                .map_err(|e| ConnError::Protocol(e.to_string()))?;
-        }
-        storage
-            .seal()
-            .map_err(|e| ConnError::Protocol(e.to_string()))?;
-        let mut neg = Negentropy::owned(storage, NEG_FRAME)
-            .map_err(|e| ConnError::Protocol(e.to_string()))?;
-        let first = neg
-            .initiate()
-            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        let (mut neg, first) = NegClient::new(items)?;
         let sub = self.sub_id();
         self.send(json!(["NEG-OPEN", sub, filter, hex(&first)]))
             .await?;
         let deadline = Instant::now() + 4 * WAIT;
-        let (mut have, mut need) = (Vec::new(), Vec::new());
         let mut rounds = 0;
         loop {
             let m = self.recv_by(deadline).await?;
@@ -343,16 +398,8 @@ impl RelayConn {
                     rounds += 1;
                     let msg = m
                         .str(1)
-                        .and_then(|h| unhex(&h))
                         .ok_or_else(|| ConnError::Protocol("NEG-MSG is not hex".into()))?;
-                    let next = neg
-                        .reconcile_with_ids(&msg, &mut have, &mut need)
-                        .map_err(|e| ConnError::Protocol(e.to_string()))?;
-                    // A hostile relay must not make us hold millions of IDs.
-                    if have.len() + need.len() > MAX_NEG_IDS {
-                        return Err(ConnError::Protocol("too many IDs in reconciliation".into()));
-                    }
-                    match next {
+                    match neg.step(&msg)? {
                         Some(next) => self.send(json!(["NEG-MSG", sub, hex(&next)])).await?,
                         None => break,
                     }
@@ -361,12 +408,8 @@ impl RelayConn {
             }
         }
         self.send(json!(["NEG-CLOSE", sub])).await?;
-        let ids = |v: Vec<Id>| {
-            v.into_iter()
-                .map(|i| EventId::from_byte_array(i.to_bytes()))
-                .collect()
-        };
-        Ok(Neg::Done(ids(have), ids(need)))
+        let (have, need) = neg.finish();
+        Ok(Neg::Done(have, need))
     }
 
     /// Open a live subscription; events arrive through [`Self::next_event`].
@@ -400,5 +443,57 @@ impl RelayConn {
 
     pub async fn close(mut self) {
         let _ = timeout(Duration::from_secs(2), self.ws.close(None)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_split_into_type_and_raw_rest() {
+        let m =
+            Incoming::parse(r#"["OK","ab",false,"pow: difficulty 3 is less than 16"]"#).unwrap();
+        assert_eq!(m.kind, "OK");
+        assert_eq!(
+            m.ok_for("ab"),
+            Some(Err("pow: difficulty 3 is less than 16".into()))
+        );
+        assert_eq!(m.ok_for("cd"), None);
+        assert_eq!(
+            Incoming::parse(r#"["OK","ab",true]"#).unwrap().ok_for("ab"),
+            Some(Ok(()))
+        );
+        // A non-boolean flag is a refusal, never an acceptance.
+        assert!(matches!(
+            Incoming::parse(r#"["OK","ab","yes"]"#)
+                .unwrap()
+                .ok_for("ab"),
+            Some(Err(_))
+        ));
+        for bad in ["", "{}", "[]", "[1]", r#"["EVENT""#] {
+            assert!(Incoming::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn negentropy_client_rejects_junk_and_finishes_against_a_peer() {
+        let items: Items = (0..50u8).map(|i| (u64::from(i), [i; 32])).collect();
+        let (mut ours, first) = NegClient::new(items.clone()).unwrap();
+        assert!(ours.step("zz").is_err());
+        // A peer holding the same items plus one more.
+        let mut storage = NegentropyStorageVector::new();
+        for (at, id) in items.iter().chain([(99, [99u8; 32])].iter()) {
+            storage.insert(*at, Id::from_byte_array(*id)).unwrap();
+        }
+        storage.seal().unwrap();
+        let mut peer = Negentropy::owned(storage, NEG_FRAME).unwrap();
+        let mut msg = peer.reconcile(&first).unwrap();
+        while let Some(next) = ours.step(&hex(&msg)).unwrap() {
+            msg = peer.reconcile(&next).unwrap();
+        }
+        let (have, need) = ours.finish();
+        assert!(have.is_empty());
+        assert_eq!(need, vec![EventId::from_byte_array([99; 32])]);
     }
 }

@@ -599,7 +599,8 @@ impl Store {
     }
 
     /// Store an existing key as an identity (NIP-49 import, phase 4 task 4).
-    pub(crate) fn identity_add(
+    #[doc(hidden)]
+    pub fn identity_add(
         &mut self,
         keys: &Keys,
         label: Option<&str>,

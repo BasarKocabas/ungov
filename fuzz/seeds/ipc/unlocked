@@ -1,0 +1,10 @@
+{"jsonrpc":"2.0","id":1,"method":"status.get"}
+{"jsonrpc":"2.0","id":2,"method":"feed.page","params":{"limit":5}}
+{"jsonrpc":"2.0","id":3,"method":"note.publish","params":{"identity":1,"text":"hi"}}
+{"jsonrpc":"2.0","id":4,"method":"vault.unlock","params":{"passphrase":"x"}}
+{"jsonrpc":"2.0","id":5,"method":"relay.list"}
+{"jsonrpc":"2.0","id":6,"method":"community.get","params":{"id":"34550:c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5:c1"}}
+{"jsonrpc":"2.0","id":7,"method":"follow.add","params":{"identity":1,"contact":"npub1"}}
+{"jsonrpc":"2.0","id":8,"method":"group.create","params":{"identity":1,"name":"g"}}
+{"jsonrpc":"2.0","id":9,"method":"settings.set","params":{"preset":"fast"}}
+{"jsonrpc":"2.0","id":10,"method":"media.upload_begin","params":{"identity":1,"size":10}}

@@ -1045,7 +1045,9 @@ async fn fetch_pages(
 /// A kind 445 for one of `hs`, as Marmot shapes it (one `h` tag), not signed by the identity
 /// key, not oversized, and with a valid ID and signature (INV-5: verified before it is
 /// stored, so a relay cannot fill the inbox with forgeries or shadow a real event's ID).
-fn group_event(raw: &str, pubkey: PublicKey, hs: &[[u8; 32]]) -> Option<Event> {
+/// Public only for the fuzz targets in `fuzz/`.
+#[doc(hidden)]
+pub fn group_event(raw: &str, pubkey: PublicKey, hs: &[[u8; 32]]) -> Option<Event> {
     if raw.len() > MAX_GROUP_EVENT {
         return None;
     }
@@ -1142,16 +1144,21 @@ fn oneshot_retry(attempts: u32, now: u64) -> Option<u64> {
     (attempts + 1 < ONESHOT_ATTEMPTS).then(|| now + backoff(attempts).as_millis() as u64)
 }
 
+/// The PoW a `pow:` refusal asks for: the relay names the minimum last ("pow: difficulty 8
+/// is less than 16"). `None` for any other reason or when no number fits in a `u8`.
+pub fn parse_pow_refusal(reason: &str) -> Option<u8> {
+    reason.strip_prefix("pow:").and_then(|r| {
+        r.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u8>().ok())
+            .next_back()
+    })
+}
+
 /// Handle an `OK false` (guide 10.5 "Outbox"). Returns the PoW to re-mine at when a relay
 /// asks for more work than the event has.
 fn refused(ctx: &Ctx, row: &OutboxRow, event: &Event, reason: &str, now: u64) -> Option<u8> {
     let mut s = lock(&ctx.store);
-    // The relay names the minimum last ("difficulty 8 is less than 16").
-    let asked = reason.strip_prefix("pow:").and_then(|r| {
-        r.split(|c: char| !c.is_ascii_digit())
-            .filter_map(|n| n.parse::<u8>().ok())
-            .next_back()
-    });
+    let asked = parse_pow_refusal(reason);
     if reason.starts_with("duplicate:") {
         let _ = s.outbox_update(row.id, "sent", None, None, None);
     } else if reason.starts_with("rate-limited:") {
@@ -1676,6 +1683,17 @@ fn filter_hash(filter: &Filter) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pow_refusal_takes_the_last_number_that_fits() {
+        assert_eq!(
+            parse_pow_refusal("pow: difficulty 8 is less than 16"),
+            Some(16)
+        );
+        assert_eq!(parse_pow_refusal("pow: need 20, 300 too big"), Some(20));
+        assert_eq!(parse_pow_refusal("pow:"), None);
+        assert_eq!(parse_pow_refusal("invalid: pow 16"), None);
+    }
 
     #[test]
     fn groups_sessions_take_only_well_formed_events_of_their_groups() {

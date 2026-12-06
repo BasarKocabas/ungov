@@ -51,7 +51,9 @@ pub async fn oneshot(
 
 /// What a relay sent, minus anything no filter asked for and anything past a filter's `limit`
 /// (the newest are kept): a relay picked from a hint must not be able to fill the store.
-fn asked(filters: &[Filter], raws: Vec<String>) -> Vec<String> {
+/// Public only for the fuzz targets in `fuzz/`.
+#[doc(hidden)]
+pub fn asked(filters: &[Filter], raws: Vec<String>) -> Vec<String> {
     let mut per: Vec<Vec<(u64, String)>> = vec![Vec::new(); filters.len()];
     for raw in raws {
         let Ok(e) = Event::from_json(&raw) else {

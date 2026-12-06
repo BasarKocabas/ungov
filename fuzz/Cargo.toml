@@ -16,8 +16,24 @@ ungov-proto = { path = "../crates/ungov-proto" }
 ungov-blob = { path = "../crates/ungov-blob" }
 ungov-core = { path = "../crates/ungov-core" }
 nostr = { version = "=0.45.10", default-features = false, features = ["std", "os-rng"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time", "io-util"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "time", "io-util", "net", "sync"] }
 tempfile = "=3.27.0"
+# Since phase 9 task 4 (every parser): the daemon, IPC client, sandbox and transport crates,
+# and the libraries the targets name directly, at the root workspace pins.
+ungov-cored = { path = "../crates/ungov-cored" }
+ungov-ipc = { path = "../crates/ungov-ipc" }
+ungov-sandbox = { path = "../crates/ungov-sandbox" }
+ungov-transport = { path = "../crates/ungov-transport" }
+cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "abf100f10bcea1a1766210cfd85b2af559478682" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "abf100f10bcea1a1766210cfd85b2af559478682" }
+transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "abf100f10bcea1a1766210cfd85b2af559478682" }
+async-trait = "=0.1.92"
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+secrecy = "=0.10.3"
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+toml = "=1.2.3"
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "process"] }
 
 [[bin]]
 name = "client_message"
@@ -43,6 +59,76 @@ bench = false
 [[bin]]
 name = "blossom_http"
 path = "fuzz_targets/blossom_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_conn"
+path = "fuzz_targets/relay_conn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_admin"
+path = "fuzz_targets/relay_admin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_frames"
+path = "fuzz_targets/client_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ingest"
+path = "fuzz_targets/ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dm"
+path = "fuzz_targets/dm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group"
+path = "fuzz_targets/group.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc"
+path = "fuzz_targets/ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_parse"
+path = "fuzz_targets/ipc_parse.rs"
 test = false
 doc = false
 bench = false

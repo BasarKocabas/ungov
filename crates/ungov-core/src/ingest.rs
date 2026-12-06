@@ -83,7 +83,8 @@ pub fn ingest(
 /// A gift wrap received on `identity`'s own inbox connection to relay `from` (guide 11.2).
 /// Anything else, a wrap naming another identity, or one with less than `min_pow` bits (P-10:
 /// a hostile inbox relay must not make us decrypt and remember unlimited junk) is not stored.
-pub(crate) fn ingest_inbox(
+#[doc(hidden)]
+pub fn ingest_inbox(
     store: &mut Store,
     raw: &str,
     identity: i64,
